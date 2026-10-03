@@ -1,0 +1,32 @@
+{
+  "tenants": [
+    {
+      "id": "acme-heating",
+      "business": {
+        "name": "Acme Heating & Air",
+        "assistant_name": "Riley",
+        "service_area": "Springfield metro",
+        "hours": "Monday to Friday, 8 AM to 6 PM",
+        "timezone": "America/Chicago"
+      },
+      "phone_numbers": ["+15555550101"],
+      "voice": "marin",
+      "transfer_target_uri": "tel:+15555550199",
+      "max_concurrent_calls": 5,
+      "openai_api_key": "",
+      "openai_webhook_secret": ""
+    },
+    {
+      "id": "cool-breeze",
+      "business": {
+        "name": "Cool Breeze HVAC",
+        "assistant_name": "Casey",
+        "service_area": "Lakeside county",
+        "hours": "24/7",
+        "timezone": "America/Denver"
+      },
+      "phone_numbers": ["+15555550102"],
+      "transfer_target_uri": "sip:oncall@pbx.example.com"
+    }
+  ]
+}

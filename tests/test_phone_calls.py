@@ -1,0 +1,675 @@
+import asyncio
+import json
+
+from openai import APIStatusError
+from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from app.agent.agent import create_agent
+from app.business.profile import BusinessProfile
+from app.calls.phone import (
+    SIP_BUSY_HERE,
+    SIP_NOT_FOUND,
+    SIP_TEMPORARILY_UNAVAILABLE,
+    TRANSFER_FAILED_INSTRUCTION,
+    PhoneCallService,
+)
+from app.core.config import Settings
+from app.telephony.openai_sip import OpenAISipProvider
+from app.tenants.models import Tenant
+from app.tenants.registry import InMemoryTenantRegistry
+from app.voice.session import (
+    DelegationRequestEvent,
+    SessionEvent,
+    TranscriptEvent,
+    VoiceEvent,
+    VoiceSessionError,
+)
+from tests.test_openai_sip import SECRET, sign
+
+
+class FakeVoice:
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[VoiceEvent | None] = asyncio.Queue()
+        self.responses: list[tuple[str, str]] = []
+        self.instructions: list[str] = []
+        self.closed = False
+        self.started = False
+        self.start_error: Exception | None = None
+
+    async def start(self) -> None:
+        if self.start_error is not None:
+            raise self.start_error
+        self.started = True
+
+    async def send_response(self, text: str, *, delegation_id: str) -> None:
+        self.responses.append((text, delegation_id))
+
+    async def send_instruction(self, text: str) -> None:
+        self.instructions.append(text)
+
+    async def events(self):
+        while True:
+            event = await self.queue.get()
+            if event is None:
+                return
+            yield event
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FakeControl:
+    def __init__(self, has_target: bool) -> None:
+        self._has_target = has_target
+        self.state = "none"
+        self.hang_ups = 0
+        self.transfer_calls = 0
+        self.aclosed = False
+        self.fail_transfers = False
+        self.on_transfer_failed = None
+
+    @property
+    def can_transfer(self) -> bool:
+        return self._has_target and self.state != "failed"
+
+    @property
+    def transfer_state(self):
+        return self.state
+
+    async def transfer_to_staff(self) -> None:
+        self.transfer_calls += 1
+        self.state = "scheduled"
+
+    async def transfer_now(self):
+        self.transfer_calls += 1
+        if self.fail_transfers:
+            self.state = "failed"
+            if self.on_transfer_failed is not None:
+                await self.on_transfer_failed()
+        else:
+            self.state = "requested"
+        return self.state
+
+    async def hang_up(self) -> None:
+        self.hang_ups += 1
+
+    async def aclose(self) -> None:
+        self.aclosed = True
+
+
+class FakeProvider:
+    """In-memory SipProvider; webhook verification delegates to the real SDK."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._real = OpenAISipProvider(Settings(realtime_voice_api_key="test"))
+        self.accepted: list[tuple[str, str]] = []
+        self.rejected: list[tuple[str | None, str, int]] = []
+        self.voices: dict[str, FakeVoice] = {}
+        self.controls: dict[str, FakeControl] = {}
+        self.accept_error: Exception | None = None
+
+    def verify_webhook(self, payload, headers, *, secret, tenant) -> None:
+        self._real.verify_webhook(payload, headers, secret=secret, tenant=tenant)
+
+    async def accept(self, tenant, session_id) -> None:
+        self.accepted.append((tenant.id, session_id))
+        if self.accept_error is not None:
+            raise self.accept_error
+
+    async def reject(self, tenant, session_id, status_code) -> None:
+        self.rejected.append((tenant.id if tenant else None, session_id, status_code))
+
+    def attach(self, tenant, session_id) -> FakeVoice:
+        voice = FakeVoice()
+        self.voices[session_id] = voice
+        return voice
+
+    def call_control(self, tenant, session_id, *, on_transfer_failed=None) -> FakeControl:
+        control = FakeControl(tenant.transfer_target_uri is not None)
+        control.on_transfer_failed = on_transfer_failed
+        self.controls[session_id] = control
+        return control
+
+
+def make_tenant(id: str, name: str | None = None, **overrides) -> Tenant:
+    return Tenant(id=id, business=BusinessProfile(name=name or f"{id} HVAC"), **overrides)
+
+
+def make_service(
+    tenants: list[Tenant],
+    *,
+    default_tenant_id: str | None = None,
+    provider: FakeProvider | None = None,
+    instructions: list[str] | None = None,
+    **settings_overrides,
+) -> tuple[PhoneCallService, FakeProvider]:
+    settings_overrides.setdefault("realtime_voice_idle_timeout_seconds", 0.0)
+    settings = Settings(
+        groq_api_key="test",
+        realtime_voice_api_key="test",
+        openai_webhook_secret=SECRET,
+        **settings_overrides,
+    )
+    agent = create_agent(settings)
+    captured = instructions if instructions is not None else []
+
+    def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        if info.instructions:
+            captured.append(info.instructions)
+        return ModelResponse(parts=[TextPart(content="ok")])
+
+    agent.model = FunctionModel(model_fn)
+    registry = InMemoryTenantRegistry(tenants, default_tenant_id=default_tenant_id)
+    provider = provider or FakeProvider(settings)
+    service = PhoneCallService(settings=settings, tenants=registry, agent=agent, provider=provider)
+    return service, provider
+
+
+def incoming_payload(
+    session_id: str,
+    *,
+    from_uri: str = "<sip:+15555550123@x.com>",
+    to_uri: str = "<sip:proj_abc@sip.api.openai.com>",
+) -> bytes:
+    return json.dumps(
+        {
+            "object": "event",
+            "id": f"evt_{session_id}",
+            "type": "live.transport.incoming",
+            "data": {
+                "type": "sip",
+                "session_id": session_id,
+                "sip_headers": [
+                    {"name": "From", "value": from_uri},
+                    {"name": "To", "value": to_uri},
+                    {"name": "Call-ID", "value": f"call-{session_id}"},
+                ],
+                "sip_media_security": "srtp",
+            },
+        }
+    ).encode()
+
+
+async def wait_call(service: PhoneCallService, session_id: str, timeout: float = 2.0) -> None:
+    """Wait until the call leaves the active set (run + teardown done)."""
+    for _ in range(int(timeout / 0.01)):
+        if service.active_calls() == 0 and not service._tasks:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"Call {session_id} did not finish")
+
+
+async def test_happy_path_remote_end() -> None:
+    instructions: list[str] = []
+    service, provider = make_service(
+        [make_tenant("default")], default_tenant_id="default", instructions=instructions
+    )
+    body = incoming_payload("live_happy")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+
+    await asyncio.sleep(0.05)
+    assert provider.accepted == [("default", "live_happy")]
+    voice = provider.voices["live_happy"]
+    assert voice.started
+
+    await voice.queue.put(TranscriptEvent(role="user", text="My furnace is out."))
+    await voice.queue.put(DelegationRequestEvent(delegation_id="d1"))
+    await asyncio.sleep(0.8)  # let the transcript settle and the agent answer
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_happy")
+
+    control = provider.controls["live_happy"]
+    assert voice.responses == [("ok", "d1")]
+    assert control.hang_ups == 0  # remote-ended calls are not hung up by us
+    assert voice.closed
+    assert service.active_calls() == 0
+    joined = "\n".join(instructions)
+    assert "default HVAC" in joined
+    assert "Caller ID (unverified): +15555550123" in joined
+
+
+async def test_duplicate_webhook_sequential_and_concurrent() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    body = incoming_payload("live_dup")
+    first, second = await asyncio.gather(
+        service.receive_webhook(body, sign(body)),
+        service.receive_webhook(body, sign(body)),
+    )
+    assert sorted([first.status, second.status]) == ["accepted", "duplicate"]
+    third = await service.receive_webhook(body, sign(body))
+    assert third.status == "duplicate"
+    assert len(provider.accepted) == 1
+
+    await service.aclose()
+
+
+async def test_routing_by_called_number() -> None:
+    a = make_tenant("a", phone_numbers=("+15555550001",))
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="a")
+
+    body = incoming_payload("live_route_b", to_uri="<tel:+15555550002>")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted[-1] == ("b", "live_route_b")
+    await service.aclose()
+
+
+async def test_unknown_number_falls_back_to_default() -> None:
+    service, provider = make_service(
+        [make_tenant("default", phone_numbers=("+15555550001",))],
+        default_tenant_id="default",
+    )
+    body = incoming_payload("live_default", to_uri="<tel:+15555559999>")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted[-1][0] == "default"
+    await service.aclose()
+
+
+async def test_no_tenant_rejects_404() -> None:
+    a = make_tenant("a", phone_numbers=("+15555550001",))
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b])  # no default
+    body = incoming_payload("live_orphan", to_uri="<tel:+15555559999>")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == []
+    assert (None, "live_orphan", SIP_NOT_FOUND) in provider.rejected
+    await service.aclose()
+
+
+async def test_path_tenant_wins_over_called_number() -> None:
+    a = make_tenant("a", phone_numbers=("+15555550001",))
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="a")
+    body = incoming_payload("live_path", to_uri="<tel:+15555550001>")
+    result = await service.receive_webhook(body, sign(body), tenant_id="b")
+    assert result.status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted[-1] == ("b", "live_path")
+    await service.aclose()
+
+
+async def test_disabled_tenant_rejects_480() -> None:
+    service, provider = make_service(
+        [make_tenant("default", enabled=False)], default_tenant_id="default"
+    )
+    body = incoming_payload("live_disabled")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    assert provider.accepted == []
+    assert ("default", "live_disabled", SIP_TEMPORARILY_UNAVAILABLE) in provider.rejected
+    await service.aclose()
+
+
+async def test_max_concurrent_calls() -> None:
+    tenant = make_tenant("default", max_concurrent_calls=1)
+    service, provider = make_service([tenant], default_tenant_id="default")
+
+    body1 = incoming_payload("live_one")
+    await service.receive_webhook(body1, sign(body1))
+    await asyncio.sleep(0.05)
+
+    body2 = incoming_payload("live_two")
+    await service.receive_webhook(body2, sign(body2))
+    await asyncio.sleep(0.05)
+    assert ("default", "live_two", SIP_BUSY_HERE) in provider.rejected
+    assert provider.accepted == [("default", "live_one")]
+
+    provider.voices["live_one"].queue.put_nowait(SessionEvent(kind="ended", detail="bye"))
+    await wait_call(service, "live_one")
+
+    body3 = incoming_payload("live_three")
+    await service.receive_webhook(body3, sign(body3))
+    await asyncio.sleep(0.05)
+    assert ("default", "live_three") in provider.accepted
+    await service.aclose()
+
+
+async def test_accept_failure_rejects_480() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    provider.accept_error = APIStatusError(
+        "down",
+        response=_fake_response(400),
+        body={"code": "upstream"},
+    )
+    body = incoming_payload("live_fail")
+    await service.receive_webhook(body, sign(body))
+    await wait_call(service, "live_fail")
+    assert provider.voices == {}
+    assert ("default", "live_fail", SIP_TEMPORARILY_UNAVAILABLE) in provider.rejected
+
+
+async def test_accept_decision_already_made_stands_down() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    provider.accept_error = APIStatusError(
+        "taken",
+        response=_fake_response(409),
+        body={"code": "decision_already_made"},
+    )
+    body = incoming_payload("live_race")
+    await service.receive_webhook(body, sign(body))
+    await wait_call(service, "live_race")
+    assert provider.voices == {}
+    assert provider.rejected == []
+
+
+def _fake_response(status: int):
+    import httpx2
+
+    return httpx2.Response(status, request=httpx2.Request("POST", "http://api.test"))
+
+
+async def test_attach_failure_falls_back_to_transfer() -> None:
+    tenant = make_tenant("default", transfer_target_uri="tel:+15555550199")
+    service, provider = make_service([tenant], default_tenant_id="default")
+
+    original_attach = provider.attach
+
+    def failing_attach(t, session_id):
+        voice = original_attach(t, session_id)
+        voice.start_error = VoiceSessionError("boom")
+        return voice
+
+    provider.attach = failing_attach
+    body = incoming_payload("live_attachfail")
+    await service.receive_webhook(body, sign(body))
+    await wait_call(service, "live_attachfail")
+
+    control = provider.controls["live_attachfail"]
+    assert control.transfer_calls == 1
+    assert control.transfer_state == "requested"
+    assert control.hang_ups == 0
+    await service.aclose()
+
+
+async def test_attach_failure_without_target_hangs_up() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+
+    original_attach = provider.attach
+
+    def failing_attach(t, session_id):
+        voice = original_attach(t, session_id)
+        voice.start_error = VoiceSessionError("boom")
+        return voice
+
+    provider.attach = failing_attach
+    body = incoming_payload("live_attachfail2")
+    await service.receive_webhook(body, sign(body))
+    await wait_call(service, "live_attachfail2")
+    assert provider.controls["live_attachfail2"].hang_ups >= 1
+    await service.aclose()
+
+
+async def test_sideband_lost_falls_back() -> None:
+    tenant = make_tenant("default", transfer_target_uri="tel:+15555550199")
+    service, provider = make_service([tenant], default_tenant_id="default")
+    body = incoming_payload("live_lost")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    provider.voices["live_lost"].queue.put_nowait(None)  # events() ends silently
+    await wait_call(service, "live_lost")
+
+    control = provider.controls["live_lost"]
+    assert control.transfer_calls == 1
+    assert control.transfer_state == "requested"
+    assert control.hang_ups == 0
+    await service.aclose()
+
+
+async def test_idle_timeout_hangs_up() -> None:
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        realtime_voice_idle_timeout_seconds=0.05,
+    )
+    body = incoming_payload("live_idle")
+    await service.receive_webhook(body, sign(body))
+    await wait_call(service, "live_idle")
+
+    control = provider.controls["live_idle"]
+    assert control.hang_ups == 1
+    assert provider.voices["live_idle"].closed
+    await service.aclose()
+
+
+async def test_max_duration_hangs_up() -> None:
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=0.05,
+    )
+    body = incoming_payload("live_max")
+    await service.receive_webhook(body, sign(body))
+    await wait_call(service, "live_max")
+
+    assert provider.controls["live_max"].hang_ups == 1
+    assert provider.voices["live_max"].closed
+    await service.aclose()
+
+
+async def test_aclose_hangs_up_active_calls() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    body = incoming_payload("live_active")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    assert service.active_calls() == 1
+
+    await service.aclose()
+    assert provider.controls["live_active"].hang_ups >= 1
+    assert provider.voices["live_active"].closed
+
+    result = await service.receive_webhook(incoming_payload("live_late"), sign(b"x"))
+    assert result.http_status == 503
+    assert result.status == "shutting_down"
+
+
+async def test_transfer_failure_instruction_reaches_voice() -> None:
+    tenant = make_tenant("default", transfer_target_uri="tel:+15555550199")
+    service, provider = make_service([tenant], default_tenant_id="default")
+    body = incoming_payload("live_tfail")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+
+    provider.controls["live_tfail"].fail_transfers = True
+    provider.voices["live_tfail"].queue.put_nowait(None)  # sideband lost -> fallback
+    await wait_call(service, "live_tfail")
+
+    voice = provider.voices["live_tfail"]
+    assert TRANSFER_FAILED_INSTRUCTION in voice.instructions
+    await service.aclose()
+
+
+async def test_receive_webhook_status_codes() -> None:
+    service, _ = make_service([make_tenant("default")], default_tenant_id="default")
+
+    # Bad signature -> 401
+    result = await service.receive_webhook(incoming_payload("live_s1"), sign(b"other"))
+    assert (result.http_status, result.status) == (401, "invalid_signature")
+
+    # Unknown path tenant -> same 401 as a bad signature (no enumeration)
+    result = await service.receive_webhook(
+        incoming_payload("live_s2"), sign(b"x"), tenant_id="nope"
+    )
+    assert (result.http_status, result.status) == (401, "invalid_signature")
+
+    # Signed but malformed incoming event -> 400
+    bad = json.dumps({"type": "live.transport.incoming", "data": {"type": "sip"}}).encode()
+    result = await service.receive_webhook(bad, sign(bad))
+    assert (result.http_status, result.status) == (400, "malformed")
+
+    # Signed non-incoming event -> 200 ignored
+    other = json.dumps({"type": "live.session.ended", "data": {}}).encode()
+    result = await service.receive_webhook(other, sign(other))
+    assert (result.http_status, result.status) == (200, "ignored")
+
+    await service.aclose()
+
+
+async def test_receive_webhook_not_configured_without_secret() -> None:
+    settings = Settings(groq_api_key="test", realtime_voice_api_key="test")
+    agent = create_agent(settings)
+    registry = InMemoryTenantRegistry([make_tenant("default")], default_tenant_id="default")
+    provider = FakeProvider(settings)
+    service = PhoneCallService(settings=settings, tenants=registry, agent=agent, provider=provider)
+    body = incoming_payload("live_nosecret")
+    result = await service.receive_webhook(body, sign(body))
+    assert (result.http_status, result.status) == (503, "not_configured")
+    await service.aclose()
+
+
+async def test_accept_failure_logs_accept_failed(caplog) -> None:
+    import logging
+
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    provider.accept_error = APIStatusError(
+        "down", response=_fake_response(400), body={"code": "upstream"}
+    )
+    with caplog.at_level(logging.INFO):
+        body = incoming_payload("live_reason")
+        await service.receive_webhook(body, sign(body))
+        await wait_call(service, "live_reason")
+    assert "reason=accept_failed" in caplog.text
+
+
+async def test_aclose_waits_for_slow_teardown(monkeypatch) -> None:
+    import app.calls.phone as phone_mod
+
+    monkeypatch.setattr(phone_mod, "SHUTDOWN_TIMEOUT_SECONDS", 0.05)
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    body = incoming_payload("live_slow")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+
+    control = provider.controls["live_slow"]
+    finished = False
+
+    async def slow_hang_up() -> None:
+        nonlocal finished
+        await asyncio.sleep(0.3)
+        control.hang_ups += 1
+        finished = True
+
+    control.hang_up = slow_hang_up
+    await service.aclose()
+
+    assert finished
+    assert service.active_calls() == 0
+
+
+async def test_uncertain_accept_recovers_without_second_accept() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    provider.accept_error = TimeoutError()
+    body = incoming_payload("live_uncertain")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_uncertain"]
+    assert voice.started
+    assert provider.accepted == [("default", "live_uncertain")]
+    assert provider.rejected == []
+    voice.queue.put_nowait(SessionEvent(kind="ended", detail="remote_hangup"))
+    await wait_call(service, "live_uncertain")
+    assert provider.controls["live_uncertain"].hang_ups == 0
+
+
+async def test_uncertain_accept_and_failed_attach_clean_up() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    provider.accept_error = APIStatusError(
+        "down", response=_fake_response(500), body={"code": "upstream"}
+    )
+
+    def broken_attach(tenant, session_id):
+        raise RuntimeError("attach construction failed")
+
+    provider.attach = broken_attach
+    body = incoming_payload("live_uncertain_failed")
+    await service.receive_webhook(body, sign(body))
+    await wait_call(service, "live_uncertain_failed")
+    assert provider.controls["live_uncertain_failed"].hang_ups >= 1
+    assert provider.rejected == [("default", "live_uncertain_failed", 480)]
+
+
+async def test_sideband_constructor_failure_cleans_up_accepted_call(caplog) -> None:
+    import logging
+
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+
+    def broken_attach(tenant, session_id):
+        raise RuntimeError("PRIVATE_PROVIDER_DATA")
+
+    provider.attach = broken_attach
+    body = incoming_payload("live_constructor")
+    with caplog.at_level(logging.INFO):
+        await service.receive_webhook(body, sign(body))
+        await wait_call(service, "live_constructor")
+    assert provider.controls["live_constructor"].hang_ups >= 1
+    assert "reason=attach_failed" in caplog.text
+    assert "PRIVATE_PROVIDER_DATA" not in caplog.text
+
+
+async def test_cancellation_during_accept_does_not_orphan_call() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    started = asyncio.Event()
+
+    async def slow_accept(tenant, session_id):
+        started.set()
+        await asyncio.Event().wait()
+
+    provider.accept = slow_accept
+    body = incoming_payload("live_cancel_accept")
+    await service.receive_webhook(body, sign(body))
+    await started.wait()
+    for task in list(service._tasks):
+        task.cancel()
+    await wait_call(service, "live_cancel_accept")
+    assert provider.controls["live_cancel_accept"].hang_ups == 1
+    await service.aclose()
+
+
+async def test_non_owner_never_hangs_up_other_handlers_call() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    provider.accept_error = APIStatusError(
+        "taken", response=_fake_response(409), body={"code": "decision_already_made"}
+    )
+    body = incoming_payload("live_not_owner")
+    await service.receive_webhook(body, sign(body))
+    await wait_call(service, "live_not_owner")
+    assert provider.controls["live_not_owner"].hang_ups == 0
+    assert provider.voices == {}
+
+
+async def test_provider_error_triggers_fallback() -> None:
+    service, provider = make_service(
+        [make_tenant("default", transfer_target_uri="tel:+15555550199")],
+        default_tenant_id="default",
+    )
+    body = incoming_payload("live_provider_error")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    provider.voices["live_provider_error"].queue.put_nowait(
+        SessionEvent(kind="error", detail="provider rejected a response")
+    )
+    await wait_call(service, "live_provider_error")
+    assert provider.controls["live_provider_error"].transfer_calls == 1
+    assert provider.controls["live_provider_error"].hang_ups == 0
+
+
+async def test_active_call_remains_deduped_after_ttl() -> None:
+    import time
+
+    from app.calls.phone import DEDUPE_TTL_SECONDS
+
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    body = incoming_payload("live_long")
+    await service.receive_webhook(body, sign(body))
+    service._seen["live_long"] = time.monotonic() - DEDUPE_TTL_SECONDS - 1
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "duplicate"
+    await service.aclose()
+    assert len(provider.accepted) == 1

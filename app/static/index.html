@@ -1,0 +1,873 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HVAC AI Receptionist</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card-bg: rgba(18, 24, 38, 0.7);
+      --card-border: rgba(255, 255, 255, 0.08);
+      --text: #f3f4f6;
+      --text-muted: #9ca3af;
+      --text-dim: #6b7280;
+      --primary: #6366f1;
+      --primary-hover: #4f46e5;
+      --primary-glow: rgba(99, 102, 241, 0.35);
+      --danger: #ef4444;
+      --danger-hover: #dc2626;
+      --danger-glow: rgba(239, 68, 68, 0.35);
+      --success: #10b981;
+      --bubble-user: #1e293b;
+      --bubble-agent: #1e1b4b;
+      --bubble-border-agent: rgba(99, 102, 241, 0.25);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 2rem 1rem;
+      background-image:
+        radial-gradient(at 0% 0%, rgba(99, 102, 241, 0.15) 0px, transparent 50%),
+        radial-gradient(at 100% 100%, rgba(16, 185, 129, 0.08) 0px, transparent 50%);
+    }
+
+    .container {
+      width: 100%;
+      max-width: 680px;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 0.5rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+    }
+
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      background: linear-gradient(135deg, #6366f1, #a855f7);
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 4px 12px var(--primary-glow);
+    }
+
+    .brand-icon svg { width: 18px; height: 18px; fill: white; }
+
+    h1 {
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .stats-bar {
+      display: flex;
+      gap: 1rem;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .stat-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      padding: 0.3rem 0.65rem;
+      border-radius: 9999px;
+      backdrop-filter: blur(8px);
+    }
+
+    .stat-badge .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--text-dim);
+    }
+
+    .stat-badge.active .dot {
+      background: var(--success);
+      box-shadow: 0 0 8px var(--success);
+      animation: pulse 2s infinite;
+    }
+
+    .hero-card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 20px;
+      padding: 2.25rem 1.5rem;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .orb-wrapper {
+      position: relative;
+      width: 140px;
+      height: 140px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 1.5rem;
+    }
+
+    .orb {
+      width: 88px;
+      height: 88px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 30% 30%, #818cf8, #4f46e5 60%, #312e81);
+      box-shadow: 0 0 30px var(--primary-glow);
+      transition: all 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+      position: relative;
+      z-index: 2;
+    }
+
+    .orb.listening {
+      background: radial-gradient(circle at 30% 30%, #34d399, #059669 60%, #064e3b);
+      box-shadow: 0 0 40px rgba(16, 185, 129, 0.5);
+      animation: breathe 3s ease-in-out infinite;
+    }
+
+    .orb.thinking {
+      background: radial-gradient(circle at 30% 30%, #fbbf24, #d97706 60%, #78350f);
+      box-shadow: 0 0 40px rgba(245, 158, 11, 0.5);
+      animation: spin-glow 2s linear infinite;
+    }
+
+    .orb.speaking {
+      background: radial-gradient(circle at 30% 30%, #c084fc, #9333ea 60%, #581c87);
+      box-shadow: 0 0 50px rgba(168, 85, 247, 0.6);
+      animation: pulse-ring 1.2s ease-out infinite;
+    }
+
+    .orb.error {
+      background: radial-gradient(circle at 30% 30%, #f87171, #dc2626 60%, #7f1d1d);
+      box-shadow: 0 0 40px var(--danger-glow);
+    }
+
+    .pulse-ring {
+      position: absolute;
+      border-radius: 50%;
+      border: 2px solid var(--primary);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .listening .pulse-ring {
+      width: 100%;
+      height: 100%;
+      border-color: var(--success);
+      animation: ripple 2s cubic-bezier(0.1, 0.2, 0.3, 1) infinite;
+    }
+
+    .speaking .pulse-ring {
+      width: 100%;
+      height: 100%;
+      border-color: #c084fc;
+      animation: ripple 1.2s cubic-bezier(0.1, 0.2, 0.3, 1) infinite;
+    }
+
+    @keyframes ripple {
+      0% { transform: scale(0.7); opacity: 0.8; }
+      100% { transform: scale(1.4); opacity: 0; }
+    }
+
+    @keyframes breathe {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.06); }
+    }
+
+    @keyframes spin-glow {
+      0% { transform: rotate(0deg) scale(0.98); }
+      50% { transform: rotate(180deg) scale(1.04); }
+      100% { transform: rotate(360deg) scale(0.98); }
+    }
+
+    .status-text {
+      font-size: 1.15rem;
+      font-weight: 600;
+      margin-bottom: 0.4rem;
+      letter-spacing: -0.01em;
+      min-height: 1.6rem;
+    }
+
+    .sub-status {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin-bottom: 1.75rem;
+      max-width: 420px;
+      line-height: 1.4;
+    }
+
+    .controls {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: 0.95rem;
+      font-weight: 600;
+      padding: 0.75rem 1.75rem;
+      border-radius: 12px;
+      border: none;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      transition: all 0.2s ease;
+    }
+
+    button:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+      box-shadow: none !important;
+      transform: none !important;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: white;
+      box-shadow: 0 4px 14px var(--primary-glow);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+      transform: translateY(-1px);
+      box-shadow: 0 6px 20px var(--primary-glow);
+    }
+
+    .btn-danger {
+      background: var(--danger);
+      color: white;
+      box-shadow: 0 4px 14px var(--danger-glow);
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: var(--danger-hover);
+      transform: translateY(-1px);
+      box-shadow: 0 6px 20px var(--danger-glow);
+    }
+
+    .conversation-card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 20px;
+      display: flex;
+      flex-direction: column;
+      height: 380px;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+      overflow: hidden;
+    }
+
+    .card-header {
+      padding: 0.9rem 1.25rem;
+      border-bottom: 1px solid var(--card-border);
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .transcript-box {
+      flex: 1;
+      padding: 1.25rem;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+      scroll-behavior: smooth;
+    }
+
+    .message {
+      display: flex;
+      flex-direction: column;
+      max-width: 82%;
+      animation: fadeIn 0.25s ease-out;
+    }
+
+    .message.user {
+      align-self: flex-end;
+    }
+
+    .message.assistant {
+      align-self: flex-start;
+    }
+
+    .message-bubble {
+      padding: 0.75rem 1rem;
+      border-radius: 16px;
+      font-size: 0.92rem;
+      line-height: 1.45;
+    }
+
+    .user .message-bubble {
+      background: var(--bubble-user);
+      color: var(--text);
+      border-bottom-right-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.05);
+    }
+
+    .assistant .message-bubble {
+      background: var(--bubble-agent);
+      color: #e0e7ff;
+      border-bottom-left-radius: 4px;
+      border: 1px solid var(--bubble-border-agent);
+    }
+
+    .message-meta {
+      font-size: 0.7rem;
+      color: var(--text-dim);
+      margin-top: 0.25rem;
+      padding: 0 0.25rem;
+    }
+
+    .user .message-meta { text-align: right; }
+
+    .system-notice {
+      align-self: center;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      padding: 0.35rem 0.75rem;
+      border-radius: 9999px;
+      font-size: 0.75rem;
+      color: var(--text-dim);
+    }
+
+    .system-notice.error {
+      background: rgba(239, 68, 68, 0.1);
+      border-color: rgba(239, 68, 68, 0.25);
+      color: #fca5a5;
+    }
+
+    .empty-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      color: var(--text-dim);
+      font-size: 0.9rem;
+      gap: 0.5rem;
+    }
+
+    .empty-state svg {
+      width: 36px;
+      height: 36px;
+      stroke: var(--text-dim);
+      fill: none;
+    }
+
+    .intake-card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 20px;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+      overflow: hidden;
+    }
+
+    .intake-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.85rem 1.25rem;
+      padding: 1.1rem 1.25rem 1.25rem;
+    }
+
+    .intake-field { min-width: 0; }
+    .intake-field.wide { grid-column: 1 / -1; }
+
+    .intake-label {
+      font-size: 0.7rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-dim);
+      margin-bottom: 0.2rem;
+    }
+
+    .intake-value {
+      font-size: 0.9rem;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+
+    .intake-value.empty { color: var(--text-dim); font-style: italic; }
+
+    .pill {
+      display: inline-block;
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      padding: 0.2rem 0.6rem;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-muted);
+    }
+
+    .pill.emergency { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+    .pill.urgent { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .pill.routine { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+    .pill.pending { background: rgba(99, 102, 241, 0.2); color: #c7d2fe; }
+
+    .safety-banner {
+      display: none;
+      margin: 1rem 1.25rem 0;
+      padding: 0.7rem 0.9rem;
+      border-radius: 12px;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      color: #fecaca;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+
+    .safety-banner.visible { display: block; }
+
+    @media (max-width: 520px) {
+      .intake-grid { grid-template-columns: 1fr; }
+      .stats-bar { display: none; }
+    }
+
+    .footer-hint {
+      text-align: center;
+      font-size: 0.78rem;
+      color: var(--text-dim);
+      line-height: 1.4;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.4; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="brand-icon">
+          <svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Zm5 9a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V20H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-2.08A7 7 0 0 0 19 11h-2Z"/></svg>
+        </div>
+        <h1>HVAC AI Receptionist</h1>
+      </div>
+      <div class="stats-bar">
+        <div class="stat-badge" id="session-badge">
+          <span class="dot"></span>
+          <span id="session-text">Offline</span>
+        </div>
+        <div class="stat-badge">
+          <span id="usage-text">Billed: 0.0s</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="hero-card">
+      <div class="orb-wrapper" id="orb-wrapper">
+        <div class="pulse-ring"></div>
+        <div class="orb" id="orb"></div>
+      </div>
+      <div class="status-text" id="status-title">Ready for a test call</div>
+      <div class="sub-status" id="status-desc">Press Start to call the receptionist. Try reporting a broken AC, booking a tune-up, or a gas smell.</div>
+      <div class="controls">
+        <button id="start-btn" class="btn-primary">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+          Start
+        </button>
+        <button id="stop-btn" class="btn-danger" disabled>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+          Stop
+        </button>
+      </div>
+    </div>
+
+    <div class="conversation-card">
+      <div class="card-header">
+        <span>LIVE TRANSCRIPT</span>
+        <span>GPT-Live voice · Groq reasoning</span>
+      </div>
+      <div class="transcript-box" id="transcript-box">
+        <div class="empty-state" id="empty-state">
+          <svg stroke-width="1.5" viewBox="0 0 24 24"><path d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 0 1-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8Z"/></svg>
+          <span>Conversation will appear here in real time</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="intake-card">
+      <div class="card-header">
+        <span>CALL INTAKE</span>
+        <span id="urgency-pill" class="pill">Not assessed</span>
+      </div>
+      <div class="safety-banner" id="safety-banner"></div>
+      <div class="intake-grid">
+        <div class="intake-field"><div class="intake-label">Caller</div><div class="intake-value empty" data-field="caller_name">—</div></div>
+        <div class="intake-field"><div class="intake-label">Callback number</div><div class="intake-value empty" data-field="callback_phone">—</div></div>
+        <div class="intake-field wide"><div class="intake-label">Service address</div><div class="intake-value empty" data-field="service_address">—</div></div>
+        <div class="intake-field"><div class="intake-label">System</div><div class="intake-value empty" data-field="system_type">—</div></div>
+        <div class="intake-field"><div class="intake-label">Appointment</div><div class="intake-value empty" id="appointment-value">—</div></div>
+        <div class="intake-field wide"><div class="intake-label">Issue</div><div class="intake-value empty" data-field="issue_summary">—</div></div>
+        <div class="intake-field wide"><div class="intake-label">Message for staff</div><div class="intake-value empty" data-field="message_for_staff">—</div></div>
+      </div>
+    </div>
+
+    <div class="footer-hint">
+      Use headphones to avoid audio feedback · Voice time is billed while a call is open, so press Stop when done; silent calls end automatically.
+      <br />Appointments are requests only; nothing is booked in an external system yet.
+    </div>
+  </div>
+
+  <script>
+    const TARGET_RATE = 24000;
+    const CHUNK_SAMPLES = 2400;
+    const MAX_PLAYBACK_LEAD = 0.5;
+
+    const startBtn = document.getElementById("start-btn");
+    const stopBtn = document.getElementById("stop-btn");
+    const statusTitle = document.getElementById("status-title");
+    const statusDesc = document.getElementById("status-desc");
+    const sessionBadge = document.getElementById("session-badge");
+    const sessionText = document.getElementById("session-text");
+    const usageText = document.getElementById("usage-text");
+    const transcriptBox = document.getElementById("transcript-box");
+    const emptyState = document.getElementById("empty-state");
+    const orb = document.getElementById("orb");
+    const orbWrapper = document.getElementById("orb-wrapper");
+
+    let ws = null;
+    let micStream = null;
+    let audioCtx = null;
+    let workletNode = null;
+    let nextPlayTime = 0;
+    let orbBase = "";
+    let speakingTimer = null;
+    const urgencyPill = document.getElementById("urgency-pill");
+    const appointmentValue = document.getElementById("appointment-value");
+    const safetyBanner = document.getElementById("safety-banner");
+
+    function setOrbState(state) {
+      orb.className = "orb " + state;
+      orbWrapper.className = "orb-wrapper " + state;
+    }
+
+    function setStatus(title, desc = "", isError = false) {
+      statusTitle.textContent = title;
+      statusDesc.textContent = desc;
+      if (isError) {
+        setOrbState("error");
+        sessionBadge.className = "stat-badge";
+        sessionText.textContent = "Error";
+      }
+    }
+
+    function addTranscript(role, text) {
+      if (emptyState) emptyState.style.display = "none";
+      const lastMsg = transcriptBox.querySelector(`.message:last-child`);
+      
+      if (lastMsg && lastMsg.dataset.role === role) {
+        const bubble = lastMsg.querySelector(".message-bubble");
+        bubble.textContent += text;
+      } else {
+        const msgDiv = document.createElement("div");
+        msgDiv.className = `message ${role}`;
+        msgDiv.dataset.role = role;
+        
+        const bubble = document.createElement("div");
+        bubble.className = "message-bubble";
+        bubble.textContent = text.trimStart();
+        
+        const meta = document.createElement("div");
+        meta.className = "message-meta";
+        meta.textContent = role === "user" ? "Caller" : "Receptionist";
+        
+        msgDiv.appendChild(bubble);
+        msgDiv.appendChild(meta);
+        transcriptBox.appendChild(msgDiv);
+      }
+      transcriptBox.scrollTop = transcriptBox.scrollHeight;
+    }
+
+    function addSystemNotice(text, isError = false) {
+      if (emptyState) emptyState.style.display = "none";
+      const div = document.createElement("div");
+      div.className = `system-notice ${isError ? "error" : ""}`;
+      div.textContent = text;
+      transcriptBox.appendChild(div);
+      transcriptBox.scrollTop = transcriptBox.scrollHeight;
+    }
+
+    function buildWorkletUrl() {
+      const src = `
+        class PcmCapture extends AudioWorkletProcessor {
+          constructor() {
+            super();
+            this.ratio = sampleRate / ${TARGET_RATE};
+            this.pos = 0;
+            this.out = new Int16Array(${CHUNK_SAMPLES});
+            this.outLen = 0;
+          }
+          process(inputs) {
+            const input = inputs[0] && inputs[0][0];
+            if (!input) return true;
+            while (this.pos < input.length) {
+              const i = Math.floor(this.pos);
+              const frac = this.pos - i;
+              const a = input[i];
+              const b = i + 1 < input.length ? input[i + 1] : a;
+              const v = Math.max(-1, Math.min(1, a + (b - a) * frac));
+              this.out[this.outLen++] = v < 0 ? v * 0x8000 : v * 0x7fff;
+              if (this.outLen === ${CHUNK_SAMPLES}) {
+                this.port.postMessage(this.out.buffer, [this.out.buffer]);
+                this.out = new Int16Array(${CHUNK_SAMPLES});
+                this.outLen = 0;
+              }
+              this.pos += this.ratio;
+            }
+            this.pos -= input.length;
+            return true;
+          }
+        }
+        registerProcessor("pcm-capture", PcmCapture);
+      `;
+      return URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+    }
+
+    // GPT-Live streams a continuous output track (silence included), so only
+    // audible chunks count as the receptionist speaking.
+    const VOICED_RMS = 0.01;
+
+    function triggerSpeakingVisual() {
+      if (orbBase === "thinking") orbBase = "listening";
+      setOrbState("speaking");
+      clearTimeout(speakingTimer);
+      speakingTimer = setTimeout(() => {
+        if (ws) setOrbState(orbBase);
+      }, 400);
+    }
+
+    function playPcm(data) {
+      if (!audioCtx || data.byteLength < 2) return;
+      const int16 = new Int16Array(data, 0, Math.floor(data.byteLength / 2));
+      const buffer = audioCtx.createBuffer(1, int16.length, TARGET_RATE);
+      const channel = buffer.getChannelData(0);
+      let energy = 0;
+      for (let i = 0; i < int16.length; i++) {
+        const sample = int16[i] / 0x8000;
+        channel[i] = sample;
+        energy += sample * sample;
+      }
+      const voiced = Math.sqrt(energy / int16.length) > VOICED_RMS;
+      const now = audioCtx.currentTime;
+      if (nextPlayTime < now) nextPlayTime = now;
+      if (nextPlayTime > now + MAX_PLAYBACK_LEAD) return;
+      const source = audioCtx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(audioCtx.destination);
+      source.start(nextPlayTime);
+      nextPlayTime += buffer.duration;
+      if (voiced) triggerSpeakingVisual();
+    }
+
+    const URGENCY_LABELS = { emergency: "Emergency", urgent: "Urgent", routine: "Routine" };
+    const HAZARD_LABELS = {
+      gas_smell: "gas smell",
+      carbon_monoxide: "carbon monoxide",
+      smoke_or_burning: "smoke or burning",
+      electrical_sparking: "electrical sparking",
+      other: "safety hazard",
+    };
+
+    function setIntakeValue(el, value) {
+      el.textContent = value || "—";
+      el.classList.toggle("empty", !value);
+    }
+
+    function renderIntake(intake) {
+      document.querySelectorAll("[data-field]").forEach((el) => {
+        setIntakeValue(el, intake ? intake[el.dataset.field] : null);
+      });
+      const urgency = intake && intake.urgency;
+      urgencyPill.className = "pill" + (urgency ? " " + urgency : "");
+      urgencyPill.textContent = urgency ? URGENCY_LABELS[urgency] : "Not assessed";
+
+      const appointment = intake && intake.appointment;
+      appointmentValue.innerHTML = "";
+      if (appointment) {
+        appointmentValue.classList.remove("empty");
+        appointmentValue.append(appointment.preferred_window + " ");
+        const pill = document.createElement("span");
+        pill.className = "pill pending";
+        pill.textContent = "Pending confirmation";
+        appointmentValue.append(pill);
+      } else {
+        setIntakeValue(appointmentValue, intake && intake.transfer_requested ? "Caller asked for a person" : null);
+      }
+
+      const hazard = intake && intake.safety_hazard;
+      safetyBanner.classList.toggle("visible", Boolean(hazard));
+      safetyBanner.textContent = hazard
+        ? `Safety emergency reported: ${HAZARD_LABELS[hazard]}. Caller told to leave the building and call 911.`
+        : "";
+    }
+
+    function handleMessage(e) {
+      if (typeof e.data !== "string") {
+        playPcm(e.data);
+        return;
+      }
+      const msg = JSON.parse(e.data);
+      if (msg.type === "transcript") {
+        addTranscript(msg.role, msg.text);
+      } else if (msg.type === "status") {
+        if (msg.kind === "started") {
+          setStatus("On the call", "The receptionist will greet you. Speak normally.");
+          orbBase = "listening";
+          setOrbState(orbBase);
+          sessionBadge.className = "stat-badge active";
+          sessionText.textContent = "Live";
+        } else if (msg.kind === "thinking") {
+          setStatus("Working on it…", "The receptionist is reasoning with Groq.");
+          orbBase = "thinking";
+          setOrbState(orbBase);
+        } else if (msg.kind === "error") {
+          addSystemNotice("Voice provider: " + msg.detail, true);
+        } else if (msg.kind === "ended") {
+          const reason = msg.detail === "idle_timeout" ? "Ended due to silence" : msg.detail;
+          setStatus("Call Ended", reason ? `(${reason})` : "");
+          setOrbState("");
+          sessionBadge.className = "stat-badge";
+          sessionText.textContent = "Ended";
+        }
+      } else if (msg.type === "usage") {
+        usageText.textContent = `Billed: ${msg.seconds.toFixed(1)}s`;
+      } else if (msg.type === "intake") {
+        renderIntake(msg.intake);
+        if (orbBase === "thinking") {
+          orbBase = "listening";
+          setStatus("On the call", "Speak normally; the receptionist is listening.");
+        }
+      } else if (msg.type === "error") {
+        setStatus("Error Encountered", msg.message, true);
+        addSystemNotice("Error: " + msg.message, true);
+      }
+    }
+
+    async function start() {
+      startBtn.disabled = true;
+      renderIntake(null);
+      usageText.textContent = "Billed: 0.0s";
+      transcriptBox.querySelectorAll(".message, .system-notice").forEach((el) => el.remove());
+      if (emptyState) emptyState.style.display = "";
+      setStatus("Connecting…", "Requesting microphone permissions.");
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("Microphone requires HTTPS or localhost.");
+        }
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+        audioCtx = new AudioContext();
+        await audioCtx.resume();
+        nextPlayTime = 0;
+        await audioCtx.audioWorklet.addModule(buildWorkletUrl());
+        const source = audioCtx.createMediaStreamSource(micStream);
+        workletNode = new AudioWorkletNode(audioCtx, "pcm-capture");
+        source.connect(workletNode);
+        workletNode.connect(audioCtx.destination);
+
+        const scheme = location.protocol === "https:" ? "wss" : "ws";
+        const tenant = new URLSearchParams(location.search).get("tenant");
+        ws = new WebSocket(
+          `${scheme}://${location.host}/ws/voice${tenant ? `?tenant=${encodeURIComponent(tenant)}` : ""}`
+        );
+        ws.binaryType = "arraybuffer";
+
+        workletNode.port.onmessage = (e) => {
+          if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data);
+        };
+
+        ws.onopen = () => {
+          setStatus("Connecting…", "Establishing real-time voice channel.");
+          stopBtn.disabled = false;
+        };
+
+        ws.onmessage = handleMessage;
+
+        ws.onclose = () => {
+          ws = null;
+          stop();
+          if (sessionText.textContent === "Live") {
+            sessionBadge.className = "stat-badge";
+            sessionText.textContent = "Offline";
+            setStatus("Disconnected", "Session terminated.");
+            setOrbState("");
+          }
+        };
+
+        ws.onerror = () => {
+          setStatus("Connection Error", "Failed to communicate with voice server.", true);
+        };
+      } catch (err) {
+        stop();
+        setStatus("Startup Failed", err.message || String(err), true);
+        addSystemNotice(err.message || String(err), true);
+      }
+    }
+
+    function stop() {
+      if (ws) { ws.onclose = null; ws.close(); ws = null; }
+      if (workletNode) { workletNode.port.onmessage = null; workletNode.disconnect(); workletNode = null; }
+      if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+      if (audioCtx) { audioCtx.close(); audioCtx = null; }
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      sessionBadge.className = "stat-badge";
+      sessionText.textContent = "Offline";
+      orbBase = "";
+      clearTimeout(speakingTimer);
+      setOrbState("");
+      if (!statusTitle.textContent.includes("Error") && !statusTitle.textContent.includes("Ended")) {
+        setStatus("Ready for a test call", "Press Start to call the receptionist again.");
+      }
+    }
+
+    startBtn.addEventListener("click", start);
+    stopBtn.addEventListener("click", stop);
+    window.addEventListener("pagehide", stop);
+  </script>
+</body>
+</html>

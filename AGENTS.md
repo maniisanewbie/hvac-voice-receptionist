@@ -1,0 +1,372 @@
+# Project Rules
+
+## Documentation Sources
+
+Use the following as the authoritative documentation sources for this project.
+Before implementing, modifying, or debugging an integration, consult the relevant official documentation first. Do not rely on remembered API syntax or outdated examples.
+
+### OpenAI
+- Realtime API: https://platform.openai.com/docs/api-reference/realtime
+- OpenAI API Reference: https://platform.openai.com/docs/api-reference
+- OpenAI Models: https://platform.openai.com/docs/models
+- OpenAI API Quickstart: https://platform.openai.com/docs/quickstart
+
+### PydanticAI
+- Documentation: https://ai.pydantic.dev/
+
+### Groq
+- Documentation: https://console.groq.com/docs/overview
+- API Reference: https://console.groq.com/docs/api-reference
+- OpenAI Compatibility: https://console.groq.com/docs/openai
+
+### FastAPI
+- Documentation: https://fastapi.tiangolo.com/
+- Tutorial: https://fastapi.tiangolo.com/tutorial/
+
+### Pydantic
+- Documentation: https://docs.pydantic.dev/latest/
+
+### uv
+- Documentation: https://docs.astral.sh/uv/
+
+### Telnyx
+- Documentation: https://developers.telnyx.com/
+- API Reference: https://developers.telnyx.com/api
+- Voice API: https://developers.telnyx.com/docs/voice
+- Call Control: https://developers.telnyx.com/docs/voice/programmable-voice
+- Telnyx Python SDK: https://github.com/team-telnyx/telnyx-python
+
+## Integration Rules
+
+- Official documentation takes precedence over model memory.
+- Verify the current API before writing integration code.
+- Check the installed package/version in this project before using an API.
+- If documentation and existing code disagree, investigate the version difference instead of guessing.
+- Do not invent endpoints, SDK classes, event names, parameters, or authentication flows.
+- For realtime voice, verify the exact current model name, transport, session protocol, events, audio formats, and authentication from the current OpenAI documentation.
+- For Telnyx, verify the current Call Control, webhook, media streaming, and authentication APIs before implementing telephony.
+- Keep telephony, realtime voice, and agent reasoning as separate layers in the architecture.
+- When implementing an integration, mention which official documentation was consulted so the implementation can be audited.
+
+## Project Conventions
+
+- Dependency management: `uv` only (`uv add`, `uv add --dev`). No `pip`/`requirements.txt`.
+- Python 3.12, async where I/O occurs, type hints throughout.
+- Configuration via `pydantic-settings` (`app/core/config.py`); never hard-code credentials or commit `.env`.
+- Layers: `app/voice/` (realtime voice boundary, provider-agnostic) -> `app/api/` (FastAPI transport) -> `app/agent/` (PydanticAI orchestration) -> Groq (reasoning). The voice layer must not call the reasoning model.
+  `app/telephony/` holds carrier/SIP adapters, `app/tenants/` the tenant
+  domain, and `app/calls/` channel-agnostic call orchestration.
+- Run the app: `uv run uvicorn app.main:app --reload`
+
+## Current Implementation (Built Specs)
+
+> **Maintenance rule:** this section is the living spec of what exists. Whenever
+> code is added, changed, or removed, update this section in the same change so
+> it never drifts from the codebase.
+
+**Product:** a realtime voice AI receptionist for HVAC companies. Callers reach
+it by browser or by phone: an OpenAI GPT-Live voice model handles
+speech-to-speech; a Groq-hosted LLM behind a PydanticAI agent does the
+reasoning, triage, and call intake; the web UI shows the live transcript and
+intake record. The deployment is multi-tenant: each tenant is one HVAC company
+with its own business profile, phone numbers, voice, transfer target, and
+optionally its own OpenAI credentials.
+
+### Data flow
+
+**Browser:** browser mic -> `WS /ws/voice` (FastAPI) -> `OpenAILiveVoiceSession`
+(PCM16 audio relayed to GPT-Live) -> provider `VoiceEvent`s -> `VoiceAgentBridge`
+-> on each client `delegation`, transcript snapshot -> `process_user_message` ->
+PydanticAI agent on Groq -> reply text -> `session.commentary.append` (tied to
+the delegation) -> spoken audio back to the browser.
+
+**Phone (direct SIP):** a carrier number (Telnyx) routes the call over TLS/SRTP
+straight to `sip.api.openai.com`; audio never touches this server. OpenAI POSTs
+a signed `live.transport.incoming` webhook to `POST /webhooks/openai[/{tenant_id}]`
+-> `PhoneCallService` verifies the Standard Webhooks signature, dedupes on the
+session id, resolves the tenant (URL path > dialed number > default), and
+returns 200 immediately. In a background task: `live.sessions.accept` ->
+`live.sideband.connect(session_id=...)` -> the same `VoiceAgentBridge` + agent
+over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
+
+### Tenant routing and multitenancy
+
+- `TENANTS_FILE` unset: one implicit tenant (`DEFAULT_TENANT_ID` or "default")
+  built from `BUSINESS_*` env vars — single-tenant mode.
+- `TENANTS_FILE` set: tenants load from JSON (`tenants.example.json` shows the
+  shape). A tenant has `id`, `business`, `enabled`, `phone_numbers` (E.164),
+  `voice`, `transfer_target_uri`, `max_concurrent_calls`, and optional
+  `openai_api_key` / `openai_webhook_secret` overrides.
+- Routing priority for an incoming call: webhook URL path tenant >
+  `get_by_phone_number` (To / P-Called-Party-ID) > `get_default()` > reject 404.
+- Telnyx's per-number "Translated Number" replaces the dialed number with the
+  OpenAI `proj_...` id, so `To` usually does NOT carry the DID. Dialed-number
+  routing only works if the carrier also sends the DID in another header
+  (e.g. `P-Called-Party-ID`); whether Telnyx does is not verified. A
+  per-tenant webhook URL (`/webhooks/openai/<tenant-id>`, Mode A) is
+  therefore the reliable routing for multi-tenant deployments.
+
+### Layers and modules
+
+- **`app/main.py`** — `create_app()` factory; lifespan loads `Settings` and the
+  `TenantRegistry` into `app.state` (tenant config errors fail fast), builds
+  the agent only when `GROQ_API_KEY` is set, and launches a non-blocking Groq
+  model-availability check. An async exit stack owns the agent/provider clients.
+  When an agent exists and any enabled tenant has an OpenAI
+  key, it also creates `OpenAISipProvider` + `PhoneCallService`
+  (`app.state.phone_calls`, None otherwise); shutdown drains phone calls then
+  closes the provider and the agent HTTP client, including on lifespan failure.
+  Serves `app/static/index.html` at `GET /`.
+
+- **`app/core/config.py`** — `Settings` (pydantic-settings, `.env` file,
+  `extra="ignore"`). Blank env values fall back to field defaults;
+  `IanaTimezone` validates IANA names. Env vars: `GROQ_API_KEY`, `GROQ_MODEL`
+  (default `openai/gpt-oss-120b`), `GROQ_REASONING_EFFORT` (default `low`),
+  `REALTIME_VOICE_API_KEY`, `REALTIME_VOICE_MODEL` (default `gpt-live-1`),
+  `REALTIME_VOICE_VOICE` (default `marin`),
+  `REALTIME_VOICE_IDLE_TIMEOUT_SECONDS` (default `30.0`, `0` disables),
+  `OPENAI_WEBHOOK_SECRET`, `TENANTS_FILE`, `DEFAULT_TENANT_ID`,
+  `BUSINESS_TRANSFER_TARGET_URI`, `PHONE_MAX_CALL_SECONDS` (default `1800`,
+  `0` disables), `BUSINESS_NAME`, `BUSINESS_ASSISTANT_NAME`,
+  `BUSINESS_SERVICE_AREA`, `BUSINESS_HOURS`, `BUSINESS_TIMEZONE`. Both timeout
+  settings reject negative and non-finite values; zero still disables them.
+
+- **`app/core/phone.py`** — `normalize_e164` (strict `+E164`, or
+  `allow_missing_plus` for bare 11-15 digit carrier strings).
+
+- **`app/core/logging.py`** — `configure_logging()` with a single INFO format.
+  Rule: never log API keys, auth headers, raw audio, or caller PII.
+
+- **`app/business/profile.py`** — `BusinessProfile`, a frozen pydantic model
+  (`name`, `assistant_name`, `service_area`, `hours`, `timezone: IanaTimezone`)
+  with `from_settings` and `local_now`.
+
+- **`app/tenants/`** — `models.py`: `Tenant`, `TenantsFile`, `TenantId` slug,
+  `openai_api_key_for` / `openai_webhook_secret_for` (tenant value else
+  platform env). `registry.py`: `TenantRegistry` protocol,
+  `InMemoryTenantRegistry` (rejects duplicate ids, a number on two tenants,
+  unknown default), `load_tenant_registry` (file vs legacy mode;
+  `TenantConfigError` on failure, secrets never appear in messages).
+
+- **`app/voice/session.py`** — provider-agnostic boundary. `VoiceEvent` union:
+  `TranscriptEvent`, `AudioOutputEvent`, `DelegationRequestEvent`,
+  `SessionEvent` (started/ended/error), `UsageEvent`. `VoiceSession` protocol
+  (`start`, `send_response`, `events`, `close`) carries no audio;
+  `AudioVoiceSession` adds `send_audio`; `SteerableVoiceSession` adds
+  `send_instruction`. `VoiceSessionFactory = Callable[[Settings, Tenant],
+  AudioVoiceSession]`. `VoiceSessionError` wraps failures in user-safe
+  messages.
+
+- **`app/voice/openai_live.py`** — the only module that speaks the OpenAI Live
+  WebSocket protocol (the Live REST call control — accept/reject/refer/
+  hangup — lives in `app/telephony/openai_sip.py`). `build_session_config` (primary WebSocket: model, audio/pcm 24
+  kHz, voice, client delegation); `build_sip_accept_session` (SIP accept body:
+  no `audio.format`, media is negotiated by SIP); `build_greeting` includes a
+  virtual-assistant disclosure. `map_server_event` translates Live events;
+  every case checks both the class and the `type` literal because the SDK
+  misparses sideband-only event types (reflected audio, DTMF) as
+  `SessionStartedEvent`. `_LiveSessionBase` shares send_response/_observe/
+  events/_finalize between `OpenAILiveVoiceSession` (owns its client) and
+  `OpenAILiveSidebandSession` (attaches to an accepted SIP session via a
+  shared client it never closes). Connect/start timeout 15 s, close 5 s.
+  Initial sideband connection retries transient network/429/5xx failures up to
+  three times inside that deadline, then sends the greeting once. Sideband
+  `close` only detaches the socket; REST call control owns hanging up the SIP
+  conversation, preventing cleanup from cancelling a requested transfer.
+
+- **`app/voice/audio.py`** — `SAMPLE_RATE = 24000`, `AudioFormat.PCM16`,
+  `AudioFrame`, `AudioStream` type alias.
+
+- **`app/voice/buffers.py`** — `AudioBuffer` stub; framing/pacing/backpressure
+  not implemented yet.
+
+- **`app/calls/bridge.py`** — `VoiceAgentBridge` consumes voice events and runs
+  the agent per `DelegationRequestEvent`. Collects labeled transcript segments
+  (`Caller:`/`Assistant:`, max 30 segments and 12,000 characters), waits for caller-transcript settle
+  (0.3 s quiet, 1.5 s cap), runs `process_user_message`, and sends the reply
+  back via `send_response`. Fallbacks for empty input, timeout, and agent
+  failure. A per-call lock serializes transcript capture and reasoning; the
+  last 256 delegation ids are deduped and pending delegations are capped at 8.
+  Response delivery and turn hooks have 5-second deadlines; failed delivery
+  stops the bridge so phone fallback can run. Agent errors log exception types
+  without provider payloads. Idle watchdog ends the session after
+  `realtime_voice_idle_timeout_seconds` without transcript/delegation activity
+  (emits `SessionEvent("ended", "idle_timeout")`). Shared unchanged by the
+  browser and SIP-sideband channels.
+
+- **`app/calls/summary.py`** — `log_call_summary(deps)`: PII-free call outcome
+  (channel, tenant, urgency, hazard, booking progress).
+
+- **`app/calls/phone.py`** — `PhoneCallService`: `receive_webhook` (503
+  shutting_down, 503 not_configured, 401
+  invalid_signature, 400 malformed, 200 ignored/accepted/duplicate) and
+  `handle_incoming_call` (TTL dedupe on session id, retaining active calls past
+  TTL; tenant routing; admission
+  rejects 404/480/486 as tracked best-effort tasks; per-tenant
+  `max_concurrent_calls`). `_run_call`: accept -> attach sideband -> bridge
+  raced against a per-call stop event and `phone_max_call_seconds`; end
+  reasons remote/idle_timeout/max_duration/shutdown/sideband_lost/
+  accept_failed/accept_unknown/not_owner/attach_failed. Control is created
+  before accept so cancellation and sideband-constructor failures can clean up.
+  An ambiguous accept timeout/5xx attempts sideband attachment without another
+  accept; a definite competing decision leaves the other call alone. Provider
+  error events and delivery failures stop the bridge, with a transfer-then-hangup
+  fallback when the voice path is lost. Shielded teardown tasks are tracked
+  separately and awaited up to `TEARDOWN_TIMEOUT_SECONDS` on shutdown so
+  provider clients are never closed under an in-flight hang-up; teardown
+  closes control/voice and hangs up owned, non-remote-ended calls unless a
+  transfer was requested or has an unknown outcome. Sideband close never sends
+  a session-close command. SIP Call-ID header values are not logged.
+  `aclose` signals calls, waits up to `SHUTDOWN_TIMEOUT_SECONDS`, then
+  cancels remaining work and drains teardown tasks. `SipProvider`
+  protocol decouples it from OpenAI.
+
+- **`app/agent/`** — PydanticAI agent `hvac_receptionist_agent` on `GroqModel`
+  with `GroqProvider`, `output_type=str`, `deps_type=AgentDependencies`,
+  `groq_reasoning_effort` model setting.
+  - `agent.py` — `create_agent`, `process_user_message` (serializes runs per
+    call via `ConversationState.lock`, `AGENT_TIMEOUT_SECONDS = 20`),
+    `trim_history` (keeps last 60 messages, cut at a caller turn so tool
+    call/return pairs stay intact), `check_groq_model` (startup diagnostic).
+  - `dependencies.py` — `AgentDependencies` (settings, shared agent,
+    `BusinessProfile`, `CallContext`, `CallControl`, per-call
+    `ConversationState` and `CallIntake`).
+  - `prompts.py` — static `RECEPTIONIST_INSTRUCTIONS` (HVAC call flow: safety
+    first, triage, intake, appointment request, human transfer, recap) plus
+    per-turn `call_context_instructions` (business details, local time, caller
+    ID hint, intake state).
+  - `intake.py` — `CallIntake` model (caller_name, callback_phone,
+    service_address, system_type, issue_summary, urgency, safety_hazard,
+    appointment, transfer_requested, message_for_staff) with
+    `missing_for_booking()` and `describe()`. Booking requires name, phone,
+    address, and issue. Appointments are requests only —
+    `status="pending_confirmation"`; nothing is booked in an external system.
+  - `tools/receptionist.py` — `RECEPTIONIST_TOOLS`: `update_call_intake`,
+    `set_urgency`, `flag_safety_emergency`, `request_appointment` (refused until
+    required fields exist), `request_human_transfer` (uses `CallControl` when
+    `can_transfer`, otherwise falls back to a message), `leave_message_for_staff`.
+    Tools mutate only in-memory `CallIntake`; return strings tell the model
+    what actually happened.
+
+- **`app/telephony/`** — `call.py`: `CallContext` (channel, tenant_id,
+  untrusted caller/called numbers, provider session id), `CallControl`,
+  `SipCallControl` (`transfer_state`, `transfer_now`, `aclose`),
+  `NoCallControl`. `sip.py`: `SipHeader`, case-insensitive header lookup with
+  RFC 3261 compact forms, `uri_phone_number` (name-addr/addr-spec, tel:/sip:/
+  sips:), `caller_number` (PAI > From), `called_number` (To >
+  P-Called-Party-ID), `sip_call_id`. `openai_sip.py`: `parse_incoming_call`
+  (validating pydantic models), `OpenAISipCallControl` (no-retry client;
+  delayed REFER sent at most once; not-found vs permanent-failure vs unknown
+  outcomes; cancellation during an in-flight REFER is unknown), `OpenAISipProvider` (per-key `AsyncOpenAI` cache, no-retry
+  `with_options` copies, verify/accept/reject/attach/call_control).
+
+- **`app/preflight.py`** — `uv run python -m app.preflight` checks local phone
+  configuration without printing secrets. `--live [--tenant <id>]` makes small
+  billable Groq-response and GPT-Live greeting probes; voice probing supplies
+  paced silent PCM input and requires caption plus non-silent audio output.
+  It does not verify SIP access, webhook reachability, or Telnyx routing.
+  Nonzero exit for missing configuration or failed requested probes.
+
+- **`app/api/routes/health.py`** — `GET /health` -> `{"status": "ok"}`.
+  `GET /ready` returns `status=configured` (200) or `not_configured` (503),
+  `scope=phone_configuration`. Requires a running phone service, all enabled
+  tenants' effective keys/secrets, and no shutdown. No tenant details exposed;
+  this is configuration readiness, not live provider/carrier verification.
+
+- **`app/api/routes/webhooks.py`** — `POST /webhooks/openai` and
+  `POST /webhooks/openai/{tenant_id}`; 503 `not_configured` when phone is
+  disabled, 413 `too_large` over `MAX_WEBHOOK_BYTES` (1 MiB), enforced while
+  streaming the body even without Content-Length; otherwise the
+  `WebhookResult` status (`accepted`, `duplicate`, `ignored`,
+  `invalid_signature` (also used for an unknown path tenant so ids cannot be
+  enumerated), `malformed`, `not_configured`, `shutting_down`).
+
+- **`app/api/websocket/voice.py`** — `WS /ws/voice` browser channel;
+  `?tenant=<id>` selects the tenant (default otherwise; unknown/disabled ->
+  WS 1008). Refuses with a JSON `error` + close code 1011 when Groq or the
+  tenant's realtime voice key is missing. Per connection: `AgentDependencies`
+  (fresh `CallIntake`, `CallContext(channel="browser", tenant_id=...)`,
+  `NoCallControl`), `OpenAILiveVoiceSession` via the injectable
+  `session_factory(settings, tenant)`, and `client_to_voice` + `bridge.run`
+  until first completion. Teardown is shielded so the Live session always
+  closes; `log_call_summary` logs the outcome.
+
+- **`app/static/index.html`** — self-contained browser client: mic capture via
+  AudioWorklet resampling to 24 kHz PCM16, WebSocket to `/ws/voice` (forwards
+  `?tenant=` from the page URL), PCM16 playback with jitter buffer
+  (`MAX_PLAYBACK_LEAD = 0.5` s), live transcript bubbles, status orb,
+  billed-seconds display, and a live "call intake" panel (urgency pill,
+  safety banner, appointment status).
+
+### `/ws/voice` wire protocol
+
+- Client -> server: binary frames of mono PCM16 @ 24 kHz (server re-aligns to
+  2-byte boundaries).
+- Server -> client: binary frames of synthesized PCM16 @ 24 kHz, plus JSON text
+  frames: `{"type": "transcript", "role", "text"}`, `{"type": "status", "kind":
+  "started"|"thinking"|"error"|"ended", "detail"}`, `{"type": "usage",
+  "seconds"}`, `{"type": "intake", "intake": <CallIntake JSON>}` (sent after
+  each agent turn), `{"type": "error", "message"}`.
+
+### Tests (`tests/`, pytest + pytest-asyncio, `asyncio_mode = "auto"`)
+
+`conftest.py` blanks all env vars so tests never use real credentials or the
+network. Coverage: `test_health`, `test_config` (incl. new settings defaults),
+`test_agent` (history trim, process_user_message), `test_receptionist` (all
+tools incl. booking gating and transfer fallback), `test_bridge` (delegation
+flow, settle wait, fallbacks, idle timeout), `test_voice_ws` (endpoint wiring,
+`?tenant=` resolution and rejection), `test_openai_live` (event mapping incl.
+misparsed sideband events, fragmenter, truncation, primary + sideband session
+lifecycle), `test_tenants` (legacy + file modes, validation errors, secret
+safety, credential fallbacks), `test_sip` (URI/header parsing),
+`test_openai_sip` (webhook parse, real signature verification, call control
+states), `test_phone_calls` (PhoneCallService end-to-end with fakes: routing,
+dedupe, admission, end reasons, transfer fallback, shutdown),
+`test_webhooks_route` (HTTP surface, streaming 413 limit), `test_preflight`
+(configuration checks and live-probe audio pumping), `test_phone_integration`
+(signed HTTP webhook through the real OpenAI SDK adapter, fake remote
+transports, two tool-using agent turns, REST hangup, and sideband detach).
+Regression coverage includes overlapping/duplicate delegations, response send
+failure/timeout, ambiguous accept recovery, cancellation during accept/REFER,
+sideband factory failure/retry, active-call dedupe beyond TTL, readiness,
+  and ordered client cleanup on normal/failed lifespan exit (`test_lifespan`).
+
+### Official documentation consulted
+
+- OpenAI Telephony and SIP (GPT-Live):
+  https://platform.openai.com/docs/guides/voice-sip?api=live
+- Telnyx "Connect Telnyx to GPT-Live over SIP":
+  https://developers.telnyx.com/docs/voice/sip-trunking/gpt-live-configuration-guide
+- Hardening references: OpenAI Live delegation and session lifecycle:
+  https://developers.openai.com/api/docs/guides/live-delegation
+  https://developers.openai.com/api/docs/guides/live-conversations
+- FastAPI lifespan and streaming requests:
+  https://fastapi.tiangolo.com/advanced/events/
+  https://fastapi.tiangolo.com/reference/request/
+- PydanticAI agent lifecycle and Pydantic field constraints:
+  https://ai.pydantic.dev/agents/
+  https://docs.pydantic.dev/latest/concepts/fields/
+- OpenAI API reference / Live sessions, prompting, and conversations guides
+  (links in module docstrings); installed openai 3.22.1 SDK.
+
+### Not built yet
+
+- Persistence/CRM/notifications for intake: phone intakes are only logged
+  (PII-free); appointments remain in-memory requests per call.
+- Outbound calls, DTMF handling, audio recording/playback on phone calls.
+- Admin UI/API for tenants; DB-backed `TenantRegistry` (in-memory only).
+- Authentication for the browser channel (`?tenant=` is unauthenticated).
+- Shared dedupe/concurrency store for multi-instance deployments: webhook
+  dedupe and `max_concurrent_calls` are in-process only; OpenAI's
+  first-decision-wins (`decision_already_made`) guards double accepts.
+- `AudioBuffer` framing/backpressure.
+
+## Verification
+
+Run before considering a task complete:
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
+```

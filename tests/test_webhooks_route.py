@@ -1,0 +1,88 @@
+from fastapi.testclient import TestClient
+
+from app.calls.phone import WebhookResult
+from app.main import app
+
+
+class StubService:
+    def __init__(self) -> None:
+        self.calls: list[tuple[bytes, object, str | None]] = []
+        self.result = WebhookResult(http_status=200, status="accepted")
+
+    async def receive_webhook(self, payload, headers, *, tenant_id=None):
+        self.calls.append((payload, headers, tenant_id))
+        return self.result
+
+
+def test_webhook_phone_disabled_returns_503() -> None:
+    with TestClient(app) as client:
+        app.state.phone_calls = None
+        response = client.post("/webhooks/openai", content=b"{}")
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_configured"}
+
+
+def test_webhook_passes_body_headers_and_tenant() -> None:
+    service = StubService()
+    with TestClient(app) as client:
+        app.state.phone_calls = service
+        response = client.post(
+            "/webhooks/openai/acme",
+            content=b'{"type":"x"}',
+            headers={"webhook-id": "evt_1"},
+        )
+    assert response.status_code == 200
+    assert response.json() == {"status": "accepted"}
+    assert len(service.calls) == 1
+    body, headers, tenant_id = service.calls[0]
+    assert body == b'{"type":"x"}'
+    assert headers.get("webhook-id") == "evt_1"
+    assert tenant_id == "acme"
+
+
+def test_webhook_maps_result_status() -> None:
+    service = StubService()
+    service.result = WebhookResult(http_status=401, status="invalid_signature")
+    with TestClient(app) as client:
+        app.state.phone_calls = service
+        response = client.post("/webhooks/openai", content=b"{}")
+    assert response.status_code == 401
+    assert response.json() == {"status": "invalid_signature"}
+
+
+def test_webhook_oversized_body_413() -> None:
+    service = StubService()
+    with TestClient(app) as client:
+        app.state.phone_calls = service
+        response = client.post("/webhooks/openai", content=b"x" * (1_048_576 + 1))
+    assert response.status_code == 413
+    assert response.json() == {"status": "too_large"}
+    assert service.calls == []
+
+
+async def test_chunked_webhook_stops_reading_at_size_limit() -> None:
+    from fastapi import Request
+
+    from app.api.routes.webhooks import MAX_WEBHOOK_BYTES, _receive
+    from app.main import create_app
+
+    test_app = create_app()
+    service = StubService()
+    test_app.state.phone_calls = service
+    reads = 0
+
+    async def receive():
+        nonlocal reads
+        reads += 1
+        assert reads <= 2, "The oversized body must not be read to completion"
+        return {
+            "type": "http.request",
+            "body": b"x" * (MAX_WEBHOOK_BYTES // 2 + 1),
+            "more_body": True,
+        }
+
+    request = Request({"type": "http", "headers": [], "app": test_app}, receive=receive)
+    result = await _receive(request, tenant_id=None)
+    assert result.status_code == 413
+    assert reads == 2
+    assert not service.calls

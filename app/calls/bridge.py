@@ -1,0 +1,235 @@
+"""Bridges a voice session to the reasoning agent.
+
+Consumes provider-agnostic voice events, collects the spoken transcript, and on
+each client delegation runs the PydanticAI agent and returns its reply to the
+voice provider for speech output. It depends only on `VoiceSession` (no audio),
+so the browser relay and SIP sideband share it unchanged.
+"""
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable
+from typing import Literal
+
+from app.agent.agent import process_user_message
+from app.agent.dependencies import AgentDependencies
+from app.voice.session import (
+    DelegationRequestEvent,
+    SessionEvent,
+    TranscriptEvent,
+    VoiceEvent,
+    VoiceSession,
+    VoiceSessionError,
+)
+
+logger = logging.getLogger(__name__)
+
+EMPTY_REQUEST_FALLBACK = "Sorry, I didn't catch that. Could you say it again?"
+AGENT_ERROR_FALLBACK = "Sorry, I'm having trouble on my end. Could you say that one more time?"
+AGENT_TIMEOUT_FALLBACK = (
+    "Sorry, that's taking me a moment longer than expected. Could you repeat that?"
+)
+
+ROLE_LABELS = {"user": "Caller", "assistant": "Assistant"}
+MAX_TRANSCRIPT_SEGMENTS = 30
+MAX_TRANSCRIPT_CHARS = 12000
+MAX_PENDING_DELEGATIONS = 8
+SEND_TIMEOUT_SECONDS = 5.0
+
+Role = Literal["user", "assistant"]
+
+
+class VoiceAgentBridge:
+    """Drives one voice session: events in, agent answers out."""
+
+    def __init__(
+        self,
+        voice: VoiceSession,
+        deps: AgentDependencies,
+        *,
+        settle_seconds: float = 0.3,
+        max_settle_seconds: float = 1.5,
+        idle_timeout_seconds: float = 0.0,
+        on_turn_complete: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self._voice = voice
+        self._deps = deps
+        self._on_turn_complete = on_turn_complete
+        self._settle_seconds = settle_seconds
+        self._max_settle_seconds = max_settle_seconds
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._transcript: list[tuple[Role, str]] = []
+        self._last_user_fragment_at: float | None = None
+        self._last_activity_at = time.monotonic()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._turn_lock = asyncio.Lock()
+        self._seen_delegations: deque[str] = deque(maxlen=256)
+        self._delivery_failed = asyncio.Event()
+
+    def _record_transcript(self, event: TranscriptEvent) -> None:
+        if not event.text:
+            return
+        self._last_activity_at = time.monotonic()
+        if event.role == "user":
+            self._last_user_fragment_at = time.monotonic()
+        if self._transcript and self._transcript[-1][0] == event.role:
+            role, text = self._transcript[-1]
+            self._transcript[-1] = (role, text + event.text)
+        else:
+            self._transcript.append((event.role, event.text))
+            del self._transcript[:-MAX_TRANSCRIPT_SEGMENTS]
+        # A long uninterrupted utterance must not grow the prompt indefinitely.
+        budget = MAX_TRANSCRIPT_CHARS
+        bounded: list[tuple[Role, str]] = []
+        for role, text in reversed(self._transcript):
+            if budget <= 0:
+                break
+            bounded.append((role, text[-budget:]))
+            budget -= len(bounded[-1][1])
+        self._transcript = list(reversed(bounded))
+
+    def _has_user_speech(self) -> bool:
+        return any(role == "user" and text.strip() for role, text in self._transcript)
+
+    async def _wait_for_transcript_settle(self) -> None:
+        """Wait until the caller's transcript has stopped arriving.
+
+        Transcripts can lag the delegation event, so this waits for at least one
+        caller fragment and then for `settle_seconds` of quiet, never longer
+        than `max_settle_seconds` in total.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._max_settle_seconds
+        while loop.time() < deadline:
+            last = self._last_user_fragment_at
+            if (
+                self._has_user_speech()
+                and last is not None
+                and time.monotonic() - last >= self._settle_seconds
+            ):
+                return
+            await asyncio.sleep(0.05)
+
+    def _snapshot_transcript(self) -> str:
+        lines = [
+            f"{ROLE_LABELS[role]}: {text.strip()}"
+            for role, text in self._transcript
+            if text.strip()
+        ]
+        self._transcript.clear()
+        return "\n".join(lines)
+
+    async def _respond(self, text: str, delegation_id: str) -> None:
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                await self._voice.send_response(text, delegation_id=delegation_id)
+        except Exception as exc:
+            logger.warning(
+                "Could not deliver response for delegation %s (%s)",
+                delegation_id,
+                type(exc).__name__,
+            )
+            self._delivery_failed.set()
+
+    async def _handle_delegation(self, delegation_id: str) -> None:
+        # Serialize transcript snapshots as well as model runs. Otherwise two
+        # overlapping delegations race to consume the same caller fragments.
+        async with self._turn_lock:
+            await self._run_turn(delegation_id)
+
+    async def _run_turn(self, delegation_id: str) -> None:
+        await self._wait_for_transcript_settle()
+        if not self._has_user_speech():
+            self._transcript.clear()
+            await self._respond(EMPTY_REQUEST_FALLBACK, delegation_id)
+            return
+        request = self._snapshot_transcript()
+        started = time.monotonic()
+        try:
+            output = await process_user_message(request, self._deps)
+        except TimeoutError:
+            logger.error("Agent timed out for delegation %s", delegation_id)
+            await self._respond(AGENT_TIMEOUT_FALLBACK, delegation_id)
+            return
+        except Exception as exc:
+            # Provider exceptions can contain prompts, caller data, or headers.
+            logger.error(
+                "Agent run failed for delegation %s (%s)", delegation_id, type(exc).__name__
+            )
+            await self._respond(AGENT_ERROR_FALLBACK, delegation_id)
+            return
+        logger.info("Delegation %s answered in %.2fs", delegation_id, time.monotonic() - started)
+        await self._respond(output or AGENT_ERROR_FALLBACK, delegation_id)
+        if self._on_turn_complete is not None:
+            try:
+                async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                    await self._on_turn_complete()
+            except Exception as exc:
+                logger.warning("Turn-complete hook failed (%s)", type(exc).__name__)
+
+    async def _consume(self, emit: Callable[[VoiceEvent], Awaitable[None]]) -> None:
+        async for event in self._voice.events():
+            if isinstance(event, TranscriptEvent):
+                self._record_transcript(event)
+            elif isinstance(event, DelegationRequestEvent):
+                if event.delegation_id in self._seen_delegations:
+                    continue
+                if len(self._tasks) >= MAX_PENDING_DELEGATIONS:
+                    raise VoiceSessionError("Too many pending voice requests.")
+                self._seen_delegations.append(event.delegation_id)
+                self._last_activity_at = time.monotonic()
+                task = asyncio.create_task(self._handle_delegation(event.delegation_id))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+            await emit(event)
+            if isinstance(event, SessionEvent) and event.kind == "ended":
+                return
+
+    async def _idle_watchdog(self) -> None:
+        """Return once nothing has been said for `idle_timeout_seconds`.
+
+        The provider's output audio is a continuous track (silence included),
+        so only transcripts and delegations count as conversation activity.
+        """
+        while True:
+            await asyncio.sleep(min(0.5, self._idle_timeout_seconds))
+            if self._tasks:
+                self._last_activity_at = time.monotonic()
+            elif time.monotonic() - self._last_activity_at >= self._idle_timeout_seconds:
+                return
+
+    async def run(self, emit: Callable[[VoiceEvent], Awaitable[None]]) -> None:
+        """Process voice events until the session ends or goes idle.
+
+        `emit` receives every event (including delegations) for transport to
+        the client. An idle timeout emits `SessionEvent("ended", "idle_timeout")`.
+        """
+        self._last_activity_at = time.monotonic()
+        consumer = asyncio.create_task(self._consume(emit))
+        delivery_failed = asyncio.create_task(self._delivery_failed.wait())
+        watchdog = (
+            asyncio.create_task(self._idle_watchdog()) if self._idle_timeout_seconds > 0 else None
+        )
+        try:
+            await asyncio.wait(
+                [t for t in (consumer, watchdog, delivery_failed) if t is not None],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if consumer.done():
+                consumer.result()
+            elif delivery_failed.done():
+                raise VoiceSessionError("Could not deliver the voice response.")
+            else:
+                logger.info("Ending voice session after %.0fs idle", self._idle_timeout_seconds)
+                await emit(SessionEvent(kind="ended", detail="idle_timeout"))
+        finally:
+            tasks = [consumer, delivery_failed, *self._tasks] + (
+                [watchdog] if watchdog is not None else []
+            )
+            for task in tasks:
+                task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*tasks, return_exceptions=True)

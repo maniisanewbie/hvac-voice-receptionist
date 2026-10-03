@@ -1,0 +1,429 @@
+"""OpenAI GPT-Live implementation of the voice session boundary.
+
+This is the only module that talks to the OpenAI Live protocol; the rest of the
+app sees provider-agnostic `VoiceEvent`s. Two transports share one codebase:
+
+- `OpenAILiveVoiceSession`: primary WebSocket (`client.live.connect()`) for the
+  browser channel; audio is relayed through this app.
+- `OpenAILiveSidebandSession`: sideband attach
+  (`client.live.sideband.connect(session_id=...)`) for accepted SIP calls;
+  call audio travels directly between the carrier and OpenAI.
+
+Documented against https://platform.openai.com/docs/api-reference (Live
+sessions), the "Telephony and SIP" guide, and the installed openai SDK.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import logging
+from collections.abc import AsyncIterator
+from typing import Literal
+
+from openai import AsyncOpenAI
+from openai.resources.live.live import AsyncLiveConnection
+from openai.resources.live.sideband import AsyncSidebandConnection
+from openai.types.live import (
+    ConnectServerEvent,
+    DelegationCreatedEvent,
+    ErrorEvent,
+    InputTranscriptDeltaEvent,
+    OutputAudioDeltaEvent,
+    OutputTranscriptDeltaEvent,
+    ServerEvent,
+    SessionClosedEvent,
+    SessionStartedEvent,
+    SessionUsageUpdatedEvent,
+)
+from openai.types.live.session_accept_params import Session
+from openai.types.live.session_config_param import SessionConfigParam
+from websockets.exceptions import InvalidStatus
+
+from app.business.profile import BusinessProfile
+from app.core.config import Settings
+from app.tenants.models import Tenant, openai_api_key_for
+from app.voice.audio import SAMPLE_RATE
+from app.voice.session import (
+    AudioOutputEvent,
+    DelegationRequestEvent,
+    SessionEvent,
+    TranscriptEvent,
+    UsageEvent,
+    VoiceEvent,
+    VoiceSessionError,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_COMMENTARY_CHARS = 1500
+START_TIMEOUT_SECONDS = 15.0
+CLOSE_TIMEOUT_SECONDS = 5.0
+SIDEBAND_CONNECT_ATTEMPTS = 3
+
+
+def build_live_instructions(business: BusinessProfile) -> str:
+    """Conversation instructions for GPT-Live, following the template in
+    https://platform.openai.com/docs/guides/live-prompting.
+
+    Only voice behavior lives here: persona, pacing, interruptions, and when to
+    delegate. Call handling, triage, and booking rules belong to the backend agent.
+    """
+    return f"""\
+You are {business.assistant_name}, the friendly phone receptionist for {business.name}, \
+a heating and air conditioning company.
+Speak warmly and naturally, at an unhurried pace. Be clear, calm, and professional.
+Keep replies short. If the caller is stressed or frustrated, acknowledge it briefly and \
+focus on the next helpful step.
+
+Backchannel policy: Use light backchannels. Acknowledge naturally without competing with \
+the main response.
+
+Interruption policy: Stop speaking when the caller interrupts. Listen to what they say.
+
+Delegation policy:
+Backend tools:
+- Receptionist backend: handles every HVAC question, troubleshooting tip, urgency \
+assessment, emergency guidance, taking caller details, appointment requests, messages, \
+and requests to speak with a person.
+
+Delegate to the backend when:
+- The caller describes a problem, asks a question, or makes any request.
+- The caller answers a question, such as their name, phone number, address, or a \
+preferred time, so the backend can record it.
+- A correction or follow-up changes something already discussed.
+
+Do not delegate to the backend when:
+- The caller only says hello, thanks you, or says goodbye.
+- The caller asks you to repeat something already said.
+
+If the caller mentions a gas smell, a carbon monoxide alarm, smoke, or sparks, tell them \
+to leave the building right away and call 911 from outside, then delegate.
+Never answer from your own knowledge, and never invent appointment times, prices, or \
+policies; the backend provides every answer.
+Delegate before giving an answer that depends on backend work.
+Do not guess the result while waiting.
+When the backend result arrives, say it in your own natural words without adding facts.
+"""
+
+
+def build_greeting(business: BusinessProfile) -> str:
+    """Instruction that makes GPT-Live speak first, per the "Greet before the
+    caller speaks" section of https://platform.openai.com/docs/guides/live-conversations.
+
+    Discloses that the caller is speaking with a virtual assistant.
+    """
+    return (
+        f"Greet the caller now in English. Say: thank you for calling {business.name}, "
+        f"this is {business.assistant_name}, the virtual assistant. How can I help you "
+        "today? Then pause and listen."
+    )
+
+
+def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigParam:
+    """Build the session.start configuration for a primary GPT-Live session."""
+    return {
+        "model": settings.realtime_voice_model,
+        "instructions": build_live_instructions(tenant.business),
+        "audio": {
+            "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
+            "output": {"voice": tenant.voice or settings.realtime_voice_voice},
+        },
+        "delegation": {"type": "client"},
+    }
+
+
+def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
+    """Build the session body for `client.live.sessions.accept` on a SIP call.
+
+    No `audio.format`: with SIP the media format is negotiated between the
+    carrier and OpenAI (TLS/SRTP), not set by the accepting server.
+    """
+    return {
+        "type": "live",
+        "model": settings.realtime_voice_model,
+        "instructions": build_live_instructions(tenant.business),
+        "audio": {"output": {"voice": tenant.voice or settings.realtime_voice_voice}},
+        "delegation": {"type": "client"},
+    }
+
+
+class TranscriptFragmenter:
+    """Reassembles transcript deltas, restoring spacing at segment boundaries.
+
+    Live omits the leading space at the start of a new segment, so when the
+    previous fragment for a role ends a sentence and the next delta starts
+    uppercase, a space is inserted.
+    """
+
+    def __init__(self) -> None:
+        self._last_fragment: dict[Literal["user", "assistant"], str] = {}
+
+    def feed(self, role: Literal["user", "assistant"], delta: str) -> str:
+        previous = self._last_fragment.get(role)
+        if previous and previous[-1] in ".!?" and delta[:1].isupper():
+            delta = " " + delta
+        if delta:
+            self._last_fragment[role] = delta
+        return delta
+
+
+def map_server_event(
+    event: ServerEvent | ConnectServerEvent, fragmenter: TranscriptFragmenter
+) -> list[VoiceEvent]:
+    """Map a Live server event to provider-agnostic voice events.
+
+    SDK quirk: on the sideband, event types missing from the `ConnectServerEvent`
+    union (reflected audio `session.output_audio.delta`,
+    `session.input_audio.append`, `transport.dtmf.received`) parse as
+    `SessionStartedEvent` while `.type` keeps the real string, so every class
+    match must also check the `type` literal.
+    """
+    match event:
+        case SessionStartedEvent(type="session.started"):
+            return [SessionEvent(kind="started")]
+        case InputTranscriptDeltaEvent(type="session.input_transcript.delta", delta=delta):
+            return [TranscriptEvent(role="user", text=fragmenter.feed("user", delta))]
+        case OutputTranscriptDeltaEvent(type="session.output_transcript.delta", delta=delta):
+            return [TranscriptEvent(role="assistant", text=fragmenter.feed("assistant", delta))]
+        case OutputAudioDeltaEvent(type="session.output_audio.delta", delta=delta):
+            return [AudioOutputEvent(data=base64.b64decode(delta))]
+        case DelegationCreatedEvent(type="session.delegation.created", delegation=delegation) if (
+            delegation.target == "client"
+        ):
+            return [DelegationRequestEvent(delegation_id=delegation.id)]
+        case ErrorEvent(type="error", error=error):
+            return [SessionEvent(kind="error", detail=f"{error.code}: {error.message}")]
+        case SessionUsageUpdatedEvent(type="session.usage.updated", usage=usage):
+            return [UsageEvent(seconds=usage.seconds)]
+        case SessionClosedEvent(type="session.closed", reason=reason, usage=usage):
+            return [UsageEvent(seconds=usage.seconds), SessionEvent(kind="ended", detail=reason)]
+        case _:
+            return []
+
+
+def truncate_for_speech(text: str, limit: int = MAX_COMMENTARY_CHARS) -> str:
+    """Fit text within the commentary budget, cutting at a sentence end if possible."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    cut = max(head.rfind(". "), head.rfind("! "), head.rfind("? "))
+    return head[: cut + 1] if cut > 0 else head.rsplit(" ", 1)[0]
+
+
+def _connect_error(exc: Exception) -> VoiceSessionError:
+    if isinstance(exc, InvalidStatus):
+        status = exc.response.status_code
+        if status in (401, 403):
+            return VoiceSessionError(
+                f"The realtime voice provider rejected the API key (HTTP {status}). "
+                "Check REALTIME_VOICE_API_KEY."
+            )
+        return VoiceSessionError(
+            f"The realtime voice provider refused the connection (HTTP {status})."
+        )
+    if isinstance(exc, TimeoutError):
+        return VoiceSessionError("Timed out connecting to the realtime voice provider.")
+    return VoiceSessionError("Could not reach the realtime voice provider.")
+
+
+class _LiveSessionBase:
+    """Shared logic for primary and sideband GPT-Live sessions.
+
+    Subclasses own the connection (`_conn`) with its `session` resource
+    (instructions/commentary append, close) and async event iteration.
+    """
+
+    def __init__(self) -> None:
+        self._exit_stack = contextlib.AsyncExitStack()
+        self._conn: AsyncLiveConnection | AsyncSidebandConnection | None = None
+        self._fragmenter = TranscriptFragmenter()
+        self._closed = False
+        self._finalized = False
+        self._billed_seconds = 0.0
+
+    def _connection(self) -> AsyncLiveConnection | AsyncSidebandConnection:
+        if self._conn is None or self._closed:
+            raise VoiceSessionError("The voice session is not active.")
+        return self._conn
+
+    async def send_response(self, text: str, *, delegation_id: str) -> None:
+        """Send the agent's reply as commentary tied to a delegation."""
+        spoken = truncate_for_speech(text)
+        if spoken != text:
+            logger.warning("Truncated agent response from %d to %d chars", len(text), len(spoken))
+        await self._connection().session.commentary.append(
+            content=spoken, delegation_id=delegation_id
+        )
+
+    async def send_instruction(self, text: str) -> None:
+        """Append session instructions outside a delegation (e.g. a transfer alert)."""
+        await self._connection().session.instructions.append(content=text, delegation_id=None)
+
+    def _observe(self, event: ServerEvent | ConnectServerEvent) -> None:
+        # Same sideband quirk as map_server_event: check the type literal too.
+        if isinstance(event, SessionUsageUpdatedEvent) and event.type == "session.usage.updated":
+            self._billed_seconds = event.usage.seconds
+        elif isinstance(event, SessionClosedEvent) and event.type == "session.closed":
+            self._billed_seconds = event.usage.seconds
+            self._finalized = True
+            logger.info(
+                "Live session closed (reason=%s, billed=%.1fs)",
+                event.reason,
+                event.usage.seconds,
+            )
+        elif isinstance(event, ErrorEvent) and event.type == "error":
+            logger.warning("Live session error: %s", event.error.code)
+
+    async def events(self) -> AsyncIterator[VoiceEvent]:
+        """Yield mapped voice events until the connection ends."""
+        async for event in self._connection():
+            self._observe(event)
+            for voice_event in map_server_event(event, self._fragmenter):
+                yield voice_event
+
+    async def _finalize(self, conn: AsyncLiveConnection | AsyncSidebandConnection) -> None:
+        """Gracefully end the session: send session.close and wait for session.closed.
+
+        GPT-Live bills for session duration, so the session must be ended
+        explicitly rather than left to time out.
+        """
+        await conn.session.close()
+        async for event in conn:
+            self._observe(event)
+            if self._finalized:
+                return
+
+    async def _close_core(self) -> None:
+        """Finalize the Live session and close the websocket via the exit stack."""
+        if self._conn is not None and not self._finalized:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(CLOSE_TIMEOUT_SECONDS):
+                    await self._finalize(self._conn)
+            if not self._finalized:
+                logger.warning(
+                    "Live session finalization unconfirmed; last reported billed=%.1fs",
+                    self._billed_seconds,
+                )
+        with contextlib.suppress(Exception):
+            await self._exit_stack.aclose()
+
+
+class OpenAILiveVoiceSession(_LiveSessionBase):
+    """`AudioVoiceSession` backed by a primary GPT-Live WebSocket.
+
+    Audio is relayed through this application (the browser channel). A SIP
+    phone call uses `OpenAILiveSidebandSession` instead.
+    """
+
+    def __init__(self, settings: Settings, tenant: Tenant) -> None:
+        super().__init__()
+        api_key = openai_api_key_for(tenant, settings)
+        if api_key is None:
+            raise RuntimeError(
+                "REALTIME_VOICE_API_KEY is not configured; the voice session cannot be started."
+            )
+        self._settings = settings
+        self._tenant = tenant
+        self._client = AsyncOpenAI(api_key=api_key.get_secret_value())
+
+    async def start(self) -> None:
+        """Connect to GPT-Live, start the session, and wait for session.started.
+
+        Raises `VoiceSessionError` with a user-safe message on failure.
+        """
+        try:
+            async with asyncio.timeout(START_TIMEOUT_SECONDS):
+                conn = await self._exit_stack.enter_async_context(self._client.live.connect())
+                self._conn = conn
+                await conn.session.start(session=build_session_config(self._settings, self._tenant))
+                async for event in conn:
+                    if isinstance(event, SessionStartedEvent) and event.type == "session.started":
+                        logger.info("Live session started (%s)", event.session.id)
+                        await conn.session.instructions.append(
+                            content=build_greeting(self._tenant.business),
+                            delegation_id=None,
+                        )
+                        return
+                    if isinstance(event, ErrorEvent) and event.type == "error":
+                        logger.error("Live session rejected: %s", event.error.code)
+                        raise VoiceSessionError(
+                            f"The voice session could not start: {event.error.message}"
+                        )
+        except VoiceSessionError:
+            raise
+        except Exception as exc:
+            logger.error("Live connection failed: %s", type(exc).__name__)
+            raise _connect_error(exc) from exc
+        raise VoiceSessionError("The voice provider closed the connection before it was ready.")
+
+    async def send_audio(self, chunk: bytes) -> None:
+        """Forward a PCM16 audio chunk to the Live session."""
+        await self._connection().session.input_audio.append(
+            audio=base64.b64encode(chunk).decode("ascii")
+        )
+
+    async def close(self) -> None:
+        """Close the Live session, connection, and HTTP client; safe to call twice."""
+        if self._closed:
+            return
+        self._closed = True
+        await self._close_core()
+        with contextlib.suppress(Exception):
+            await self._client.close()
+
+
+class OpenAILiveSidebandSession(_LiveSessionBase):
+    """`SteerableVoiceSession` attached to an already-accepted SIP session.
+
+    Implements the OpenAI "Telephony and SIP" guide's sideband attach: the call
+    audio flows between the carrier and OpenAI directly; this connection only
+    receives events and sends instructions/commentary. The `client` is shared
+    (owned by the provider) and is never closed here.
+    """
+
+    def __init__(self, client: AsyncOpenAI, session_id: str, business: BusinessProfile) -> None:
+        super().__init__()
+        self._client = client
+        self._session_id = session_id
+        self._business = business
+
+    async def start(self) -> None:
+        """Attach the sideband and send the greeting instruction."""
+        try:
+            async with asyncio.timeout(START_TIMEOUT_SECONDS):
+                for attempt in range(SIDEBAND_CONNECT_ATTEMPTS):
+                    try:
+                        conn = await self._exit_stack.enter_async_context(
+                            self._client.live.sideband.connect(session_id=self._session_id)
+                        )
+                        break
+                    except (OSError, TimeoutError, InvalidStatus) as exc:
+                        transient = not isinstance(exc, InvalidStatus) or (
+                            exc.response.status_code == 429 or exc.response.status_code >= 500
+                        )
+                        if not transient or attempt == SIDEBAND_CONNECT_ATTEMPTS - 1:
+                            raise
+                        logger.warning("Retrying sideband connection (%s)", type(exc).__name__)
+                        await asyncio.sleep(0.25 * (attempt + 1))
+                self._conn = conn
+                await conn.session.instructions.append(
+                    content=build_greeting(self._business), delegation_id=None
+                )
+        except Exception as exc:
+            logger.error("Sideband attach failed: %s", type(exc).__name__)
+            raise _connect_error(exc) from exc
+
+    async def close(self) -> None:
+        """Detach the sideband only; SIP call control owns hangup/transfer.
+
+        Sending session.close here would end the primary SIP conversation,
+        including a call whose REFER was just sent or has an unknown outcome.
+        See the OpenAI managing-sessions guide's usage and graceful-close section.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        async with asyncio.timeout(CLOSE_TIMEOUT_SECONDS):
+            await self._exit_stack.aclose()

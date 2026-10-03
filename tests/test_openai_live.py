@@ -1,0 +1,542 @@
+import base64
+
+import pytest
+from openai.types.live import (
+    DelegationCreatedEvent,
+    ErrorEvent,
+    InfoEvent,
+    InputTranscriptDeltaEvent,
+    OutputAudioDeltaEvent,
+    OutputTranscriptDeltaEvent,
+    SessionClosedEvent,
+    SessionStartedEvent,
+    SessionUsageUpdatedEvent,
+)
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
+
+from app.business.profile import BusinessProfile
+from app.core.config import Settings
+from app.tenants.models import Tenant
+from app.voice.audio import SAMPLE_RATE
+from app.voice.openai_live import (
+    OpenAILiveSidebandSession,
+    OpenAILiveVoiceSession,
+    TranscriptFragmenter,
+    _connect_error,
+    build_greeting,
+    build_live_instructions,
+    build_session_config,
+    build_sip_accept_session,
+    map_server_event,
+    truncate_for_speech,
+)
+from app.voice.session import (
+    AudioOutputEvent,
+    DelegationRequestEvent,
+    SessionEvent,
+    TranscriptEvent,
+    UsageEvent,
+    VoiceSessionError,
+)
+
+
+def make_settings() -> Settings:
+    return Settings(groq_api_key="test", realtime_voice_api_key="test")
+
+
+def make_tenant(settings: Settings | None = None, **overrides) -> Tenant:
+    settings = settings or make_settings()
+    return Tenant(id="default", business=BusinessProfile.from_settings(settings), **overrides)
+
+
+def test_build_session_config() -> None:
+    settings = make_settings()
+    tenant = make_tenant(settings)
+    config = build_session_config(settings, tenant)
+
+    assert config["model"] == settings.realtime_voice_model
+    assert config["instructions"] == build_live_instructions(tenant.business)
+    assert config["audio"]["format"] == {"type": "audio/pcm", "rate": SAMPLE_RATE}
+    assert config["audio"]["format"]["rate"] == 24000
+    assert config["audio"]["output"]["voice"] == settings.realtime_voice_voice
+    assert config["delegation"] == {"type": "client"}
+
+
+def session_resource() -> dict:
+    return {"id": "s1", "expires_at": 0, "model": "gpt-live-1", "status": "active"}
+
+
+def test_map_session_started() -> None:
+    event = SessionStartedEvent(type="session.started", event_id="e1", session=session_resource())
+    assert map_server_event(event, TranscriptFragmenter()) == [SessionEvent(kind="started")]
+
+
+def test_map_input_transcript_delta() -> None:
+    event = InputTranscriptDeltaEvent(
+        type="session.input_transcript.delta",
+        event_id="e1",
+        delta="Hello",
+        start_ms=0,
+        end_ms=1,
+    )
+    assert map_server_event(event, TranscriptFragmenter()) == [
+        TranscriptEvent(role="user", text="Hello")
+    ]
+
+
+def test_map_output_transcript_delta() -> None:
+    event = OutputTranscriptDeltaEvent(
+        type="session.output_transcript.delta",
+        event_id="e1",
+        delta="Hi there",
+        start_ms=0,
+        end_ms=1,
+    )
+    assert map_server_event(event, TranscriptFragmenter()) == [
+        TranscriptEvent(role="assistant", text="Hi there")
+    ]
+
+
+def test_transcript_spacing_fix() -> None:
+    fragmenter = TranscriptFragmenter()
+    first = InputTranscriptDeltaEvent(
+        type="session.input_transcript.delta",
+        event_id="e1",
+        delta="Done.",
+        start_ms=0,
+        end_ms=1,
+    )
+    second = InputTranscriptDeltaEvent(
+        type="session.input_transcript.delta",
+        event_id="e2",
+        delta="Thanks",
+        start_ms=1,
+        end_ms=2,
+    )
+    map_server_event(first, fragmenter)
+    (result,) = map_server_event(second, fragmenter)
+    assert result == TranscriptEvent(role="user", text=" Thanks")
+
+
+def test_map_output_audio_delta() -> None:
+    payload = base64.b64encode(b"\x01\x02\x03").decode()
+    event = OutputAudioDeltaEvent(type="session.output_audio.delta", event_id="e1", delta=payload)
+    assert map_server_event(event, TranscriptFragmenter()) == [
+        AudioOutputEvent(data=b"\x01\x02\x03")
+    ]
+
+
+def test_map_client_delegation() -> None:
+    event = DelegationCreatedEvent(
+        type="session.delegation.created",
+        event_id="e1",
+        offset_ms=0,
+        delegation={"id": "d1", "target": "client", "type": "delegation"},
+    )
+    assert map_server_event(event, TranscriptFragmenter()) == [
+        DelegationRequestEvent(delegation_id="d1")
+    ]
+
+
+def test_map_responses_delegation_ignored() -> None:
+    event = DelegationCreatedEvent(
+        type="session.delegation.created",
+        event_id="e1",
+        offset_ms=0,
+        delegation={"id": "d2", "target": "responses", "type": "delegation"},
+    )
+    assert map_server_event(event, TranscriptFragmenter()) == []
+
+
+def test_map_error() -> None:
+    event = ErrorEvent(
+        type="error",
+        event_id="e1",
+        error={"code": "bad_request", "message": "oops", "type": "invalid_request_error"},
+    )
+    assert map_server_event(event, TranscriptFragmenter()) == [
+        SessionEvent(kind="error", detail="bad_request: oops")
+    ]
+
+
+def test_map_session_closed() -> None:
+    event = SessionClosedEvent(
+        type="session.closed",
+        event_id="e1",
+        session=session_resource(),
+        reason="close_requested",
+        usage={"seconds": 1.0},
+    )
+    assert map_server_event(event, TranscriptFragmenter()) == [
+        UsageEvent(seconds=1.0),
+        SessionEvent(kind="ended", detail="close_requested"),
+    ]
+
+
+def test_map_usage_updated() -> None:
+    event = SessionUsageUpdatedEvent(
+        type="session.usage.updated", event_id="e1", usage={"seconds": 12.5}
+    )
+    assert map_server_event(event, TranscriptFragmenter()) == [UsageEvent(seconds=12.5)]
+
+
+def test_live_persona_and_greeting_use_business_profile() -> None:
+    settings = Settings(business_name="Polar Bear Heating", business_assistant_name="Sam")
+    business = BusinessProfile.from_settings(settings)
+
+    instructions = build_live_instructions(business)
+    greeting = build_greeting(business)
+
+    assert "You are Sam, the friendly phone receptionist for Polar Bear Heating" in instructions
+    assert "Delegation policy:" in instructions
+    assert "Polar Bear Heating" in greeting and "Sam" in greeting
+
+
+def test_truncate_for_speech_cuts_at_sentence_end() -> None:
+    text = "First sentence. Second sentence. " + "x" * 50
+    assert truncate_for_speech(text, limit=40) == "First sentence. Second sentence."
+    assert truncate_for_speech("short", limit=40) == "short"
+    assert truncate_for_speech("word " * 20, limit=22) == "word word word word"
+
+
+def test_connect_error_messages_are_actionable() -> None:
+    response = Response(status_code=401, reason_phrase="Unauthorized", headers=Headers())
+    error = _connect_error(InvalidStatus(response))
+    assert isinstance(error, VoiceSessionError)
+    assert "REALTIME_VOICE_API_KEY" in str(error)
+    assert "Timed out" in str(_connect_error(TimeoutError()))
+    assert "Could not reach" in str(_connect_error(OSError("dns")))
+
+
+def test_session_requires_api_key() -> None:
+    with pytest.raises(RuntimeError, match="REALTIME_VOICE_API_KEY"):
+        OpenAILiveVoiceSession(Settings(), make_tenant())
+
+
+def test_map_unmapped_event_ignored() -> None:
+    event = InfoEvent(type="info", event_id="e1", code="x", message="y")
+    assert map_server_event(event, TranscriptFragmenter()) == []
+
+
+def test_misparsed_sideband_events_map_to_nothing() -> None:
+    import json
+    from unittest.mock import MagicMock
+
+    from openai.resources.live.sideband import AsyncSidebandConnection
+
+    for payload in (
+        {"type": "session.output_audio.delta", "delta": "AAAA", "start_ms": 0, "end_ms": 10},
+        {"type": "session.input_audio.append"},
+        {"type": "transport.dtmf.received", "digit": "1"},
+    ):
+        event = AsyncSidebandConnection(MagicMock()).parse_event(json.dumps(payload))
+        # The SDK quirk: unknown sideband event types parse as SessionStartedEvent.
+        assert isinstance(event, SessionStartedEvent)
+        assert event.type == payload["type"]
+        assert map_server_event(event, TranscriptFragmenter()) == []
+
+
+def test_build_session_config_voice_override() -> None:
+    settings = make_settings()
+    config = build_session_config(settings, make_tenant(settings, voice="cedar"))
+    assert config["audio"]["output"]["voice"] == "cedar"
+
+
+def test_build_sip_accept_session() -> None:
+    settings = make_settings()
+    session = build_sip_accept_session(settings, make_tenant(settings, voice="cedar"))
+
+    assert session["type"] == "live"
+    assert session["model"] == settings.realtime_voice_model
+    assert session["instructions"] == build_live_instructions(
+        BusinessProfile.from_settings(settings)
+    )
+    assert session["audio"]["output"]["voice"] == "cedar"
+    assert "format" not in session["audio"]
+    assert session["delegation"] == {"type": "client"}
+
+
+def test_greeting_discloses_virtual_assistant() -> None:
+    business = BusinessProfile(name="Polar Bear Heating", assistant_name="Sam")
+    greeting = build_greeting(business)
+    assert "Polar Bear Heating" in greeting
+    assert "Sam" in greeting
+    assert "virtual assistant" in greeting
+
+
+class _FakeInstructions:
+    def __init__(self) -> None:
+        self.appended: list[dict] = []
+
+    async def append(self, content: str, delegation_id: str | None = None) -> None:
+        self.appended.append({"content": content, "delegation_id": delegation_id})
+
+
+class _FakeSession:
+    def __init__(self) -> None:
+        self.instructions = _FakeInstructions()
+        self.commentary = _FakeInstructions()
+        self.close_sent = False
+
+    async def close(self) -> None:
+        self.close_sent = True
+
+
+class FakeSidebandConnection:
+    """Stands in for `AsyncSidebandConnection` with scripted server events."""
+
+    def __init__(self, events: list) -> None:
+        self.session = _FakeSession()
+        self._events = events
+
+    def __aiter__(self) -> "FakeSidebandConnection":
+        self._iter = iter(self._events)
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._iter)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+
+class FakeSidebandManager:
+    """Async context manager returned by client.live.sideband.connect()."""
+
+    def __init__(self, conn: FakeSidebandConnection) -> None:
+        self.conn = conn
+        self.session_ids: list[str] = []
+
+    async def __aenter__(self) -> FakeSidebandConnection:
+        return self.conn
+
+    async def __aexit__(self, *exc) -> None:
+        return None
+
+
+class FakeSideband:
+    def __init__(self, conn: FakeSidebandConnection) -> None:
+        self._manager = FakeSidebandManager(conn)
+        self.session_ids: list[str] = []
+
+    def connect(self, *, session_id: str, **kwargs) -> FakeSidebandManager:
+        self.session_ids.append(session_id)
+        return self._manager
+
+
+class FakeLive:
+    def __init__(self, conn: FakeSidebandConnection) -> None:
+        self.sideband = FakeSideband(conn)
+
+
+class FakeClient:
+    def __init__(self, conn: FakeSidebandConnection) -> None:
+        self.live = FakeLive(conn)
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _sideband_event(payload: dict) -> object:
+    import json
+    from unittest.mock import MagicMock
+
+    from openai.resources.live.sideband import AsyncSidebandConnection
+
+    return AsyncSidebandConnection(MagicMock()).parse_event(json.dumps(payload))
+
+
+async def test_sideband_start_appends_greeting() -> None:
+    conn = FakeSidebandConnection(events=[])
+    client = FakeClient(conn)
+    business = BusinessProfile(name="Polar Bear Heating", assistant_name="Sam")
+    session = OpenAILiveSidebandSession(client, "live_123", business)
+
+    await session.start()
+
+    assert client.live.sideband.session_ids == ["live_123"]
+    (greeting,) = conn.session.instructions.appended
+    assert greeting["delegation_id"] is None
+    assert "Polar Bear Heating" in greeting["content"]
+    assert "virtual assistant" in greeting["content"]
+
+
+async def test_sideband_send_response_truncates_and_keeps_delegation() -> None:
+    conn = FakeSidebandConnection(events=[])
+    session = OpenAILiveSidebandSession(FakeClient(conn), "live_1", BusinessProfile(name="B"))
+    await session.start()
+
+    long_text = ("One sentence. " * 200).strip()
+    await session.send_response(long_text, delegation_id="d9")
+
+    (entry,) = conn.session.commentary.appended
+    assert entry["delegation_id"] == "d9"
+    assert len(entry["content"]) < len(long_text)
+    assert entry["content"].endswith(".")
+
+
+async def test_sideband_events_maps_and_drops_misparsed() -> None:
+    events = [
+        _sideband_event(
+            {
+                "type": "session.input_transcript.delta",
+                "event_id": "e1",
+                "delta": "My AC broke",
+                "start_ms": 0,
+                "end_ms": 1,
+            }
+        ),
+        _sideband_event(
+            {
+                "type": "session.delegation.created",
+                "event_id": "e2",
+                "offset_ms": 0,
+                "delegation": {"id": "d1", "target": "client", "type": "delegation"},
+            }
+        ),
+        _sideband_event(
+            {"type": "session.output_audio.delta", "delta": "AAAA", "start_ms": 0, "end_ms": 1}
+        ),
+    ]
+    conn = FakeSidebandConnection(events=events)
+    session = OpenAILiveSidebandSession(FakeClient(conn), "live_1", BusinessProfile(name="B"))
+    await session.start()
+
+    mapped = [event async for event in session.events()]
+
+    assert mapped == [
+        TranscriptEvent(role="user", text="My AC broke"),
+        DelegationRequestEvent(delegation_id="d1"),
+    ]
+
+
+async def test_sideband_close_detaches_without_ending_sip_session() -> None:
+    closed = _sideband_event(
+        {
+            "type": "session.closed",
+            "event_id": "e3",
+            "session": {"id": "s1", "expires_at": 0, "model": "m", "status": "closed"},
+            "reason": "close_requested",
+            "usage": {"seconds": 3.0},
+        }
+    )
+    conn = FakeSidebandConnection(events=[closed])
+    client = FakeClient(conn)
+    session = OpenAILiveSidebandSession(client, "live_1", BusinessProfile(name="B"))
+    await session.start()
+
+    await session.close()
+
+    assert not conn.session.close_sent
+    assert not client.closed
+
+
+async def test_sideband_close_skips_close_when_already_observed() -> None:
+    closed = _sideband_event(
+        {
+            "type": "session.closed",
+            "event_id": "e3",
+            "session": {"id": "s1", "expires_at": 0, "model": "m", "status": "closed"},
+            "reason": "remote",
+            "usage": {"seconds": 1.0},
+        }
+    )
+    conn = FakeSidebandConnection(events=[closed])
+    client = FakeClient(conn)
+    session = OpenAILiveSidebandSession(client, "live_1", BusinessProfile(name="B"))
+    await session.start()
+    # Observe session.closed through the events iterator.
+    async for _ in session.events():
+        pass
+
+    await session.close()
+
+    assert not conn.session.close_sent
+    assert not client.closed
+
+
+async def test_sideband_retries_transient_connect_once_and_greets_once() -> None:
+    from contextlib import asynccontextmanager
+
+    conn = FakeSidebandConnection(events=[])
+    client = FakeClient(conn)
+    attempts = 0
+    detached = False
+
+    @asynccontextmanager
+    async def connect(**kwargs):
+        nonlocal attempts, detached
+        attempts += 1
+        if attempts == 1:
+            raise OSError("temporary disconnect")
+        try:
+            yield conn
+        finally:
+            detached = True
+
+    client.live.sideband.connect = connect
+    session = OpenAILiveSidebandSession(client, "live_retry", BusinessProfile(name="B"))
+    await session.start()
+    assert attempts == 2
+    assert len(conn.session.instructions.appended) == 1
+    await session.close()
+    assert detached
+    assert not conn.session.close_sent
+
+
+async def test_sideband_does_not_retry_rejected_credentials() -> None:
+    from contextlib import asynccontextmanager
+
+    conn = FakeSidebandConnection(events=[])
+    client = FakeClient(conn)
+    attempts = 0
+
+    @asynccontextmanager
+    async def connect(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise InvalidStatus(
+            Response(status_code=401, reason_phrase="Unauthorized", headers=Headers())
+        )
+        yield conn
+
+    client.live.sideband.connect = connect
+    session = OpenAILiveSidebandSession(client, "live_auth", BusinessProfile(name="B"))
+    with pytest.raises(VoiceSessionError, match="API key"):
+        await session.start()
+    assert attempts == 1
+    await session.close()
+
+
+async def test_primary_session_starts_greets_and_finalizes(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    conn = FakeSidebandConnection(
+        events=[
+            SessionStartedEvent(type="session.started", event_id="e1", session=session_resource()),
+            SessionClosedEvent(
+                type="session.closed",
+                event_id="e2",
+                session=session_resource(),
+                reason="close_requested",
+                usage={"seconds": 1},
+            ),
+        ]
+    )
+    conn.session.start = AsyncMock()
+    client = FakeClient(conn)
+    client.live.connect = lambda: FakeSidebandManager(conn)
+    monkeypatch.setattr("app.voice.openai_live.AsyncOpenAI", lambda **kwargs: client)
+    settings = make_settings()
+    tenant = make_tenant(settings)
+    voice = OpenAILiveVoiceSession(settings, tenant)
+    await voice.start()
+    conn.session.start.assert_awaited_once_with(session=build_session_config(settings, tenant))
+    assert len(conn.session.instructions.appended) == 1
+    await voice.close()
+    assert conn.session.close_sent
+    assert client.closed
+    assert voice._finalized

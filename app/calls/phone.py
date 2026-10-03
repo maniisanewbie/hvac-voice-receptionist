@@ -1,0 +1,529 @@
+"""Phone call orchestration for OpenAI direct SIP.
+
+`PhoneCallService` turns a verified `live.transport.incoming` webhook into a
+running call: dedupe -> tenant routing -> admission control -> accept ->
+sideband attach -> `VoiceAgentBridge` over the existing receptionist agent ->
+REFER/HANGUP teardown. Webhook handling never blocks on network calls; all
+provider I/O happens in tracked background tasks.
+
+Only SIP header names, session ids, and PII-free intake summaries are logged —
+never header values, phone numbers, transcripts, keys, or payloads.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+from openai import APIConnectionError, APIStatusError
+from pydantic import SecretStr
+
+from app.agent.dependencies import AgentDependencies
+from app.calls.bridge import VoiceAgentBridge
+from app.calls.summary import log_call_summary
+from app.telephony.call import CallContext, SipCallControl
+from app.telephony.openai_sip import (
+    IncomingSipCall,
+    InvalidWebhookError,
+    MalformedWebhookError,
+    api_error_code,
+    parse_incoming_call,
+)
+from app.telephony.sip import called_number, caller_number
+from app.tenants.models import Tenant, openai_webhook_secret_for
+from app.tenants.registry import TenantRegistry
+from app.voice.session import (
+    SessionEvent,
+    SteerableVoiceSession,
+    UsageEvent,
+    VoiceEvent,
+    VoiceSessionError,
+)
+
+if TYPE_CHECKING:
+    from pydantic_ai import Agent
+
+    from app.core.config import Settings
+
+logger = logging.getLogger(__name__)
+
+DEDUPE_TTL_SECONDS = 3600.0
+SHUTDOWN_TIMEOUT_SECONDS = 10.0
+TEARDOWN_TIMEOUT_SECONDS = 20.0
+
+SIP_NOT_FOUND = 404
+SIP_TEMPORARILY_UNAVAILABLE = 480
+SIP_BUSY_HERE = 486
+
+TRANSFER_FAILED_INSTRUCTION = (
+    "The transfer to a team member did not go through. Apologize briefly, "
+    "offer to take a message, and make sure the caller's name and callback "
+    "number are recorded."
+)
+
+
+class SipProvider(Protocol):
+    """Telephony adapter boundary used by `PhoneCallService`."""
+
+    def verify_webhook(
+        self, payload: bytes, headers: Any, *, secret: SecretStr, tenant: Tenant | None
+    ) -> None:
+        """Verify the webhook signature or raise `InvalidWebhookError`."""
+        ...
+
+    async def accept(self, tenant: Tenant, session_id: str) -> None:
+        """Accept the incoming call."""
+        ...
+
+    async def reject(self, tenant: Tenant | None, session_id: str, status_code: int) -> None:
+        """Best-effort SIP reject for calls we will not take."""
+        ...
+
+    def attach(self, tenant: Tenant, session_id: str) -> SteerableVoiceSession:
+        """Attach a sideband voice session to an accepted call."""
+        ...
+
+    def call_control(
+        self,
+        tenant: Tenant,
+        session_id: str,
+        *,
+        on_transfer_failed: Callable[[], Awaitable[None]] | None = None,
+    ) -> SipCallControl:
+        """Create REFER/HANGUP control for one call."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookResult:
+    http_status: int
+    status: str
+
+
+EndReason = Literal[
+    "remote",
+    "idle_timeout",
+    "max_duration",
+    "shutdown",
+    "sideband_lost",
+    "accept_failed",
+    "accept_unknown",
+    "not_owner",
+    "attach_failed",
+]
+
+
+class _RunningCall:
+    def __init__(self, tenant: Tenant, session_id: str) -> None:
+        self.tenant = tenant
+        self.session_id = session_id
+        self.stop = asyncio.Event()
+        self.remote_ended = False
+        self.control: SipCallControl | None = None
+
+
+class PhoneCallService:
+    """Turns verified OpenAI SIP webhooks into running agent calls."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        tenants: TenantRegistry,
+        agent: Agent,
+        provider: SipProvider,
+    ) -> None:
+        self._settings = settings
+        self._tenants = tenants
+        self._agent = agent
+        self._provider = provider
+        self._closing = False
+        # session_id -> insert time; OpenAI may retry webhooks within seconds.
+        self._seen: dict[str, float] = {}
+        self._active: dict[str, _RunningCall] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._teardowns: set[asyncio.Task[None]] = set()
+
+    @property
+    def closing(self) -> bool:
+        return self._closing
+
+    # -- webhook entry point -------------------------------------------------
+
+    async def receive_webhook(
+        self, payload: bytes, headers: Any, *, tenant_id: str | None = None
+    ) -> WebhookResult:
+        """Verify and route an incoming webhook; always returns fast."""
+        if self._closing:
+            return WebhookResult(503, "shutting_down")
+
+        path_tenant: Tenant | None = None
+        if tenant_id is not None:
+            path_tenant = await self._tenants.get(tenant_id)
+            if path_tenant is None:
+                # Same response as a bad signature so the endpoint cannot be
+                # used to enumerate tenant ids.
+                logger.warning("Webhook for unknown tenant id %r", tenant_id)
+                return WebhookResult(401, "invalid_signature")
+
+        secret = openai_webhook_secret_for(path_tenant, self._settings)
+        if secret is None:
+            logger.error("No OpenAI webhook secret configured; cannot verify signatures.")
+            return WebhookResult(503, "not_configured")
+
+        try:
+            self._provider.verify_webhook(payload, headers, secret=secret, tenant=path_tenant)
+        except InvalidWebhookError:
+            return WebhookResult(401, "invalid_signature")
+        except RuntimeError:
+            logger.error("No OpenAI API key configured; cannot verify webhooks.")
+            return WebhookResult(503, "not_configured")
+
+        try:
+            call = parse_incoming_call(payload)
+        except MalformedWebhookError:
+            return WebhookResult(400, "malformed")
+        if call is None:
+            return WebhookResult(200, "ignored")
+
+        accepted = await self.handle_incoming_call(call, tenant=path_tenant)
+        return WebhookResult(200, "accepted" if accepted else "duplicate")
+
+    # -- admission ------------------------------------------------------------
+
+    def _prune_seen(self) -> None:
+        cutoff = time.monotonic() - DEDUPE_TTL_SECONDS
+        for key in [k for k, at in self._seen.items() if at < cutoff and k not in self._active]:
+            del self._seen[key]
+
+    def _track(self, coro: Awaitable[None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _reject(self, tenant: Tenant | None, session_id: str, status_code: int) -> None:
+        try:
+            await self._provider.reject(tenant, session_id, status_code)
+        except APIStatusError as exc:
+            if api_error_code(exc) != "decision_already_made":
+                logger.warning(
+                    "Reject %s failed: status=%s request_id=%s",
+                    status_code,
+                    exc.status_code,
+                    exc.request_id,
+                )
+        except Exception as exc:
+            logger.warning("Reject %s failed: %s", status_code, type(exc).__name__)
+
+    async def handle_incoming_call(
+        self, call: IncomingSipCall, *, tenant: Tenant | None = None
+    ) -> bool:
+        """Dedupe, route, and admit one incoming call; spawn `_run_call`."""
+        self._prune_seen()
+        if call.session_id in self._seen:
+            logger.info("Duplicate incoming-call webhook for session %s", call.session_id)
+            return False
+        self._seen[call.session_id] = time.monotonic()
+
+        logger.info(
+            "Incoming SIP call: session=%s media=%s",
+            call.session_id,
+            call.media_security,
+        )
+        if call.media_security == "rtp":
+            logger.warning("Incoming call %s offers unencrypted media (rtp)", call.session_id)
+
+        resolved = tenant
+        route = "path" if tenant is not None else "called_number"
+        if resolved is None:
+            resolved = await self._tenants.get_by_phone_number(
+                called_number(call.sip_headers) or ""
+            )
+        if resolved is None:
+            resolved = await self._tenants.get_default()
+            route = "default"
+
+        if self._closing:
+            self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
+            return True
+        if resolved is None:
+            logger.warning(
+                "No tenant for call %s; SIP header names: %s",
+                call.session_id,
+                sorted({h.name for h in call.sip_headers}),
+            )
+            self._track(self._reject(None, call.session_id, SIP_NOT_FOUND))
+            return True
+        if not resolved.enabled:
+            self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
+            return True
+        limit = resolved.max_concurrent_calls
+        if limit is not None and self.active_calls(resolved.id) >= limit:
+            self._track(self._reject(resolved, call.session_id, SIP_BUSY_HERE))
+            return True
+
+        running = _RunningCall(resolved, call.session_id)
+        self._active[call.session_id] = running
+        logger.info("Routing call %s to tenant %s (%s)", call.session_id, resolved.id, route)
+        self._track(self._run_call(running, call))
+        return True
+
+    def active_calls(self, tenant_id: str | None = None) -> int:
+        if tenant_id is None:
+            return len(self._active)
+        return sum(1 for call in self._active.values() if call.tenant.id == tenant_id)
+
+    # -- call lifecycle ---------------------------------------------------------
+
+    async def _run_call(self, running: _RunningCall, call: IncomingSipCall) -> None:
+        tenant = running.tenant
+        session_id = call.session_id
+        end_reason: EndReason = "accept_failed"
+        billed_seconds = 0.0
+        voice: SteerableVoiceSession | None = None
+        deps: AgentDependencies | None = None
+
+        async def notify_transfer_failed() -> None:
+            if voice is not None:
+                await voice.send_instruction(TRANSFER_FAILED_INSTRUCTION)
+
+        try:
+            # Have a cleanup handle before any request can accept the call.
+            # Cancellation or a sideband-constructor error must not orphan it.
+            control = self._provider.call_control(
+                tenant, session_id, on_transfer_failed=notify_transfer_failed
+            )
+            running.control = control
+            end_reason = "accept_unknown"
+            try:
+                await self._provider.accept(tenant, session_id)
+            except Exception as exc:
+                if (
+                    isinstance(exc, APIStatusError)
+                    and api_error_code(exc) == "decision_already_made"
+                ):
+                    logger.info("Call %s already decided elsewhere; standing down", session_id)
+                    end_reason = "not_owner"
+                    return
+                if isinstance(exc, APIStatusError):
+                    logger.error(
+                        "Accept failed for %s: status=%s code=%s request_id=%s",
+                        session_id,
+                        exc.status_code,
+                        api_error_code(exc),
+                        exc.request_id,
+                    )
+                    if api_error_code(exc) == "session_id_not_found":
+                        logger.error(
+                            "Hint: the OpenAI API key must belong to the same "
+                            "project as the SIP trunk and webhook."
+                        )
+                else:
+                    logger.error("Accept failed for %s: %s", session_id, type(exc).__name__)
+                uncertain = isinstance(exc, (APIConnectionError, TimeoutError)) or (
+                    isinstance(exc, APIStatusError)
+                    and (exc.status_code == 408 or exc.status_code >= 500)
+                )
+                if not uncertain:
+                    end_reason = "accept_failed"
+                    await self._reject(tenant, session_id, SIP_TEMPORARILY_UNAVAILABLE)
+                    return
+                # A timeout/5xx can arrive after acceptance. Attach to the same
+                # session to recover; never resend the accept decision.
+                logger.warning("Accept outcome unknown for %s; attempting sideband", session_id)
+            else:
+                end_reason = "attach_failed"
+
+            if running.stop.is_set():
+                end_reason = "shutdown"
+                return
+            deps = AgentDependencies(
+                settings=self._settings,
+                agent=self._agent,
+                business=tenant.business,
+                call=CallContext(
+                    channel="phone",
+                    tenant_id=tenant.id,
+                    caller_number=caller_number(call.sip_headers),
+                    called_number=called_number(call.sip_headers),
+                    provider_session_id=session_id,
+                ),
+                call_control=control,
+            )
+
+            try:
+                voice = self._provider.attach(tenant, session_id)
+                await voice.start()
+            except Exception as exc:
+                logger.error("Sideband attach failed for %s: %s", session_id, type(exc).__name__)
+                if end_reason == "accept_unknown":
+                    await self._reject(tenant, session_id, SIP_TEMPORARILY_UNAVAILABLE)
+                end_reason = "attach_failed"
+                await self._fallback(control)
+                return
+
+            logger.info("Phone conversation ready: tenant=%s session=%s", tenant.id, session_id)
+            end_reason, billed_seconds = await self._run_bridge(running, voice, deps)
+            if end_reason == "remote":
+                running.remote_ended = True
+            elif end_reason == "sideband_lost":
+                await self._fallback(control)
+        except asyncio.CancelledError:
+            if end_reason not in ("not_owner", "accept_failed"):
+                end_reason = "shutdown"
+            raise
+        except Exception as exc:
+            logger.error("Call %s failed: %s", session_id, type(exc).__name__)
+            if running.control is None:
+                await self._reject(tenant, session_id, SIP_TEMPORARILY_UNAVAILABLE)
+        finally:
+            await self._teardown(running, deps, voice, end_reason, billed_seconds)
+
+    async def _run_bridge(
+        self,
+        running: _RunningCall,
+        voice: SteerableVoiceSession,
+        deps: AgentDependencies,
+    ) -> tuple[EndReason, float]:
+        billed = 0.0
+        remote_ended = False
+        idle_ended = False
+
+        async def emit(event: VoiceEvent) -> None:
+            nonlocal billed, remote_ended, idle_ended
+            if isinstance(event, UsageEvent):
+                billed = event.seconds
+            elif isinstance(event, SessionEvent) and event.kind == "error":
+                raise VoiceSessionError("The phone voice provider reported an error.")
+            elif isinstance(event, SessionEvent) and event.kind == "ended":
+                if event.detail == "idle_timeout":
+                    idle_ended = True
+                else:
+                    remote_ended = True
+
+        bridge = VoiceAgentBridge(
+            voice, deps, idle_timeout_seconds=self._settings.realtime_voice_idle_timeout_seconds
+        )
+        bridge_task = asyncio.create_task(bridge.run(emit))
+        stop_task = asyncio.create_task(running.stop.wait())
+        try:
+            timeout = self._settings.phone_max_call_seconds or None
+            done, _ = await asyncio.wait(
+                {bridge_task, stop_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if running.stop.is_set():
+                return "shutdown", billed
+            if not done:
+                return "max_duration", billed
+            if bridge_task in done:
+                if idle_ended:
+                    return "idle_timeout", billed
+                if remote_ended:
+                    return "remote", billed
+                if exc := bridge_task.exception():
+                    logger.warning(
+                        "Bridge raised for %s: %s", running.session_id, type(exc).__name__
+                    )
+                return "sideband_lost", billed
+            return "shutdown", billed
+        finally:
+            bridge_task.cancel()
+            stop_task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(bridge_task, stop_task, return_exceptions=True)
+
+    async def _fallback(self, control: SipCallControl) -> None:
+        """Voice path is gone: transfer to staff if possible, else hang up."""
+        if control.can_transfer:
+            state = await control.transfer_now()
+            if state != "failed":
+                return
+        await control.hang_up()
+
+    async def _teardown(
+        self,
+        running: _RunningCall,
+        deps: AgentDependencies | None,
+        voice: SteerableVoiceSession | None,
+        end_reason: EndReason,
+        billed_seconds: float,
+    ) -> None:
+        """Shielded teardown: cancellation must not skip hang-up/close/summary."""
+
+        async def do_teardown() -> None:
+            try:
+                await self._teardown_call(running, deps, voice, end_reason, billed_seconds)
+            finally:
+                self._active.pop(running.session_id, None)
+
+        task = asyncio.create_task(do_teardown())
+        self._teardowns.add(task)
+        task.add_done_callback(self._teardowns.discard)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Teardown failed for session %s", running.session_id)
+
+    async def _teardown_call(
+        self,
+        running: _RunningCall,
+        deps: AgentDependencies | None,
+        voice: SteerableVoiceSession | None,
+        end_reason: EndReason,
+        billed_seconds: float,
+    ) -> None:
+        control = running.control
+        if control is not None:
+            with contextlib.suppress(Exception):
+                await control.aclose()
+            if (
+                not running.remote_ended
+                and end_reason not in ("not_owner", "accept_failed")
+                and control.transfer_state not in ("requested", "unknown")
+            ):
+                await control.hang_up()
+        if voice is not None:
+            try:
+                await voice.close()
+            except Exception:
+                logger.exception("Failed to close sideband session")
+        if deps is not None:
+            log_call_summary(deps)
+        logger.info(
+            "Phone call ended: tenant=%s session=%s reason=%s billed=%.1fs transfer=%s",
+            running.tenant.id,
+            running.session_id,
+            end_reason,
+            billed_seconds,
+            control.transfer_state if control is not None else "none",
+        )
+
+    # -- shutdown ---------------------------------------------------------------
+
+    async def aclose(self) -> None:
+        """Stop accepting calls, signal active calls to end, and drain tasks."""
+        self._closing = True
+        for call in self._active.values():
+            call.stop.set()
+        if self._tasks:
+            _, pending = await asyncio.wait(self._tasks, timeout=SHUTDOWN_TIMEOUT_SECONDS)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        # Teardowns run shielded inside the call tasks; wait for in-flight
+        # hang-ups/closes so provider clients are not closed underneath them.
+        if self._teardowns:
+            _, pending = await asyncio.wait(self._teardowns, timeout=TEARDOWN_TIMEOUT_SECONDS)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)

@@ -1,0 +1,49 @@
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from app.main import app
+
+
+def test_app_imports() -> None:
+    assert isinstance(app, FastAPI)
+
+
+async def test_health() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_ready_missing_config_is_503_without_secrets() -> None:
+    from fastapi.testclient import TestClient
+
+    with TestClient(app) as client:
+        response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_configured", "scope": "phone_configuration"}
+
+
+def test_ready_checks_enabled_tenants_and_shutdown() -> None:
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from app.core.config import Settings
+    from app.tenants.registry import load_tenant_registry
+
+    with TestClient(app) as client:
+        app.state.settings = Settings(
+            groq_api_key="PRIVATE",
+            realtime_voice_api_key="PRIVATE",
+            openai_webhook_secret="PRIVATE",
+        )
+        app.state.tenants = load_tenant_registry(app.state.settings)
+        app.state.phone_calls = SimpleNamespace(closing=False)
+        response = client.get("/ready")
+        assert response.status_code == 200
+        assert response.json()["status"] == "configured"
+        assert "PRIVATE" not in response.text
+        app.state.phone_calls.closing = True
+        assert client.get("/ready").status_code == 503

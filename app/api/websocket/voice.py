@@ -1,0 +1,191 @@
+"""WebSocket endpoint bridging the browser client to a voice session.
+
+This is the browser channel: audio is relayed through this server. Phone calls
+arrive over direct SIP instead (see `app.telephony` and `app.calls.phone`) and
+reuse the same `VoiceAgentBridge` and agent.
+
+Client protocol: the client sends binary frames of mono PCM16 audio at
+`SAMPLE_RATE`; the server sends binary frames of synthesized PCM16 audio and
+JSON text frames of type `transcript`, `status`, `usage`, `intake`, or `error`.
+"""
+
+import asyncio
+import contextlib
+import logging
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, WebSocketException, status
+from starlette.websockets import WebSocketState
+
+from app.agent.dependencies import AgentDependencies
+from app.calls.bridge import VoiceAgentBridge
+from app.calls.summary import log_call_summary
+from app.telephony.call import CallContext
+from app.tenants.models import Tenant, openai_api_key_for
+from app.voice.openai_live import OpenAILiveVoiceSession
+from app.voice.session import (
+    AudioOutputEvent,
+    DelegationRequestEvent,
+    SessionEvent,
+    TranscriptEvent,
+    UsageEvent,
+    VoiceEvent,
+    VoiceSession,
+    VoiceSessionError,
+    VoiceSessionFactory,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+GENERIC_FAILURE = "The voice session failed unexpectedly. Check the server logs."
+
+
+async def get_tenant(websocket: WebSocket) -> Tenant:
+    """Resolve `?tenant=<id>` (or the default tenant) for this connection."""
+    registry = websocket.app.state.tenants
+    tenant_id = websocket.query_params.get("tenant")
+    tenant = (
+        await registry.get(tenant_id) if tenant_id is not None else await registry.get_default()
+    )
+    if tenant is None or not tenant.enabled:
+        raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason="Unknown tenant.")
+    return tenant
+
+
+async def get_agent_dependencies(
+    websocket: WebSocket, tenant: Annotated[Tenant, Depends(get_tenant)]
+) -> AgentDependencies | None:
+    """Build per-call agent dependencies; None when no Groq key is configured."""
+    agent = websocket.app.state.agent
+    if agent is None:
+        return None
+    return AgentDependencies(
+        settings=websocket.app.state.settings,
+        agent=agent,
+        business=tenant.business,
+        call=CallContext(channel="browser", tenant_id=tenant.id),
+    )
+
+
+def get_voice_session_factory() -> VoiceSessionFactory:
+    """Return the voice session constructor used for new connections."""
+    return OpenAILiveVoiceSession
+
+
+TenantDep = Annotated[Tenant, Depends(get_tenant)]
+AgentDeps = Annotated[AgentDependencies | None, Depends(get_agent_dependencies)]
+SessionFactory = Annotated[VoiceSessionFactory, Depends(get_voice_session_factory)]
+
+
+async def _send_error(websocket: WebSocket, message: str) -> None:
+    with contextlib.suppress(Exception):
+        await websocket.send_json({"type": "error", "message": message})
+
+
+@router.websocket("/ws/voice")
+async def voice_ws(
+    websocket: WebSocket,
+    tenant: TenantDep,
+    deps: AgentDeps,
+    session_factory: SessionFactory,
+) -> None:
+    await websocket.accept()
+    settings = websocket.app.state.settings
+    if deps is None:
+        await _send_error(websocket, "Reasoning agent is not configured (missing GROQ_API_KEY).")
+        await websocket.close(code=1011)
+        return
+    if openai_api_key_for(tenant, settings) is None:
+        await _send_error(
+            websocket, "Realtime voice is not configured (missing REALTIME_VOICE_API_KEY)."
+        )
+        await websocket.close(code=1011)
+        return
+
+    voice = session_factory(settings, tenant)
+
+    async def send_intake() -> None:
+        await websocket.send_json({"type": "intake", "intake": deps.intake.model_dump(mode="json")})
+
+    bridge = VoiceAgentBridge(
+        voice,
+        deps,
+        idle_timeout_seconds=settings.realtime_voice_idle_timeout_seconds,
+        on_turn_complete=send_intake,
+    )
+
+    async def emit(event: VoiceEvent) -> None:
+        if isinstance(event, AudioOutputEvent):
+            await websocket.send_bytes(event.data)
+        elif isinstance(event, TranscriptEvent):
+            await websocket.send_json(
+                {"type": "transcript", "role": event.role, "text": event.text}
+            )
+        elif isinstance(event, DelegationRequestEvent):
+            await websocket.send_json({"type": "status", "kind": "thinking", "detail": None})
+        elif isinstance(event, SessionEvent):
+            await websocket.send_json(
+                {"type": "status", "kind": event.kind, "detail": event.detail}
+            )
+        elif isinstance(event, UsageEvent):
+            await websocket.send_json({"type": "usage", "seconds": event.seconds})
+
+    async def client_to_voice() -> None:
+        pending = b""
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                return
+            chunk = message.get("bytes")
+            if not chunk:
+                continue
+            data = pending + chunk
+            aligned = len(data) - len(data) % 2
+            pending = data[aligned:]
+            if aligned:
+                await voice.send_audio(data[:aligned])
+
+    tasks: list[asyncio.Task[None]] = []
+    try:
+        await voice.start()
+        await emit(SessionEvent(kind="started"))
+        tasks = [
+            asyncio.create_task(client_to_voice()),
+            asyncio.create_task(bridge.run(emit)),
+        ]
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    except WebSocketDisconnect:
+        pass
+    except VoiceSessionError as exc:
+        logger.warning("Voice session error: %s", exc)
+        await _send_error(websocket, str(exc))
+    except Exception:
+        logger.exception("Voice session failed")
+        await _send_error(websocket, GENERIC_FAILURE)
+    finally:
+        # Shielded so teardown completes even if this handler is cancelled:
+        # an unclosed GPT-Live session keeps billing until it times out.
+        await asyncio.shield(asyncio.create_task(_teardown(tasks, voice, websocket, deps)))
+
+
+async def _teardown(
+    tasks: list[asyncio.Task[None]],
+    voice: VoiceSession,
+    websocket: WebSocket,
+    deps: AgentDependencies,
+) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        await voice.close()
+    except Exception:
+        logger.exception("Failed to close voice session")
+    log_call_summary(deps)
+    if websocket.client_state is WebSocketState.CONNECTED:
+        with contextlib.suppress(Exception):
+            await websocket.close()
