@@ -45,7 +45,7 @@ async def test_shutdown_closes_calls_before_provider_and_agent(monkeypatch, fail
         ),
     )
     monkeypatch.setattr(main, "create_agent", lambda settings: agent_context())
-    monkeypatch.setattr(main, "check_groq_model", model_check)
+    monkeypatch.setattr(main, "check_reasoning_model", model_check)
     monkeypatch.setattr(main, "OpenAISipProvider", Provider)
     monkeypatch.setattr(main, "PhoneCallService", PhoneCalls)
     try:

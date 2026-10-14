@@ -32,6 +32,11 @@ AGENT_ERROR_FALLBACK = "Sorry, I'm having trouble on my end. Could you say that 
 AGENT_TIMEOUT_FALLBACK = (
     "Sorry, that's taking me a moment longer than expected. Could you repeat that?"
 )
+# Spoken once per delegation when reasoning is slow, so the caller never sits in
+# silence. A client delegation may receive several commentary updates:
+# https://developers.openai.com/api/docs/guides/live-delegation
+HOLD_MESSAGE = "One moment while I take care of that."
+HOLD_AFTER_SECONDS = 4.0
 
 ROLE_LABELS = {"user": "Caller", "assistant": "Assistant"}
 MAX_TRANSCRIPT_SEGMENTS = 30
@@ -53,11 +58,13 @@ class VoiceAgentBridge:
         settle_seconds: float = 0.3,
         max_settle_seconds: float = 1.5,
         idle_timeout_seconds: float = 0.0,
+        hold_after_seconds: float = HOLD_AFTER_SECONDS,
         on_turn_complete: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._voice = voice
         self._deps = deps
         self._on_turn_complete = on_turn_complete
+        self._hold_after_seconds = hold_after_seconds
         self._settle_seconds = settle_seconds
         self._max_settle_seconds = max_settle_seconds
         self._idle_timeout_seconds = idle_timeout_seconds
@@ -134,6 +141,22 @@ class VoiceAgentBridge:
             )
             self._delivery_failed.set()
 
+    async def _send_hold(self, delegation_id: str, sending: asyncio.Event) -> None:
+        await asyncio.sleep(self._hold_after_seconds)
+        sending.set()
+        logger.info("Delegation %s is slow; sending hold message", delegation_id)
+        await self._respond(HOLD_MESSAGE, delegation_id)
+
+    @staticmethod
+    async def _finish_hold(hold: asyncio.Task[None], sending: asyncio.Event) -> None:
+        """Cancel a pending hold, or let an in-flight one land before the reply."""
+        if sending.is_set():
+            await hold
+            return
+        hold.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await hold
+
     async def _handle_delegation(self, delegation_id: str) -> None:
         # Serialize transcript snapshots as well as model runs. Otherwise two
         # overlapping delegations race to consume the same caller fragments.
@@ -148,22 +171,30 @@ class VoiceAgentBridge:
             return
         request = self._snapshot_transcript()
         started = time.monotonic()
+        sending = asyncio.Event()
+        hold = asyncio.create_task(self._send_hold(delegation_id, sending))
+        answered = False
         try:
             output = await process_user_message(request, self._deps)
         except TimeoutError:
             logger.error("Agent timed out for delegation %s", delegation_id)
-            await self._respond(AGENT_TIMEOUT_FALLBACK, delegation_id)
-            return
+            reply = AGENT_TIMEOUT_FALLBACK
         except Exception as exc:
             # Provider exceptions can contain prompts, caller data, or headers.
             logger.error(
                 "Agent run failed for delegation %s (%s)", delegation_id, type(exc).__name__
             )
-            await self._respond(AGENT_ERROR_FALLBACK, delegation_id)
-            return
-        logger.info("Delegation %s answered in %.2fs", delegation_id, time.monotonic() - started)
-        await self._respond(output or AGENT_ERROR_FALLBACK, delegation_id)
-        if self._on_turn_complete is not None:
+            reply = AGENT_ERROR_FALLBACK
+        else:
+            logger.info(
+                "Delegation %s answered in %.2fs", delegation_id, time.monotonic() - started
+            )
+            reply = output or AGENT_ERROR_FALLBACK
+            answered = True
+        finally:
+            await self._finish_hold(hold, sending)
+        await self._respond(reply, delegation_id)
+        if answered and self._on_turn_complete is not None:
             try:
                 async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
                     await self._on_turn_complete()

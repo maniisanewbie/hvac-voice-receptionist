@@ -2,10 +2,15 @@ import asyncio
 import logging
 
 from groq import AsyncGroq
-from pydantic_ai import Agent, RunContext
+from openai import AsyncOpenAI
+from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.groq import GroqModel, GroqModelSettings
+from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.groq import GroqProvider
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.settings import ModelSettings
 
 from app.agent.dependencies import AgentDependencies
 from app.agent.prompts import RECEPTIONIST_INSTRUCTIONS, call_context_instructions
@@ -19,25 +24,47 @@ MAX_HISTORY_MESSAGES = 60
 MODEL_CHECK_TIMEOUT_SECONDS = 5.0
 
 
-def _call_context(ctx: RunContext[AgentDependencies]) -> str:
-    return call_context_instructions(ctx.deps)
+def build_turn_prompt(message: str, dependencies: AgentDependencies) -> str:
+    """The caller excerpt followed by the current call state.
+
+    Per-turn state (local time, intake) goes in the user turn, not the
+    instructions, so the system prompt, tools, and earlier history form a stable
+    prefix that OpenAI and Groq can prompt-cache (faster, cheaper, and on Groq
+    exempt from rate limits): https://console.groq.com/docs/prompt-caching
+    """
+    return f"{message}\n\n<call_state>\n{call_context_instructions(dependencies)}\n</call_state>"
+
+
+def _build_model(settings: Settings) -> tuple[Model, ModelSettings]:
+    api_key = settings.reasoning_api_key()
+    if api_key is None:
+        raise RuntimeError(
+            f"{settings.reasoning_key_name} is not configured; "
+            "the reasoning agent cannot be created."
+        )
+    if settings.reasoning_provider == "groq":
+        groq_settings = GroqModelSettings()
+        if settings.groq_reasoning_effort is not None:
+            groq_settings["groq_reasoning_effort"] = settings.groq_reasoning_effort
+        provider = GroqProvider(api_key=api_key.get_secret_value())
+        return GroqModel(settings.groq_model, provider=provider), groq_settings
+    # Responses API; store=False keeps caller details out of OpenAI's stored
+    # responses. https://developers.openai.com/api/docs/models/gpt-5.4-mini
+    openai_settings = OpenAIResponsesModelSettings(openai_store=False)
+    if settings.openai_reasoning_effort is not None:
+        openai_settings["openai_reasoning_effort"] = settings.openai_reasoning_effort
+    provider = OpenAIProvider(api_key=api_key.get_secret_value())
+    model = OpenAIResponsesModel(settings.openai_reasoning_model, provider=provider)
+    return model, openai_settings
 
 
 def create_agent(settings: Settings) -> Agent[AgentDependencies, str]:
-    """Build the HVAC receptionist agent backed by the configured Groq model."""
-    if settings.groq_api_key is None:
-        raise RuntimeError("GROQ_API_KEY is not configured; the reasoning agent cannot be created.")
-    model = GroqModel(
-        settings.groq_model,
-        provider=GroqProvider(api_key=settings.groq_api_key.get_secret_value()),
-    )
-    model_settings = GroqModelSettings()
-    if settings.groq_reasoning_effort is not None:
-        model_settings["groq_reasoning_effort"] = settings.groq_reasoning_effort
+    """Build the HVAC receptionist agent on the configured reasoning provider."""
+    model, model_settings = _build_model(settings)
     return Agent(
         model,
         name="hvac_receptionist_agent",
-        instructions=[RECEPTIONIST_INSTRUCTIONS, _call_context],
+        instructions=RECEPTIONIST_INSTRUCTIONS,
         deps_type=AgentDependencies,
         output_type=str,
         tools=RECEPTIONIST_TOOLS,
@@ -76,35 +103,39 @@ async def process_user_message(message: str, dependencies: AgentDependencies) ->
     async with conversation.lock:
         async with asyncio.timeout(AGENT_TIMEOUT_SECONDS):
             result = await dependencies.agent.run(
-                message, deps=dependencies, message_history=list(conversation.messages)
+                build_turn_prompt(message, dependencies),
+                deps=dependencies,
+                message_history=list(conversation.messages),
             )
         conversation.messages.extend(result.new_messages())
         trim_history(conversation.messages)
     return result.output.strip()
 
 
-async def check_groq_model(settings: Settings) -> None:
-    """Warn at startup when GROQ_MODEL is not available to the configured key.
+async def check_reasoning_model(settings: Settings) -> None:
+    """Warn at startup when the reasoning model is not available to the configured key.
 
     Purely diagnostic: failures are logged and never block the application.
     """
-    if settings.groq_api_key is None:
+    api_key = settings.reasoning_api_key()
+    if api_key is None:
         return
-    client = AsyncGroq(api_key=settings.groq_api_key.get_secret_value())
+    if settings.reasoning_provider == "groq":
+        client: AsyncGroq | AsyncOpenAI = AsyncGroq(api_key=api_key.get_secret_value())
+        model_name, setting = settings.groq_model, "GROQ_MODEL"
+    else:
+        client = AsyncOpenAI(api_key=api_key.get_secret_value())
+        model_name, setting = settings.openai_reasoning_model, "OPENAI_REASONING_MODEL"
     try:
         async with asyncio.timeout(MODEL_CHECK_TIMEOUT_SECONDS):
             models = await client.models.list()
     except Exception as exc:
-        logger.warning("Could not verify GROQ_MODEL availability (%s)", type(exc).__name__)
+        logger.warning("Could not verify %s availability (%s)", setting, type(exc).__name__)
         return
     finally:
         await client.close()
     available = {model.id for model in models.data}
-    if settings.groq_model in available:
-        logger.info("Groq reasoning model %s is available", settings.groq_model)
+    if model_name in available:
+        logger.info("Reasoning model %s is available", model_name)
     else:
-        logger.error(
-            "GROQ_MODEL %r is not available for this Groq API key; available models: %s",
-            settings.groq_model,
-            ", ".join(sorted(available)),
-        )
+        logger.error("%s %r is not available for the configured API key", setting, model_name)

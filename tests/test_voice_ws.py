@@ -58,7 +58,7 @@ def test_missing_agent_returns_error() -> None:
             message = ws.receive_json()
     assert message == {
         "type": "error",
-        "message": "Reasoning agent is not configured (missing GROQ_API_KEY).",
+        "message": "Reasoning agent is not configured (missing REALTIME_VOICE_API_KEY).",
     }
 
 

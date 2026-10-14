@@ -1,5 +1,7 @@
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.groq import GroqModel
+from pydantic_ai.models.openai import OpenAIResponsesModel
 
 from app.agent.agent import create_agent, process_user_message, trim_history
 from app.agent.dependencies import AgentDependencies
@@ -31,7 +33,7 @@ async def test_process_user_message_keeps_history() -> None:
     assert len(history) >= 2
     assert isinstance(history[0], ModelRequest)
     assert any(
-        isinstance(part, UserPromptPart) and part.content == "Caller: hello"
+        isinstance(part, UserPromptPart) and part.content.startswith("Caller: hello\n")
         for message in history
         if isinstance(message, ModelRequest)
         for part in message.parts
@@ -40,9 +42,52 @@ async def test_process_user_message_keeps_history() -> None:
     assert len(deps.conversation.messages) == len(history) + 1
 
 
-def test_agent_applies_configured_reasoning_effort() -> None:
-    settings = Settings(groq_api_key="test", groq_reasoning_effort="medium")
-    assert create_agent(settings).model_settings == {"groq_reasoning_effort": "medium"}
+async def test_instructions_stay_static_and_call_state_rides_the_user_turn() -> None:
+    settings = Settings(groq_api_key="test", realtime_voice_api_key="test")
+    agent = create_agent(settings)
+    deps = AgentDependencies(
+        settings=settings, agent=agent, business=BusinessProfile.from_settings(settings)
+    )
+    instructions: list[str | None] = []
+    prompts: list[str] = []
+
+    def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        prompts.append(messages[-1].parts[-1].content)
+        return ModelResponse(parts=[TextPart(content="ok")])
+
+    with agent.override(model=FunctionModel(model_fn)):
+        await process_user_message("Caller: hello", deps)
+        deps.intake.caller_name = "Dana"
+        await process_user_message("Caller: it's Dana", deps)
+
+    # Identical instructions every turn keep Groq's cacheable prefix intact.
+    assert instructions[0] == instructions[1]
+    assert "Dana" not in (instructions[1] or "")
+    assert "<call_state>" in prompts[1] and "caller name: Dana" in prompts[1]
+
+
+def test_groq_agent_applies_configured_reasoning_effort() -> None:
+    settings = Settings(
+        reasoning_provider="groq", groq_api_key="test", groq_reasoning_effort="medium"
+    )
+    agent = create_agent(settings)
+    assert isinstance(agent.model, GroqModel)
+    assert agent.model_settings == {"groq_reasoning_effort": "medium"}
+
+
+def test_openai_is_default_reasoning_provider_without_storage() -> None:
+    agent = create_agent(Settings(realtime_voice_api_key="test"))
+    assert isinstance(agent.model, OpenAIResponsesModel)
+    assert agent.model.model_name == "gpt-5.4-mini"
+    assert agent.model_settings == {"openai_store": False, "openai_reasoning_effort": "none"}
+
+
+def test_missing_reasoning_key_names_the_setting() -> None:
+    import pytest
+
+    with pytest.raises(RuntimeError, match="REALTIME_VOICE_API_KEY"):
+        create_agent(Settings(groq_api_key="test"))
 
 
 def test_trim_history_keeps_recent_messages_starting_on_request() -> None:

@@ -20,7 +20,7 @@ from app.telephony.call import CallContext
 
 def make_deps(**call_kwargs: str) -> AgentDependencies:
     settings = Settings(
-        groq_api_key="test",
+        realtime_voice_api_key="test",
         business_name="Polar Bear Heating",
         business_assistant_name="Riley",
         business_service_area="Springfield and nearby towns",
@@ -77,26 +77,27 @@ async def test_agent_registers_receptionist_tools() -> None:
     }
 
 
-async def test_instructions_include_business_caller_id_and_intake() -> None:
+async def test_model_sees_business_caller_id_and_intake() -> None:
     deps = make_deps(caller_number="+15551234567")
     deps.intake.caller_name = "Dana"
-    captured: list[str] = []
+    captured: list[tuple[str, str]] = []
 
     def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        captured.append(info.instructions or "")
+        captured.append((info.instructions or "", messages[-1].parts[-1].content))
         return ModelResponse(parts=[TextPart(content="Hi.")])
 
     with deps.agent.override(model=FunctionModel(fn)):
         await process_user_message("Caller: hello", deps)
 
-    instructions = captured[0]
+    instructions, prompt = captured[0]
     assert "Safety first" in instructions
-    assert "Polar Bear Heating" in instructions
-    assert "Your name is Riley" in instructions
-    assert "Springfield and nearby towns" in instructions
-    assert "Caller ID (unverified): +15551234567" in instructions
-    assert "caller name: Dana" in instructions
-    assert "still needed before booking: callback_phone, service_address" in instructions
+    assert prompt.startswith("Caller: hello\n")
+    assert "Polar Bear Heating" in prompt
+    assert "Your name is Riley" in prompt
+    assert "Springfield and nearby towns" in prompt
+    assert "Caller ID (unverified): +15551234567" in prompt
+    assert "caller name: Dana" in prompt
+    assert "still needed before booking: callback_phone, service_address" in prompt
 
 
 async def test_update_call_intake_records_details() -> None:

@@ -20,7 +20,7 @@ import base64
 import contextlib
 import logging
 from collections.abc import AsyncIterator
-from typing import Literal
+from typing import Literal, cast
 
 from openai import AsyncOpenAI
 from openai.resources.live.live import AsyncLiveConnection
@@ -274,7 +274,12 @@ class _LiveSessionBase:
                 event.usage.seconds,
             )
         elif isinstance(event, ErrorEvent) and event.type == "error":
-            logger.warning("Live session error: %s", event.error.code)
+            logger.warning(
+                "Live session error: type=%s code=%s param=%s",
+                event.error.type,
+                event.error.code,
+                event.error.param,
+            )
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
         """Yield mapped voice events until the connection ends."""
@@ -360,9 +365,9 @@ class OpenAILiveVoiceSession(_LiveSessionBase):
 
     async def send_audio(self, chunk: bytes) -> None:
         """Forward a PCM16 audio chunk to the Live session."""
-        await self._connection().session.input_audio.append(
-            audio=base64.b64encode(chunk).decode("ascii")
-        )
+        # Only primary sessions carry audio; the sideband has no input_audio.append.
+        conn = cast(AsyncLiveConnection, self._connection())
+        await conn.session.input_audio.append(audio=base64.b64encode(chunk).decode("ascii"))
 
     async def close(self) -> None:
         """Close the Live session, connection, and HTTP client; safe to call twice."""
@@ -383,16 +388,25 @@ class OpenAILiveSidebandSession(_LiveSessionBase):
     (owned by the provider) and is never closed here.
     """
 
-    def __init__(self, client: AsyncOpenAI, session_id: str, business: BusinessProfile) -> None:
+    def __init__(
+        self,
+        client: AsyncOpenAI,
+        session_id: str,
+        business: BusinessProfile,
+        *,
+        greet: bool = True,
+    ) -> None:
         super().__init__()
         self._client = client
         self._session_id = session_id
         self._business = business
+        self._greet = greet
 
     async def start(self) -> None:
-        """Attach the sideband and send the greeting instruction."""
+        """Attach the sideband and (unless re-attaching) send the greeting instruction."""
         try:
             async with asyncio.timeout(START_TIMEOUT_SECONDS):
+                conn: AsyncSidebandConnection | None = None
                 for attempt in range(SIDEBAND_CONNECT_ATTEMPTS):
                     try:
                         conn = await self._exit_stack.enter_async_context(
@@ -407,10 +421,12 @@ class OpenAILiveSidebandSession(_LiveSessionBase):
                             raise
                         logger.warning("Retrying sideband connection (%s)", type(exc).__name__)
                         await asyncio.sleep(0.25 * (attempt + 1))
+                assert conn is not None  # the loop either connected or raised
                 self._conn = conn
-                await conn.session.instructions.append(
-                    content=build_greeting(self._business), delegation_id=None
-                )
+                if self._greet:
+                    await conn.session.instructions.append(
+                        content=build_greeting(self._business), delegation_id=None
+                    )
         except Exception as exc:
             logger.error("Sideband attach failed: %s", type(exc).__name__)
             raise _connect_error(exc) from exc

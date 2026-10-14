@@ -11,6 +11,7 @@ from app.calls.bridge import (
     AGENT_ERROR_FALLBACK,
     AGENT_TIMEOUT_FALLBACK,
     EMPTY_REQUEST_FALLBACK,
+    HOLD_MESSAGE,
     VoiceAgentBridge,
 )
 from app.core.config import Settings
@@ -95,9 +96,66 @@ async def test_delegation_runs_agent_with_transcript() -> None:
     request = captured[0][-1]
     assert isinstance(request, ModelRequest)
     prompt = next(p for p in request.parts if isinstance(p, UserPromptPart)).content
-    assert prompt == "Caller: What's the capital of France?\nAssistant: One moment."
+    assert prompt.startswith("Caller: What's the capital of France?\nAssistant: One moment.\n")
     assert voice.responses == [("Paris is the capital.", "d1")]
     assert emitted[-1] == SessionEvent(kind="ended")
+
+
+async def test_slow_agent_sends_hold_message_then_answer() -> None:
+    async def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        await asyncio.sleep(0.2)
+        return ModelResponse(parts=[TextPart(content="Done.")])
+
+    deps, _ = make_deps(lambda messages, info: ModelResponse(parts=[]))
+    voice = FakeVoiceSession()
+    sent: list[tuple[str, str]] = []
+
+    async def send_response(text: str, *, delegation_id: str) -> None:
+        sent.append((text, delegation_id))
+        if text != HOLD_MESSAGE:
+            voice.queue.put_nowait(SessionEvent(kind="ended"))
+
+    voice.send_response = send_response
+    bridge = VoiceAgentBridge(voice, deps, settle_seconds=0, hold_after_seconds=0.05)
+    events = [TranscriptEvent(role="user", text="Book me."), DelegationRequestEvent("d1")]
+    with deps.agent.override(model=FunctionModel(function=model_fn)):
+        await collect(bridge, voice, events)
+    assert sent == [(HOLD_MESSAGE, "d1"), ("Done.", "d1")]
+
+
+async def test_hold_message_always_precedes_a_failure_fallback() -> None:
+    async def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        await asyncio.sleep(0.2)
+        raise RuntimeError("provider down")
+
+    deps, _ = make_deps(lambda messages, info: ModelResponse(parts=[]))
+    voice = FakeVoiceSession()
+    sent: list[tuple[str, str]] = []
+
+    async def send_response(text: str, *, delegation_id: str) -> None:
+        if text == HOLD_MESSAGE:
+            await asyncio.sleep(0.3)  # still sending when the agent fails
+        sent.append((text, delegation_id))
+        if text != HOLD_MESSAGE:
+            voice.queue.put_nowait(SessionEvent(kind="ended"))
+
+    voice.send_response = send_response
+    bridge = VoiceAgentBridge(voice, deps, settle_seconds=0, hold_after_seconds=0.05)
+    events = [TranscriptEvent(role="user", text="Hi."), DelegationRequestEvent("d1")]
+    with deps.agent.override(model=FunctionModel(function=model_fn)):
+        await collect(bridge, voice, events)
+    assert sent == [(HOLD_MESSAGE, "d1"), (AGENT_ERROR_FALLBACK, "d1")]
+
+
+async def test_fast_agent_sends_no_hold_message() -> None:
+    deps, model = make_deps(lambda messages, info: ModelResponse(parts=[TextPart(content="Hi.")]))
+    voice = FakeVoiceSession()
+    bridge = VoiceAgentBridge(voice, deps, settle_seconds=0, hold_after_seconds=0.5)
+    events = [TranscriptEvent(role="user", text="Hello?"), DelegationRequestEvent("d1")]
+    with deps.agent.override(model=model):
+        await collect(bridge, voice, events)
+    await asyncio.sleep(0.6)
+    assert voice.responses == [("Hi.", "d1")]
 
 
 async def test_delegation_empty_transcript_fallback() -> None:
@@ -139,7 +197,7 @@ async def test_delegation_waits_for_late_transcript() -> None:
         await collect(bridge, voice, [DelegationRequestEvent(delegation_id="d4")])
         await feeder
 
-    assert prompts == ["Caller: Tell me a joke."]
+    assert [p.split("\n\n<call_state>")[0] for p in prompts] == ["Caller: Tell me a joke."]
     assert voice.responses == [("Sure.", "d4")]
 
 
@@ -301,7 +359,10 @@ async def test_overlapping_turns_keep_history_and_new_caller_details() -> None:
             timeout=2,
         )
         await feeder
-    assert prompts == ["Caller: My AC is broken.", "Caller: My name is Dana."]
+    assert [p.split("\n\n<call_state>")[0] for p in prompts] == [
+        "Caller: My AC is broken.",
+        "Caller: My name is Dana.",
+    ]
     assert voice.responses == [("Reply 1", "first"), ("Reply 2", "second")]
 
 

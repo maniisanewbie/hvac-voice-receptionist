@@ -1,8 +1,8 @@
 # voice-ai-agent
 
 A realtime voice AI receptionist for HVAC companies. Callers talk to an OpenAI
-GPT-Live voice model; a Groq-hosted LLM behind a PydanticAI agent does the
-reasoning, triage, and call intake. Two channels:
+GPT-Live voice model; a PydanticAI agent (OpenAI `gpt-5.4-mini` by default, or
+Groq) does the reasoning, triage, and call intake. Two channels:
 
 - **Browser** — the built-in web UI at `GET /` relays audio over WebSocket.
 - **Phone** — direct SIP: the carrier (e.g. Telnyx) sends calls over TLS/SRTP
@@ -28,12 +28,19 @@ Run from the project directory:
 
 ```bash
 uv run python -m app.preflight
+uv run python -m app.preflight --auth
 uv run python -m app.preflight --live
 ```
 
 The first command validates local phone configuration and reports missing
-keys/secrets without printing their values. The optional `--live` command makes
-small billable requests: it runs the Groq receptionist and checks GPT-Live's
+keys/secrets without printing their values. `--auth` adds a free
+`GET /v1/models` check per enabled tenant's OpenAI key, catching expired or
+revoked keys (reported as `failed:<status>:<code>`), plus `reasoning_access`:
+with OpenAI reasoning, that the reasoning model is available to the key; with
+Groq, that the key allows at least 30K tokens/minute (Groq's free plan, 8K TPM,
+cannot sustain a phone call). The optional `--live` command
+runs the same checks and makes
+small billable requests: it runs the receptionist agent and checks GPT-Live's
 greeting transcript and non-silent PCM output. It feeds continuous silent input
 audio because Live needs an active audio stream even before the caller speaks.
 Use `--tenant <id>` to select a tenant for live checks. Exit status is 1 when
@@ -68,15 +75,19 @@ it does not prove that OpenAI accepted the call or that the caller heard audio.
 
 | Variable | Purpose |
 |---|---|
-| `GROQ_API_KEY` | Reasoning model key (required for any conversation). |
+| `REASONING_PROVIDER` | `openai` (default) or `groq`: backend for the reasoning agent. |
+| `OPENAI_REASONING_MODEL` | Default `gpt-5.4-mini` (uses `REALTIME_VOICE_API_KEY`). |
+| `OPENAI_REASONING_EFFORT` | `none` (default)/`low`/`medium`/`high`/`xhigh`. |
+| `GROQ_API_KEY` | Reasoning key when `REASONING_PROVIDER=groq`. |
 | `GROQ_MODEL` | Default `openai/gpt-oss-120b`. |
 | `GROQ_REASONING_EFFORT` | `none`/`default`/`low`/`medium`/`high`. |
-| `REALTIME_VOICE_API_KEY` | Platform OpenAI key for voice + SIP call control. |
+| `REALTIME_VOICE_API_KEY` | Platform OpenAI key for voice, SIP call control, and OpenAI reasoning. |
 | `REALTIME_VOICE_MODEL` | Default `gpt-live-1`. |
 | `REALTIME_VOICE_VOICE` | Default `marin`. |
 | `REALTIME_VOICE_IDLE_TIMEOUT_SECONDS` | End idle calls (default 30, 0 disables). |
 | `OPENAI_WEBHOOK_SECRET` | Standard-Webhooks secret for `live.transport.incoming`. |
 | `TENANTS_FILE` | Path to a tenants JSON file (multi-tenant mode). |
+| `WEBHOOK_ONLY` | When set, only OpenAI webhook routes are exposed (no browser client, `/ws/voice`, health, or API docs). |
 | `DEFAULT_TENANT_ID` | Default tenant id (file mode, or renames the legacy tenant). |
 | `BUSINESS_TRANSFER_TARGET_URI` | Legacy-mode transfer target (`tel:+E164`/`sip:`/`sips:`). |
 | `PHONE_MAX_CALL_SECONDS` | Hard cap per phone call (default 1800, 0 disables). |
@@ -174,7 +185,7 @@ The browser client picks the tenant from the page URL: `/?tenant=<id>`.
 - Sideband cleanup detaches the socket; REST call control owns hangup. Cleanup
   does not send `session.close` after a transfer request. A cancelled in-flight
   transfer has an unknown outcome and is never sent again.
-- Shutdown drains phone calls before closing the OpenAI and Groq clients.
+- Shutdown drains phone calls before closing the voice and reasoning clients.
 
 Implementation references: [OpenAI SIP](https://developers.openai.com/api/docs/guides/voice-sip),
 [Live delegation](https://developers.openai.com/api/docs/guides/live-delegation),

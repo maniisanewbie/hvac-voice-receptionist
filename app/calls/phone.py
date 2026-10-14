@@ -16,7 +16,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -42,7 +42,6 @@ from app.voice.session import (
     SteerableVoiceSession,
     UsageEvent,
     VoiceEvent,
-    VoiceSessionError,
 )
 
 if TYPE_CHECKING:
@@ -59,6 +58,12 @@ TEARDOWN_TIMEOUT_SECONDS = 20.0
 SIP_NOT_FOUND = 404
 SIP_TEMPORARILY_UNAVAILABLE = 480
 SIP_BUSY_HERE = 486
+
+SIDEBAND_REATTACH_ATTEMPTS = 1
+REATTACH_INSTRUCTION = (
+    "There was a brief connection problem on our side. If the caller was waiting "
+    "for an answer, apologize briefly and ask them to repeat their last request."
+)
 
 TRANSFER_FAILED_INSTRUCTION = (
     "The transfer to a team member did not go through. Apologize briefly, "
@@ -84,7 +89,9 @@ class SipProvider(Protocol):
         """Best-effort SIP reject for calls we will not take."""
         ...
 
-    def attach(self, tenant: Tenant, session_id: str) -> SteerableVoiceSession:
+    def attach(
+        self, tenant: Tenant, session_id: str, *, greet: bool = True
+    ) -> SteerableVoiceSession:
         """Attach a sideband voice session to an accepted call."""
         ...
 
@@ -135,7 +142,7 @@ class PhoneCallService:
         *,
         settings: Settings,
         tenants: TenantRegistry,
-        agent: Agent,
+        agent: Agent[AgentDependencies, str],
         provider: SipProvider,
     ) -> None:
         self._settings = settings
@@ -178,7 +185,8 @@ class PhoneCallService:
 
         try:
             self._provider.verify_webhook(payload, headers, secret=secret, tenant=path_tenant)
-        except InvalidWebhookError:
+        except InvalidWebhookError as exc:
+            logger.warning("Rejected OpenAI webhook: %s", exc)
             return WebhookResult(401, "invalid_signature")
         except RuntimeError:
             logger.error("No OpenAI API key configured; cannot verify webhooks.")
@@ -201,7 +209,7 @@ class PhoneCallService:
         for key in [k for k, at in self._seen.items() if at < cutoff and k not in self._active]:
             del self._seen[key]
 
-    def _track(self, coro: Awaitable[None]) -> asyncio.Task[None]:
+    def _track(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -370,6 +378,27 @@ class PhoneCallService:
 
             logger.info("Phone conversation ready: tenant=%s session=%s", tenant.id, session_id)
             end_reason, billed_seconds = await self._run_bridge(running, voice, deps)
+            for _ in range(SIDEBAND_REATTACH_ATTEMPTS):
+                if end_reason != "sideband_lost" or running.stop.is_set():
+                    break
+                # The SIP call lives on at OpenAI; a dropped sideband can attach
+                # again to the running session (server-controls guide). History
+                # and intake live in `deps`, so the conversation continues.
+                logger.warning("Sideband lost for %s; re-attaching", session_id)
+                with contextlib.suppress(Exception):
+                    await voice.close()
+                try:
+                    voice = self._provider.attach(tenant, session_id, greet=False)
+                    await voice.start()
+                    await voice.send_instruction(REATTACH_INSTRUCTION)
+                except Exception as exc:
+                    logger.error(
+                        "Sideband re-attach failed for %s: %s", session_id, type(exc).__name__
+                    )
+                    break
+                logger.info("Sideband re-attached for %s", session_id)
+                end_reason, reattached_billed = await self._run_bridge(running, voice, deps)
+                billed_seconds = max(billed_seconds, reattached_billed)
             if end_reason == "remote":
                 running.remote_ended = True
             elif end_reason == "sideband_lost":
@@ -397,10 +426,12 @@ class PhoneCallService:
 
         async def emit(event: VoiceEvent) -> None:
             nonlocal billed, remote_ended, idle_ended
+            # Live `error` events are not fatal by themselves (a rejected command,
+            # or moderation cutting one utterance); a session that really ends
+            # sends `session.closed` or drops the socket, which ends the bridge.
+            # https://developers.openai.com/api/docs/guides/live-conversations
             if isinstance(event, UsageEvent):
                 billed = event.seconds
-            elif isinstance(event, SessionEvent) and event.kind == "error":
-                raise VoiceSessionError("The phone voice provider reported an error.")
             elif isinstance(event, SessionEvent) and event.kind == "ended":
                 if event.detail == "idle_timeout":
                     idle_ended = True

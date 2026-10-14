@@ -94,7 +94,10 @@ async def voice_ws(
     await websocket.accept()
     settings = websocket.app.state.settings
     if deps is None:
-        await _send_error(websocket, "Reasoning agent is not configured (missing GROQ_API_KEY).")
+        await _send_error(
+            websocket,
+            f"Reasoning agent is not configured (missing {settings.reasoning_key_name}).",
+        )
         await websocket.close(code=1011)
         return
     if openai_api_key_for(tenant, settings) is None:

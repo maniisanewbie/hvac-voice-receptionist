@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 
-from app.agent.agent import check_groq_model, create_agent
+from app.agent.agent import check_reasoning_model, create_agent
 from app.api.routes.health import router as health_router
 from app.api.routes.webhooks import router as webhooks_router
 from app.api.websocket.voice import router as voice_router
@@ -30,12 +30,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.settings = settings
     app.state.tenants = load_tenant_registry(settings)
     async with contextlib.AsyncExitStack() as resources:
-        if settings.groq_api_key is None:
-            logger.warning("GROQ_API_KEY is not configured; the reasoning agent is disabled.")
+        if settings.reasoning_api_key() is None:
+            logger.warning(
+                "%s is not configured; the reasoning agent is disabled.",
+                settings.reasoning_key_name,
+            )
             app.state.agent = None
         else:
             app.state.agent = await resources.enter_async_context(create_agent(settings))
-            model_check = asyncio.create_task(check_groq_model(settings))
+            model_check = asyncio.create_task(check_reasoning_model(settings))
             resources.push_async_callback(_stop_model_check, model_check)
 
         app.state.phone_calls = None
@@ -61,7 +64,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 )
         else:
             logger.warning(
-                "Phone calls disabled: configure Groq and an enabled tenant's OpenAI key."
+                "Phone calls disabled: configure the reasoning model and an enabled "
+                "tenant's OpenAI key."
             )
         yield
 
@@ -74,14 +78,24 @@ async def _stop_model_check(task: asyncio.Task[None]) -> None:
 
 def create_app() -> FastAPI:
     configure_logging()
-    app = FastAPI(title="voice-ai-agent", lifespan=lifespan)
-    app.include_router(health_router)
-    app.include_router(voice_router)
+    webhook_only = get_settings().webhook_only
+    app = FastAPI(
+        title="voice-ai-agent",
+        lifespan=lifespan,
+        docs_url=None if webhook_only else "/docs",
+        redoc_url=None if webhook_only else "/redoc",
+        openapi_url=None if webhook_only else "/openapi.json",
+    )
     app.include_router(webhooks_router)
+    if webhook_only:
+        logger.info("WEBHOOK_ONLY is set: only OpenAI webhooks are exposed.")
+    else:
+        app.include_router(health_router)
+        app.include_router(voice_router)
 
-    @app.get("/", include_in_schema=False)
-    async def index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+        @app.get("/", include_in_schema=False)
+        async def index() -> FileResponse:
+            return FileResponse(STATIC_DIR / "index.html")
 
     return app
 

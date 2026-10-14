@@ -17,6 +17,8 @@ from app.core.config import DEFAULT_BUSINESS_NAME, Settings
 from app.tenants.models import Tenant, openai_api_key_for, openai_webhook_secret_for
 from app.tenants.registry import TenantConfigError, load_tenant_registry
 
+MIN_GROQ_TOKENS_PER_MINUTE = 30_000
+
 
 @dataclass
 class PhoneReadiness:
@@ -30,8 +32,8 @@ class PhoneReadiness:
 def check_phone_configuration(settings: Settings, tenants: list[Tenant]) -> PhoneReadiness:
     blockers: list[str] = []
     warnings: list[str] = []
-    if settings.groq_api_key is None:
-        blockers.append("GROQ_API_KEY is missing")
+    if settings.reasoning_api_key() is None:
+        blockers.append(f"{settings.reasoning_key_name} is missing (reasoning agent)")
     enabled = [tenant for tenant in tenants if tenant.enabled]
     if not enabled:
         blockers.append("No enabled tenant")
@@ -47,6 +49,73 @@ def check_phone_configuration(settings: Settings, tenants: list[Tenant]) -> Phon
     return PhoneReadiness(not blockers, blockers, warnings)
 
 
+async def check_openai_keys(settings: Settings, tenants: list[Tenant]) -> dict[str, str]:
+    """Free authentication check (`GET /v1/models`) of each enabled tenant's OpenAI key.
+
+    Catches expired or revoked keys that configuration checks cannot see.
+    Results carry only the error code, never the key or the raw message.
+    """
+    from openai import APIStatusError, AsyncOpenAI
+
+    from app.telephony.openai_sip import api_error_code
+
+    results: dict[str, str] = {}
+    for tenant in tenants:
+        if not tenant.enabled:
+            continue
+        key = openai_api_key_for(tenant, settings)
+        if key is None:
+            results[tenant.id] = "missing_key"
+            continue
+        try:
+            async with AsyncOpenAI(api_key=key.get_secret_value(), max_retries=1) as client:
+                await client.models.list()
+            results[tenant.id] = "passed"
+        except APIStatusError as exc:
+            results[tenant.id] = f"failed:{exc.status_code}:{api_error_code(exc)}"
+        except Exception as exc:
+            results[tenant.id] = f"failed:{type(exc).__name__}"
+    return results
+
+
+async def check_reasoning_access(settings: Settings) -> str:
+    """Check the reasoning provider can actually serve a phone call.
+
+    OpenAI: free `GET /v1/models/{model}` (key valid, model available).
+    Groq: read the tokens-per-minute limit from a 1-token completion. A phone
+    turn sends the instructions, tool schemas, and history (often twice when a
+    tool runs), roughly 1.5-3.5K tokens; Groq's free plan allows 8K TPM for
+    gpt-oss models, so a call stalls on 429 retries within a minute.
+    Limits: https://console.groq.com/docs/rate-limits
+    """
+    from groq import APIStatusError as GroqStatusError
+    from groq import AsyncGroq
+    from openai import APIStatusError, AsyncOpenAI
+
+    api_key = settings.reasoning_api_key()
+    if api_key is None:
+        return "missing_key"
+    try:
+        if settings.reasoning_provider == "openai":
+            async with AsyncOpenAI(api_key=api_key.get_secret_value(), max_retries=1) as client:
+                await client.models.retrieve(settings.openai_reasoning_model)
+            return "passed"
+        async with AsyncGroq(api_key=api_key.get_secret_value()) as groq_client:
+            raw = await groq_client.chat.completions.with_raw_response.create(
+                model=settings.groq_model,
+                messages=[{"role": "user", "content": "ok"}],
+                max_completion_tokens=1,
+            )
+    except (APIStatusError, GroqStatusError) as exc:
+        return f"failed:{exc.status_code}"
+    except Exception as exc:
+        return f"failed:{type(exc).__name__}"
+    limit = raw.headers.get("x-ratelimit-limit-tokens", "")
+    if limit.isdigit() and int(limit) < MIN_GROQ_TOKENS_PER_MINUTE:
+        return f"failed:tpm_limit={limit}:need>={MIN_GROQ_TOKENS_PER_MINUTE}:upgrade_groq_plan"
+    return "passed"
+
+
 async def probe_providers(settings: Settings, tenant: Tenant) -> dict[str, str]:
     """Exercise reasoning and audible greeting output without making a phone call.
 
@@ -59,7 +128,7 @@ async def probe_providers(settings: Settings, tenant: Tenant) -> dict[str, str]:
     from app.voice.session import AudioOutputEvent, SessionEvent, TranscriptEvent
 
     results: dict[str, str] = {}
-    if settings.groq_api_key is None:
+    if settings.reasoning_api_key() is None:
         results["reasoning"] = "missing_key"
     else:
         try:
@@ -117,7 +186,7 @@ async def probe_providers(settings: Settings, tenant: Tenant) -> dict[str, str]:
     return results
 
 
-async def run(live: bool = False, tenant_id: str | None = None) -> int:
+async def run(live: bool = False, tenant_id: str | None = None, auth: bool = False) -> int:
     from pydantic import ValidationError
 
     try:
@@ -132,6 +201,12 @@ async def run(live: bool = False, tenant_id: str | None = None) -> int:
     report["webhook_paths"] = [f"/webhooks/openai/{t.id}" for t in tenants if t.enabled]
     report["external_setup"] = "Verify public HTTPS, OpenAI project SIP access, and Telnyx routing"
     success = readiness.configured
+    if auth or live:
+        key_checks = await check_openai_keys(settings, tenants)
+        report["openai_key_checks"] = key_checks
+        report["reasoning_access"] = await check_reasoning_access(settings)
+        success &= all(result == "passed" for result in key_checks.values())
+        success &= report["reasoning_access"] == "passed"
     if live:
         tenant = await registry.get(tenant_id) if tenant_id else await registry.get_default()
         if tenant is None or not tenant.enabled:
@@ -148,7 +223,10 @@ async def run(live: bool = False, tenant_id: str | None = None) -> int:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="Make billable voice/reasoning probes")
+    parser.add_argument(
+        "--auth", action="store_true", help="Free check that OpenAI keys authenticate"
+    )
     parser.add_argument("--tenant", help="Tenant to use for live probes (default tenant otherwise)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
-    raise SystemExit(asyncio.run(run(live=args.live, tenant_id=args.tenant)))
+    raise SystemExit(asyncio.run(run(live=args.live, tenant_id=args.tenant, auth=args.auth)))

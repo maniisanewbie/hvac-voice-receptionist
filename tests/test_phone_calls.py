@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 
 from openai import APIStatusError
 from pydantic_ai.messages import ModelResponse, TextPart
@@ -8,6 +9,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from app.agent.agent import create_agent
 from app.business.profile import BusinessProfile
 from app.calls.phone import (
+    REATTACH_INSTRUCTION,
     SIP_BUSY_HERE,
     SIP_NOT_FOUND,
     SIP_TEMPORARILY_UNAVAILABLE,
@@ -108,6 +110,9 @@ class FakeProvider:
         self.voices: dict[str, FakeVoice] = {}
         self.controls: dict[str, FakeControl] = {}
         self.accept_error: Exception | None = None
+        self.attaches: list[tuple[str, bool]] = []
+        # Default: a lost sideband cannot be re-attached (the session is gone).
+        self.reattach_error: Exception | None = OSError("session gone")
 
     def verify_webhook(self, payload, headers, *, secret, tenant) -> None:
         self._real.verify_webhook(payload, headers, secret=secret, tenant=tenant)
@@ -120,8 +125,11 @@ class FakeProvider:
     async def reject(self, tenant, session_id, status_code) -> None:
         self.rejected.append((tenant.id if tenant else None, session_id, status_code))
 
-    def attach(self, tenant, session_id) -> FakeVoice:
+    def attach(self, tenant, session_id, *, greet=True) -> FakeVoice:
+        self.attaches.append((session_id, greet))
         voice = FakeVoice()
+        if not greet:
+            voice.start_error = self.reattach_error
         self.voices[session_id] = voice
         return voice
 
@@ -155,8 +163,10 @@ def make_service(
     captured = instructions if instructions is not None else []
 
     def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        # Static instructions plus the per-turn call state in the user prompt.
         if info.instructions:
             captured.append(info.instructions)
+        captured.append(str(messages[-1].parts[-1].content))
         return ModelResponse(parts=[TextPart(content="ok")])
 
     agent.model = FunctionModel(model_fn)
@@ -420,6 +430,38 @@ async def test_sideband_lost_falls_back() -> None:
     assert control.transfer_calls == 1
     assert control.transfer_state == "requested"
     assert control.hang_ups == 0
+    # One re-attach was attempted (without a second greeting) before falling back.
+    assert provider.attaches == [("live_lost", True), ("live_lost", False)]
+    await service.aclose()
+
+
+async def test_lost_sideband_reattaches_and_the_call_continues() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    provider.reattach_error = None
+    body = incoming_payload("live_reattach")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    first = provider.voices["live_reattach"]
+    await first.queue.put(TranscriptEvent(role="user", text="My furnace is out."))
+    await first.queue.put(DelegationRequestEvent(delegation_id="d1"))
+    await asyncio.sleep(0.6)
+    first.queue.put_nowait(None)  # socket dropped without session.closed
+    await asyncio.sleep(0.1)
+
+    second = provider.voices["live_reattach"]
+    assert second is not first and first.closed and second.started
+    assert provider.attaches == [("live_reattach", True), ("live_reattach", False)]
+    assert REATTACH_INSTRUCTION in second.instructions
+    assert service.active_calls() == 1
+
+    await second.queue.put(TranscriptEvent(role="user", text="Still there?"))
+    await second.queue.put(DelegationRequestEvent(delegation_id="d2"))
+    await asyncio.sleep(0.6)
+    assert second.responses == [("ok", "d2")]
+    await second.queue.put(SessionEvent(kind="ended", detail="remote_hangup"))
+    await wait_call(service, "live_reattach")
+    control = provider.controls["live_reattach"]
+    assert (control.hang_ups, control.transfer_calls) == (0, 0)
     await service.aclose()
 
 
@@ -486,12 +528,14 @@ async def test_transfer_failure_instruction_reaches_voice() -> None:
     await service.aclose()
 
 
-async def test_receive_webhook_status_codes() -> None:
+async def test_receive_webhook_status_codes(caplog) -> None:
     service, _ = make_service([make_tenant("default")], default_tenant_id="default")
 
-    # Bad signature -> 401
-    result = await service.receive_webhook(incoming_payload("live_s1"), sign(b"other"))
+    # Bad signature -> 401, with the rejection reason logged
+    with caplog.at_level(logging.WARNING):
+        result = await service.receive_webhook(incoming_payload("live_s1"), sign(b"other"))
     assert (result.http_status, result.status) == (401, "invalid_signature")
+    assert "Rejected OpenAI webhook" in caplog.text
 
     # Unknown path tenant -> same 401 as a bad signature (no enumeration)
     result = await service.receive_webhook(
@@ -644,7 +688,7 @@ async def test_non_owner_never_hangs_up_other_handlers_call() -> None:
     assert provider.voices == {}
 
 
-async def test_provider_error_triggers_fallback() -> None:
+async def test_provider_error_event_does_not_end_call() -> None:
     service, provider = make_service(
         [make_tenant("default", transfer_target_uri="tel:+15555550199")],
         default_tenant_id="default",
@@ -652,12 +696,16 @@ async def test_provider_error_triggers_fallback() -> None:
     body = incoming_payload("live_provider_error")
     await service.receive_webhook(body, sign(body))
     await asyncio.sleep(0.05)
-    provider.voices["live_provider_error"].queue.put_nowait(
-        SessionEvent(kind="error", detail="provider rejected a response")
-    )
+    voice = provider.voices["live_provider_error"]
+    voice.queue.put_nowait(SessionEvent(kind="error", detail="invalid_request_error: rejected"))
+    await asyncio.sleep(0.1)
+    assert service.active_calls() == 1
+    control = provider.controls["live_provider_error"]
+    assert (control.transfer_calls, control.hang_ups) == (0, 0)
+
+    voice.queue.put_nowait(SessionEvent(kind="ended", detail="client_closed"))
     await wait_call(service, "live_provider_error")
-    assert provider.controls["live_provider_error"].transfer_calls == 1
-    assert provider.controls["live_provider_error"].hang_ups == 0
+    assert (control.transfer_calls, control.hang_ups) == (0, 0)
 
 
 async def test_active_call_remains_deduped_after_ttl() -> None:
