@@ -110,7 +110,7 @@ class FakeProvider:
         self.voices: dict[str, FakeVoice] = {}
         self.controls: dict[str, FakeControl] = {}
         self.accept_error: Exception | None = None
-        self.attaches: list[tuple[str, bool]] = []
+        self.attaches: list[str] = []
         # Default: a lost sideband cannot be re-attached (the session is gone).
         self.reattach_error: Exception | None = OSError("session gone")
 
@@ -125,10 +125,11 @@ class FakeProvider:
     async def reject(self, tenant, session_id, status_code) -> None:
         self.rejected.append((tenant.id if tenant else None, session_id, status_code))
 
-    def attach(self, tenant, session_id, *, greet=True) -> FakeVoice:
-        self.attaches.append((session_id, greet))
+    def attach(self, tenant, session_id) -> FakeVoice:
+        reattaching = session_id in self.attaches
+        self.attaches.append(session_id)
         voice = FakeVoice()
-        if not greet:
+        if reattaching:
             voice.start_error = self.reattach_error
         self.voices[session_id] = voice
         return voice
@@ -431,7 +432,7 @@ async def test_sideband_lost_falls_back() -> None:
     assert control.transfer_state == "requested"
     assert control.hang_ups == 0
     # One re-attach was attempted (without a second greeting) before falling back.
-    assert provider.attaches == [("live_lost", True), ("live_lost", False)]
+    assert provider.attaches == ["live_lost", "live_lost"]
     await service.aclose()
 
 
@@ -450,10 +451,13 @@ async def test_lost_sideband_reattaches_and_the_call_continues() -> None:
 
     second = provider.voices["live_reattach"]
     assert second is not first and first.closed and second.started
-    assert provider.attaches == [("live_reattach", True), ("live_reattach", False)]
+    assert provider.attaches == ["live_reattach", "live_reattach"]
     assert REATTACH_INSTRUCTION in second.instructions
     assert service.active_calls() == 1
 
+    # OpenAI replays recent events on attachment; already-handled work must
+    # not invoke the agent again (or produce an empty-input fallback).
+    await second.queue.put(DelegationRequestEvent(delegation_id="d1"))
     await second.queue.put(TranscriptEvent(role="user", text="Still there?"))
     await second.queue.put(DelegationRequestEvent(delegation_id="d2"))
     await asyncio.sleep(0.6)
@@ -721,3 +725,26 @@ async def test_active_call_remains_deduped_after_ttl() -> None:
     assert result.status == "duplicate"
     await service.aclose()
     assert len(provider.accepted) == 1
+
+
+async def test_reconnecting_does_not_restart_call_duration_limit() -> None:
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=10,
+    )
+    provider.reattach_error = None
+    session_id = "live_deadline"
+    body = incoming_payload(session_id)
+    try:
+        await service.receive_webhook(body, sign(body))
+        await asyncio.sleep(0.05)
+        # Simulate elapsed call time before losing the first connection.
+        service._active[session_id].started_at -= 20
+        provider.voices[session_id].queue.put_nowait(None)
+        await wait_call(service, session_id)
+        assert provider.attaches == [session_id, session_id]
+        assert provider.controls[session_id].hang_ups == 1
+        assert provider.voices[session_id].closed
+    finally:
+        await service.aclose()

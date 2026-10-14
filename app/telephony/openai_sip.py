@@ -352,13 +352,9 @@ class OpenAISipProvider:
         client = self._call_control_client_for(tenant)
         await client.live.sessions.reject(session_id, status_code=status_code)
 
-    def attach(
-        self, tenant: Tenant, session_id: str, *, greet: bool = True
-    ) -> SteerableVoiceSession:
+    def attach(self, tenant: Tenant, session_id: str) -> SteerableVoiceSession:
         """Attach a sideband voice session to an accepted call."""
-        return OpenAILiveSidebandSession(
-            self._client_for(tenant), session_id, tenant.business, greet=greet
-        )
+        return OpenAILiveSidebandSession(self._client_for(tenant), session_id)
 
     def call_control(
         self,

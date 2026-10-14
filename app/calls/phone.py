@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -24,7 +25,7 @@ from openai import APIConnectionError, APIStatusError
 from pydantic import SecretStr
 
 from app.agent.dependencies import AgentDependencies
-from app.calls.bridge import VoiceAgentBridge
+from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
 from app.calls.summary import log_call_summary
 from app.telephony.call import CallContext, SipCallControl
 from app.telephony.openai_sip import (
@@ -89,9 +90,7 @@ class SipProvider(Protocol):
         """Best-effort SIP reject for calls we will not take."""
         ...
 
-    def attach(
-        self, tenant: Tenant, session_id: str, *, greet: bool = True
-    ) -> SteerableVoiceSession:
+    def attach(self, tenant: Tenant, session_id: str) -> SteerableVoiceSession:
         """Attach a sideband voice session to an accepted call."""
         ...
 
@@ -132,6 +131,10 @@ class _RunningCall:
         self.stop = asyncio.Event()
         self.remote_ended = False
         self.control: SipCallControl | None = None
+        self.started_at = time.monotonic()
+        # Sideband attachment replays recent events. Preserve dedupe across
+        # reconnects so an already-started tool action cannot run a second time.
+        self.seen_delegations: deque[str] = deque(maxlen=MAX_SEEN_DELEGATIONS)
 
 
 class PhoneCallService:
@@ -388,7 +391,7 @@ class PhoneCallService:
                 with contextlib.suppress(Exception):
                     await voice.close()
                 try:
-                    voice = self._provider.attach(tenant, session_id, greet=False)
+                    voice = self._provider.attach(tenant, session_id)
                     await voice.start()
                     await voice.send_instruction(REATTACH_INSTRUCTION)
                 except Exception as exc:
@@ -439,12 +442,20 @@ class PhoneCallService:
                     remote_ended = True
 
         bridge = VoiceAgentBridge(
-            voice, deps, idle_timeout_seconds=self._settings.realtime_voice_idle_timeout_seconds
+            voice,
+            deps,
+            idle_timeout_seconds=self._settings.realtime_voice_idle_timeout_seconds,
+            seen_delegations=running.seen_delegations,
         )
         bridge_task = asyncio.create_task(bridge.run(emit))
         stop_task = asyncio.create_task(running.stop.wait())
         try:
-            timeout = self._settings.phone_max_call_seconds or None
+            max_seconds = self._settings.phone_max_call_seconds
+            timeout = (
+                max(0.0, max_seconds - (time.monotonic() - running.started_at))
+                if max_seconds
+                else None
+            )
             done, _ = await asyncio.wait(
                 {bridge_task, stop_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
             )

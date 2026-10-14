@@ -40,36 +40,49 @@ with OpenAI reasoning, that the reasoning model is available to the key; with
 Groq, that the key allows at least 30K tokens/minute (Groq's free plan, 8K TPM,
 cannot sustain a phone call). The optional `--live` command
 runs the same checks and makes
-small billable requests: it runs the receptionist agent and checks GPT-Live's
-greeting transcript and non-silent PCM output. It feeds continuous silent input
+small billable requests: it verifies that the receptionist records a fictional
+caller's name and problem, then correctly updates the name on a second turn.
+It also checks GPT-Live's greeting transcript and non-silent PCM output. It feeds continuous silent input
 audio because Live needs an active audio stream even before the caller speaks.
 Use `--tenant <id>` to select a tenant for live checks. Exit status is 1 when
 configuration or a requested provider check fails. Provider checks can pass
 while phone configuration still fails because the webhook secret is missing.
+Authentication/model checks have a 15-second deadline each. If the selected
+tenant's key or reasoning-model access fails, `--live` skips billable probes;
+fix the reported failure and rerun. A `401 invalid_api_key` requires replacing
+`REALTIME_VOICE_API_KEY` (or the selected tenant's key) with a valid key from the
+same OpenAI project as the SIP destination and webhook.
 
 `GET /health` is a liveness check. `GET /ready` returns 200 with
 `status=configured` only when the phone service is running and every enabled
 tenant has the required keys and webhook secret; otherwise 503. It exposes no
 tenant details and checks configuration only, not carrier routing or API access.
 
-For a first phone test, run a single worker **without `--reload`**:
+For a first phone test, run `--live` successfully, then start a single worker
+**without `--reload`**. Use phone-only mode when exposing the server publicly:
 
 ```bash
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+WEBHOOK_ONLY=true uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
 Expose the server over public HTTPS. Then configure Telnyx and the OpenAI
 webhook using the steps below, save the webhook signing secret as
 `OPENAI_WEBHOOK_SECRET`, and restart the app. No Telnyx API key is required.
 Update `BUSINESS_*` before testing the company greeting; set
-`BUSINESS_TRANSFER_TARGET_URI` before testing transfer. Keep the browser voice
-endpoint restricted when exposing this phone test deployment publicly.
+`BUSINESS_TRANSFER_TARGET_URI` before testing transfer. Phone-only mode exposes
+only `/webhooks/openai` and `/webhooks/openai/<tenant-id>`; use the CLI preflight
+because `/ready` is intentionally unavailable in that mode.
 
 An initial call should produce `Phone conversation ready`, a spoken greeting,
 and agent replies. Test a second turn with a correction, caller hangup, silence
 timeout, and a human transfer separately. Check both the webhook delivery and
 the server logs: an HTTP `accepted` response acknowledges queued processing;
 it does not prove that OpenAI accepted the call or that the caller heard audio.
+The first test conversation can be: "My AC is not cooling. My name is Alex."
+Then: "Correction: my name is Jordan." Confirm that the assistant uses the
+corrected name. Carrier routing, SRTP audio, and project SIP entitlement still
+need this real inbound call; a local test or primary-WebSocket probe cannot
+certify those external parts.
 
 ## Environment variables
 
@@ -172,16 +185,21 @@ The browser client picks the tenant from the page URL: `/?tenant=<id>`.
 
 ## Call reliability behavior
 
-- Duplicate delegation IDs are ignored; transcript snapshots and reasoning
-  turns are serialized, with bounded transcript size and pending work.
-- Response delivery has a timeout. A broken delivery path or phone provider
-  error triggers the configured transfer fallback or hangs up the call.
+- Duplicate delegation IDs are ignored across sideband reconnects as well as
+  within one connection; transcript snapshots and reasoning turns are serialized,
+  with bounded transcript size and pending work.
+- The greeting is included in `session.input` at acceptance/startup, so it is
+  available before sideband attachment. Attaching never sends another greeting.
+- Response delivery has a timeout. Provider errors tied to an app response or
+  instruction trigger recovery; unrelated Live errors remain nonterminal.
 - A timeout/5xx during accept is treated as uncertain: the app tries attaching
   to the same session without sending another accept. A definite competing
   accept (`decision_already_made`) leaves the other handler's call alone.
 - Initial sideband connections retry transient network/429/5xx failures up to
-  three attempts within the 15-second startup deadline. Greeting instructions
-  are sent once after connecting. Losing an established sideband uses fallback.
+  three attempts within the 15-second startup deadline. A lost sideband is
+  re-attached once, preserving intake, history, and delegation dedupe; the caller
+  is asked to repeat an interrupted request. Failed recovery uses transfer/hangup
+  fallback. Reconnection does not restart the overall call-duration limit.
 - Sideband cleanup detaches the socket; REST call control owns hangup. Cleanup
   does not send `session.close` after a transfer request. A cancelled in-flight
   transfer has an unknown outcome and is never sent again.
@@ -190,6 +208,7 @@ The browser client picks the tenant from the page URL: `/?tenant=<id>`.
 Implementation references: [OpenAI SIP](https://developers.openai.com/api/docs/guides/voice-sip),
 [Live delegation](https://developers.openai.com/api/docs/guides/live-delegation),
 [Live session lifecycle](https://developers.openai.com/api/docs/guides/live-conversations),
+[Sideband controls](https://developers.openai.com/api/docs/guides/voice-server-controls),
 [Telnyx SIP setup](https://developers.telnyx.com/docs/voice/sip-trunking/gpt-live-configuration-guide),
 [FastAPI lifespan](https://fastapi.tiangolo.com/advanced/events/),
 [FastAPI request streaming](https://fastapi.tiangolo.com/reference/request/),
@@ -202,6 +221,14 @@ Implementation references: [OpenAI SIP](https://developers.openai.com/api/docs/g
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest
+uvx pyright@1.1.408 --pythonpath .venv/bin/python app
 ```
+
+The phone integration test exercises a signed HTTP webhook through the app's
+real lifespan, SDK REST calls and an actual local sideband WebSocket. It covers
+three tool-using turns including a correction, webhook-only mode, disconnect
+and rejected-response recovery, replayed delegation dedupe, remote hangup, and
+shutdown cleanup. Provider replies and the reasoning model are scripted; this
+test does not call OpenAI or Telnyx.
 
 See `AGENTS.md` for the architecture spec and project rules.

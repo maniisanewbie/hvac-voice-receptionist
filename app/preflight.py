@@ -18,6 +18,7 @@ from app.tenants.models import Tenant, openai_api_key_for, openai_webhook_secret
 from app.tenants.registry import TenantConfigError, load_tenant_registry
 
 MIN_GROQ_TOKENS_PER_MINUTE = 30_000
+AUTH_CHECK_TIMEOUT_SECONDS = 15.0
 
 
 @dataclass
@@ -68,7 +69,10 @@ async def check_openai_keys(settings: Settings, tenants: list[Tenant]) -> dict[s
             results[tenant.id] = "missing_key"
             continue
         try:
-            async with AsyncOpenAI(api_key=key.get_secret_value(), max_retries=1) as client:
+            async with (
+                asyncio.timeout(AUTH_CHECK_TIMEOUT_SECONDS),
+                AsyncOpenAI(api_key=key.get_secret_value(), max_retries=1) as client,
+            ):
                 await client.models.list()
             results[tenant.id] = "passed"
         except APIStatusError as exc:
@@ -97,10 +101,16 @@ async def check_reasoning_access(settings: Settings) -> str:
         return "missing_key"
     try:
         if settings.reasoning_provider == "openai":
-            async with AsyncOpenAI(api_key=api_key.get_secret_value(), max_retries=1) as client:
+            async with (
+                asyncio.timeout(AUTH_CHECK_TIMEOUT_SECONDS),
+                AsyncOpenAI(api_key=api_key.get_secret_value(), max_retries=1) as client,
+            ):
                 await client.models.retrieve(settings.openai_reasoning_model)
             return "passed"
-        async with AsyncGroq(api_key=api_key.get_secret_value()) as groq_client:
+        async with (
+            asyncio.timeout(AUTH_CHECK_TIMEOUT_SECONDS),
+            AsyncGroq(api_key=api_key.get_secret_value()) as groq_client,
+        ):
             raw = await groq_client.chat.completions.with_raw_response.create(
                 model=settings.groq_model,
                 messages=[{"role": "user", "content": "ok"}],
@@ -117,7 +127,7 @@ async def check_reasoning_access(settings: Settings) -> str:
 
 
 async def probe_providers(settings: Settings, tenant: Tenant) -> dict[str, str]:
-    """Exercise reasoning and audible greeting output without making a phone call.
+    """Exercise tool use, a caller correction, and an audible voice greeting.
 
     These probes do not validate inbound SIP access, the webhook, microphone
     audio, or the carrier. Errors are reported by type, never by raw message.
@@ -135,10 +145,25 @@ async def probe_providers(settings: Settings, tenant: Tenant) -> dict[str, str]:
             agent = create_agent(settings)
             async with agent:
                 deps = AgentDependencies(settings=settings, agent=agent, business=tenant.business)
-                reply = await process_user_message(
-                    "Caller: My air conditioner is not cooling. What information do you need?", deps
+                first = await process_user_message(
+                    "Caller: My name is Alex. My air conditioner is not cooling. "
+                    "Please record my name and the problem.",
+                    deps,
                 )
-            results["reasoning"] = "passed" if reply else "empty_response"
+                recorded = (deps.intake.caller_name or "").casefold() == "alex" and bool(
+                    deps.intake.issue_summary
+                )
+                second = await process_user_message(
+                    "Caller: Correction: my name is Jordan, not Alex. Please correct it "
+                    "and tell me what detail you need next.",
+                    deps,
+                )
+                corrected = (deps.intake.caller_name or "").casefold() == "jordan"
+            results["reasoning"] = (
+                "passed"
+                if first and second and recorded and corrected
+                else "failed:intake_or_correction_not_recorded"
+            )
         except Exception as exc:
             results["reasoning"] = f"failed:{type(exc).__name__}"
 
@@ -211,6 +236,12 @@ async def run(live: bool = False, tenant_id: str | None = None, auth: bool = Fal
         tenant = await registry.get(tenant_id) if tenant_id else await registry.get_default()
         if tenant is None or not tenant.enabled:
             report["provider_checks"] = {"error": "Select an enabled tenant with --tenant"}
+            success = False
+        elif (
+            report["reasoning_access"] != "passed"
+            or report["openai_key_checks"].get(tenant.id) != "passed"
+        ):
+            report["provider_checks"] = {"status": "skipped:fix_authentication_or_model_access"}
             success = False
         else:
             checks = await probe_providers(settings, tenant)

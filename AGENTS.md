@@ -167,8 +167,9 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   WebSocket protocol (the Live REST call control — accept/reject/refer/
   hangup — lives in `app/telephony/openai_sip.py`). `build_session_config` (primary WebSocket: model, audio/pcm 24
   kHz, voice, client delegation); `build_sip_accept_session` (SIP accept body:
-  no `audio.format`, media is negotiated by SIP); `build_greeting` includes a
-  virtual-assistant disclosure. `map_server_event` translates Live events;
+  no `audio.format`, media is negotiated by SIP); `build_initial_input` seeds
+  both transports with a developer greeting in `session.input`, including the
+  virtual-assistant disclosure, before the session starts. `map_server_event` translates Live events;
   every case checks both the class and the `type` literal because the SDK
   misparses sideband-only event types (reflected audio, DTMF) as
   `SessionStartedEvent`. `_LiveSessionBase` shares send_response/_observe/
@@ -176,8 +177,11 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `OpenAILiveSidebandSession` (attaches to an accepted SIP session via a
   shared client it never closes). Connect/start timeout 15 s, close 5 s.
   Initial sideband connection retries transient network/429/5xx failures up to
-  three times inside that deadline, then sends the greeting once (`greet=False`
-  skips it when re-attaching after a lost sideband). Sideband
+  three times inside that deadline; attaching never sends a greeting or
+  `session.start`. App commentary/instructions carry unique event IDs; a
+  matching provider rejection raises `VoiceSessionError` to trigger recovery,
+  while unrelated errors remain nonterminal. The last 256 update IDs are kept.
+  Sideband
   `close` only detaches the socket; REST call control owns hanging up the SIP
   conversation, preventing cleanup from cancelling a requested transfer.
 
@@ -197,7 +201,8 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   already being sent always lands before the reply/fallback (never cancelled
   mid-send), and an unsent one is cancelled. Fallbacks
   for empty input, timeout, and agent failure. A per-call lock serializes transcript capture and reasoning; the
-  last 256 delegation ids are deduped and pending delegations are capped at 8.
+  last 256 delegation ids are deduped (phone calls share this set across
+  sideband reconnects) and pending delegations are capped at 8.
   Response delivery and turn hooks have 5-second deadlines; failed delivery
   stops the bridge so phone fallback can run. Agent errors log exception types
   without provider payloads. Idle watchdog ends the session after
@@ -222,13 +227,15 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   before accept so cancellation and sideband-constructor failures can clean up.
   An ambiguous accept timeout/5xx attempts sideband attachment without another
   accept; a definite competing decision leaves the other call alone. Live
-  `error` events are logged (type/code/param) but do not end the call — per the
+  unrelated `error` events are logged (type/code/param) but do not end the call — per the
   OpenAI managing-sessions guide they can be a rejected command or a moderation
   cut of one utterance; the session ends via `session.closed` or socket loss.
   A lost sideband (socket drop or delivery failure, `sideband_lost`) is
   re-attached once (`SIDEBAND_REATTACH_ATTEMPTS`) to the still-running SIP
-  session via `attach(..., greet=False)` plus `REATTACH_INSTRUCTION`; history
-  and intake survive in `deps`. If re-attach fails, the transfer-then-hangup
+  session via `attach(...)` plus `REATTACH_INSTRUCTION`; history
+  and intake survive in `deps`, and delegation dedupe survives in `_RunningCall`.
+  The duration limit uses the original admission time across reattachments.
+  Rejected app commentary/instructions also trigger this recovery. If re-attach fails, the transfer-then-hangup
   fallback runs. Shielded teardown tasks are tracked
   separately and awaited up to `TEARDOWN_TIMEOUT_SECONDS` on shutdown so
   provider clients are never closed under an in-flight hang-up; teardown
@@ -297,8 +304,11 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   reasoning model; Groq: a 1-token completion that fails when
   `x-ratelimit-limit-tokens` is below `MIN_GROQ_TOKENS_PER_MINUTE` = 30K —
   the free plan's 8K TPM stalls a real call on 429 retries).
-  `--live [--tenant <id>]` also runs those checks, then makes small
-  billable reasoning-agent and GPT-Live greeting probes; voice probing supplies
+  Auth/model checks have a 15-second deadline each. `--live [--tenant <id>]`
+  also runs those checks and skips billable probes if the selected voice key
+  or reasoning access fails. Otherwise it checks two reasoning turns (record a
+  fictional caller's name/issue, then correct the name through intake tools),
+  plus the GPT-Live greeting; voice probing supplies
   paced silent PCM input and requires caption plus non-silent audio output.
   It does not verify SIP access, webhook reachability, or Telnyx routing.
   Nonzero exit for missing configuration or failed requested probes.
@@ -346,7 +356,8 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
 
 ### Tests (`tests/`, pytest + pytest-asyncio, `asyncio_mode = "auto"`)
 
-`conftest.py` blanks all env vars so tests never use real credentials or the
+`conftest.py` blanks configuration env vars, including reasoning-provider and
+webhook-only settings, so tests never use real credentials or the
 network. Coverage: `test_health`, `test_config` (incl. new settings defaults),
 `test_agent` (history trim, process_user_message), `test_receptionist` (all
 tools incl. booking gating and transfer fallback), `test_bridge` (delegation
@@ -360,8 +371,10 @@ states), `test_phone_calls` (PhoneCallService end-to-end with fakes: routing,
 dedupe, admission, end reasons, transfer fallback, shutdown),
 `test_webhooks_route` (HTTP surface, streaming 413 limit), `test_preflight`
 (configuration checks and live-probe audio pumping), `test_phone_integration`
-(signed HTTP webhook through the real OpenAI SDK adapter, fake remote
-transports, two tool-using agent turns, REST hangup, and sideband detach).
+  (signed HTTP webhook through the app lifespan and real OpenAI SDK,
+mock HTTP responses and an actual loopback WebSocket, three tool-using turns
+including a caller-name correction, webhook-only routing, lost-connection and
+rejected-update recovery, replay dedupe, remote hangup, and shutdown cleanup).
 Regression coverage includes overlapping/duplicate delegations, response send
 failure/timeout, ambiguous accept recovery, cancellation during accept/REFER,
 sideband factory failure/retry, active-call dedupe beyond TTL, readiness,
@@ -376,6 +389,13 @@ sideband factory failure/retry, active-call dedupe beyond TTL, readiness,
 - Hardening references: OpenAI Live delegation and session lifecycle:
   https://developers.openai.com/api/docs/guides/live-delegation
   https://developers.openai.com/api/docs/guides/live-conversations
+- Phone test-call hardening: startup `session.input`, correlated command
+  errors, SIP acceptance, and sideband controls (rechecked 2026-10-14 against
+  the installed openai 3.22.1 SDK):
+  https://developers.openai.com/api/reference/resources/live/subresources/sessions/methods/accept
+  https://developers.openai.com/api/docs/guides/voice-server-controls
+  Local WebSocket integration-test transport:
+  https://websockets.readthedocs.io/en/15.0.1/reference/asyncio/server.html
 - FastAPI lifespan and streaming requests:
   https://fastapi.tiangolo.com/advanced/events/
   https://fastapi.tiangolo.com/reference/request/

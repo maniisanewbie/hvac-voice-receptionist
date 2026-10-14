@@ -187,3 +187,94 @@ async def test_live_voice_probe_feeds_silence_and_closes_session(monkeypatch) ->
     result = await probe_providers(settings, tenant)
     assert result == {"reasoning": "missing_key", "voice_greeting": "passed"}
     assert closed
+
+
+async def test_auth_check_is_bounded_when_provider_stalls(monkeypatch) -> None:
+    import asyncio
+
+    from app.preflight import check_openai_keys, check_reasoning_access
+
+    class Client:
+        def __init__(self, **kwargs):
+            self.models = self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def list(self):
+            await asyncio.Event().wait()
+
+        async def retrieve(self, model):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr("openai.AsyncOpenAI", Client)
+    monkeypatch.setattr("app.preflight.AUTH_CHECK_TIMEOUT_SECONDS", 0.01)
+    settings = Settings(realtime_voice_api_key="test")
+    tenant = Tenant(id="default", business=BusinessProfile(name="Acme"))
+    assert await check_openai_keys(settings, [tenant]) == {"default": "failed:TimeoutError"}
+    assert await check_reasoning_access(settings) == "failed:TimeoutError"
+
+
+async def test_live_probe_skipped_after_auth_failure(monkeypatch, capsys) -> None:
+    import json
+    from unittest.mock import AsyncMock
+
+    settings = Settings(realtime_voice_api_key="test", openai_webhook_secret="test")
+    monkeypatch.setattr("app.preflight.Settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.preflight.check_openai_keys",
+        AsyncMock(return_value={"default": "failed:401:invalid_api_key"}),
+    )
+    monkeypatch.setattr(
+        "app.preflight.check_reasoning_access", AsyncMock(return_value="failed:401")
+    )
+    probe = AsyncMock()
+    monkeypatch.setattr("app.preflight.probe_providers", probe)
+    assert await run(live=True) == 1
+    probe.assert_not_awaited()
+    report = json.loads(capsys.readouterr().out)
+    assert report["provider_checks"] == {"status": "skipped:fix_authentication_or_model_access"}
+
+
+async def test_reasoning_probe_requires_real_intake_updates_and_correction(monkeypatch) -> None:
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from app.agent.agent import create_agent
+    from app.preflight import probe_providers
+
+    settings = Settings(reasoning_provider="groq", groq_api_key="test")
+    tenant = Tenant(id="default", business=BusinessProfile(name="Acme"))
+    agent = create_agent(settings)
+    monkeypatch.setattr("app.agent.agent.create_agent", lambda _: agent)
+    agent.model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart("Okay.")]))
+    result = await probe_providers(settings, tenant)
+    assert result["reasoning"] == "failed:intake_or_correction_not_recorded"
+
+    turns = 0
+
+    def model_fn(messages, info):
+        nonlocal turns
+        if any(isinstance(p, ToolReturnPart) for p in messages[-1].parts):
+            return ModelResponse(parts=[TextPart("Recorded.")])
+        turns += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "update_call_intake",
+                    {
+                        "caller_name": "Alex" if turns == 1 else "Jordan",
+                        "issue_summary": "AC not cooling",
+                    },
+                    f"tool_{turns}",
+                )
+            ]
+        )
+
+    agent.model = FunctionModel(model_fn)
+    result = await probe_providers(settings, tenant)
+    assert result == {"reasoning": "passed", "voice_greeting": "missing_key"}
+    assert turns == 2

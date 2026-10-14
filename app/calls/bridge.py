@@ -42,6 +42,7 @@ ROLE_LABELS = {"user": "Caller", "assistant": "Assistant"}
 MAX_TRANSCRIPT_SEGMENTS = 30
 MAX_TRANSCRIPT_CHARS = 12000
 MAX_PENDING_DELEGATIONS = 8
+MAX_SEEN_DELEGATIONS = 256
 SEND_TIMEOUT_SECONDS = 5.0
 
 Role = Literal["user", "assistant"]
@@ -59,6 +60,7 @@ class VoiceAgentBridge:
         max_settle_seconds: float = 1.5,
         idle_timeout_seconds: float = 0.0,
         hold_after_seconds: float = HOLD_AFTER_SECONDS,
+        seen_delegations: deque[str] | None = None,
         on_turn_complete: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._voice = voice
@@ -73,7 +75,9 @@ class VoiceAgentBridge:
         self._last_activity_at = time.monotonic()
         self._tasks: set[asyncio.Task[None]] = set()
         self._turn_lock = asyncio.Lock()
-        self._seen_delegations: deque[str] = deque(maxlen=256)
+        self._seen_delegations = (
+            seen_delegations if seen_delegations is not None else deque(maxlen=MAX_SEEN_DELEGATIONS)
+        )
         self._delivery_failed = asyncio.Event()
 
     def _record_transcript(self, event: TranscriptEvent) -> None:

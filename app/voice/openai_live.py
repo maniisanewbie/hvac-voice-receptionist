@@ -19,8 +19,10 @@ import asyncio
 import base64
 import contextlib
 import logging
+from collections import deque
 from collections.abc import AsyncIterator
 from typing import Literal, cast
+from uuid import uuid4
 
 from openai import AsyncOpenAI
 from openai.resources.live.live import AsyncLiveConnection
@@ -37,6 +39,7 @@ from openai.types.live import (
     SessionStartedEvent,
     SessionUsageUpdatedEvent,
 )
+from openai.types.live.initial_item_param import InitialItemParam
 from openai.types.live.session_accept_params import Session
 from openai.types.live.session_config_param import SessionConfigParam
 from websockets.exceptions import InvalidStatus
@@ -121,11 +124,26 @@ def build_greeting(business: BusinessProfile) -> str:
     )
 
 
+def build_initial_input(business: BusinessProfile) -> list[InitialItemParam]:
+    """Make the greeting available at startup, before sideband attachment.
+
+    https://developers.openai.com/api/docs/guides/live-conversations#greet-before-the-caller-speaks
+    """
+    return [
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": build_greeting(business)}],
+        }
+    ]
+
+
 def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigParam:
     """Build the session.start configuration for a primary GPT-Live session."""
     return {
         "model": settings.realtime_voice_model,
         "instructions": build_live_instructions(tenant.business),
+        "input": build_initial_input(tenant.business),
         "audio": {
             "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
             "output": {"voice": tenant.voice or settings.realtime_voice_voice},
@@ -144,6 +162,7 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
         "type": "live",
         "model": settings.realtime_voice_model,
         "instructions": build_live_instructions(tenant.business),
+        "input": build_initial_input(tenant.business),
         "audio": {"output": {"voice": tenant.voice or settings.realtime_voice_voice}},
         "delegation": {"type": "client"},
     }
@@ -242,6 +261,12 @@ class _LiveSessionBase:
         self._closed = False
         self._finalized = False
         self._billed_seconds = 0.0
+        self._sent_updates: deque[str] = deque(maxlen=256)
+
+    def _update_id(self) -> str:
+        event_id = f"update_{uuid4().hex}"
+        self._sent_updates.append(event_id)
+        return event_id
 
     def _connection(self) -> AsyncLiveConnection | AsyncSidebandConnection:
         if self._conn is None or self._closed:
@@ -254,12 +279,14 @@ class _LiveSessionBase:
         if spoken != text:
             logger.warning("Truncated agent response from %d to %d chars", len(text), len(spoken))
         await self._connection().session.commentary.append(
-            content=spoken, delegation_id=delegation_id
+            content=spoken, delegation_id=delegation_id, event_id=self._update_id()
         )
 
     async def send_instruction(self, text: str) -> None:
         """Append session instructions outside a delegation (e.g. a transfer alert)."""
-        await self._connection().session.instructions.append(content=text, delegation_id=None)
+        await self._connection().session.instructions.append(
+            content=text, delegation_id=None, event_id=self._update_id()
+        )
 
     def _observe(self, event: ServerEvent | ConnectServerEvent) -> None:
         # Same sideband quirk as map_server_event: check the type literal too.
@@ -280,6 +307,13 @@ class _LiveSessionBase:
                 event.error.code,
                 event.error.param,
             )
+            # A successful socket send doesn't mean the update was accepted.
+            # Recover a rejected app response rather than silently losing it.
+            # Unrelated errors (including an utterance moderation cut) remain
+            # nonterminal. https://developers.openai.com/api/docs/guides/live-conversations
+            client_id = event.error.client_event_id or event.client_event_id
+            if client_id is not None and client_id in self._sent_updates:
+                raise VoiceSessionError("The voice provider rejected a response or instruction.")
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
         """Yield mapped voice events until the connection ends."""
@@ -346,10 +380,6 @@ class OpenAILiveVoiceSession(_LiveSessionBase):
                 async for event in conn:
                     if isinstance(event, SessionStartedEvent) and event.type == "session.started":
                         logger.info("Live session started (%s)", event.session.id)
-                        await conn.session.instructions.append(
-                            content=build_greeting(self._tenant.business),
-                            delegation_id=None,
-                        )
                         return
                     if isinstance(event, ErrorEvent) and event.type == "error":
                         logger.error("Live session rejected: %s", event.error.code)
@@ -392,18 +422,13 @@ class OpenAILiveSidebandSession(_LiveSessionBase):
         self,
         client: AsyncOpenAI,
         session_id: str,
-        business: BusinessProfile,
-        *,
-        greet: bool = True,
     ) -> None:
         super().__init__()
         self._client = client
         self._session_id = session_id
-        self._business = business
-        self._greet = greet
 
     async def start(self) -> None:
-        """Attach the sideband and (unless re-attaching) send the greeting instruction."""
+        """Attach to a running session; its greeting was supplied at acceptance."""
         try:
             async with asyncio.timeout(START_TIMEOUT_SECONDS):
                 conn: AsyncSidebandConnection | None = None
@@ -423,10 +448,6 @@ class OpenAILiveSidebandSession(_LiveSessionBase):
                         await asyncio.sleep(0.25 * (attempt + 1))
                 assert conn is not None  # the loop either connected or raised
                 self._conn = conn
-                if self._greet:
-                    await conn.session.instructions.append(
-                        content=build_greeting(self._business), delegation_id=None
-                    )
         except Exception as exc:
             logger.error("Sideband attach failed: %s", type(exc).__name__)
             raise _connect_error(exc) from exc

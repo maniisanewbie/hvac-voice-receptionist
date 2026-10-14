@@ -244,6 +244,20 @@ def test_build_session_config_voice_override() -> None:
     assert config["audio"]["output"]["voice"] == "cedar"
 
 
+@pytest.mark.parametrize("build", [build_session_config, build_sip_accept_session])
+def test_greeting_is_available_at_session_creation(build) -> None:
+    settings = make_settings()
+    tenant = make_tenant(settings)
+    config = build(settings, tenant)
+    assert config["input"] == [
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": build_greeting(tenant.business)}],
+        }
+    ]
+
+
 def test_build_sip_accept_session() -> None:
     settings = make_settings()
     session = build_sip_accept_session(settings, make_tenant(settings, voice="cedar"))
@@ -270,8 +284,12 @@ class _FakeInstructions:
     def __init__(self) -> None:
         self.appended: list[dict] = []
 
-    async def append(self, content: str, delegation_id: str | None = None) -> None:
-        self.appended.append({"content": content, "delegation_id": delegation_id})
+    async def append(
+        self, content: str, delegation_id: str | None = None, event_id: str | None = None
+    ) -> None:
+        self.appended.append(
+            {"content": content, "delegation_id": delegation_id, "event_id": event_id}
+        )
 
 
 class _FakeSession:
@@ -349,24 +367,20 @@ def _sideband_event(payload: dict) -> object:
     return AsyncSidebandConnection(MagicMock()).parse_event(json.dumps(payload))
 
 
-async def test_sideband_start_appends_greeting() -> None:
+async def test_sideband_attach_does_not_repeat_startup_greeting() -> None:
     conn = FakeSidebandConnection(events=[])
     client = FakeClient(conn)
-    business = BusinessProfile(name="Polar Bear Heating", assistant_name="Sam")
-    session = OpenAILiveSidebandSession(client, "live_123", business)
+    session = OpenAILiveSidebandSession(client, "live_123")
 
     await session.start()
 
     assert client.live.sideband.session_ids == ["live_123"]
-    (greeting,) = conn.session.instructions.appended
-    assert greeting["delegation_id"] is None
-    assert "Polar Bear Heating" in greeting["content"]
-    assert "virtual assistant" in greeting["content"]
+    assert not conn.session.instructions.appended
 
 
 async def test_sideband_send_response_truncates_and_keeps_delegation() -> None:
     conn = FakeSidebandConnection(events=[])
-    session = OpenAILiveSidebandSession(FakeClient(conn), "live_1", BusinessProfile(name="B"))
+    session = OpenAILiveSidebandSession(FakeClient(conn), "live_1")
     await session.start()
 
     long_text = ("One sentence. " * 200).strip()
@@ -402,7 +416,7 @@ async def test_sideband_events_maps_and_drops_misparsed() -> None:
         ),
     ]
     conn = FakeSidebandConnection(events=events)
-    session = OpenAILiveSidebandSession(FakeClient(conn), "live_1", BusinessProfile(name="B"))
+    session = OpenAILiveSidebandSession(FakeClient(conn), "live_1")
     await session.start()
 
     mapped = [event async for event in session.events()]
@@ -425,7 +439,7 @@ async def test_sideband_close_detaches_without_ending_sip_session() -> None:
     )
     conn = FakeSidebandConnection(events=[closed])
     client = FakeClient(conn)
-    session = OpenAILiveSidebandSession(client, "live_1", BusinessProfile(name="B"))
+    session = OpenAILiveSidebandSession(client, "live_1")
     await session.start()
 
     await session.close()
@@ -446,7 +460,7 @@ async def test_sideband_close_skips_close_when_already_observed() -> None:
     )
     conn = FakeSidebandConnection(events=[closed])
     client = FakeClient(conn)
-    session = OpenAILiveSidebandSession(client, "live_1", BusinessProfile(name="B"))
+    session = OpenAILiveSidebandSession(client, "live_1")
     await session.start()
     # Observe session.closed through the events iterator.
     async for _ in session.events():
@@ -458,7 +472,7 @@ async def test_sideband_close_skips_close_when_already_observed() -> None:
     assert not client.closed
 
 
-async def test_sideband_retries_transient_connect_once_and_greets_once() -> None:
+async def test_sideband_retries_transient_connect_without_repeating_greeting() -> None:
     from contextlib import asynccontextmanager
 
     conn = FakeSidebandConnection(events=[])
@@ -478,10 +492,10 @@ async def test_sideband_retries_transient_connect_once_and_greets_once() -> None
             detached = True
 
     client.live.sideband.connect = connect
-    session = OpenAILiveSidebandSession(client, "live_retry", BusinessProfile(name="B"))
+    session = OpenAILiveSidebandSession(client, "live_retry")
     await session.start()
     assert attempts == 2
-    assert len(conn.session.instructions.appended) == 1
+    assert not conn.session.instructions.appended
     await session.close()
     assert detached
     assert not conn.session.close_sent
@@ -504,7 +518,7 @@ async def test_sideband_does_not_retry_rejected_credentials() -> None:
         yield conn
 
     client.live.sideband.connect = connect
-    session = OpenAILiveSidebandSession(client, "live_auth", BusinessProfile(name="B"))
+    session = OpenAILiveSidebandSession(client, "live_auth")
     with pytest.raises(VoiceSessionError, match="API key"):
         await session.start()
     assert attempts == 1
@@ -535,8 +549,52 @@ async def test_primary_session_starts_greets_and_finalizes(monkeypatch) -> None:
     voice = OpenAILiveVoiceSession(settings, tenant)
     await voice.start()
     conn.session.start.assert_awaited_once_with(session=build_session_config(settings, tenant))
-    assert len(conn.session.instructions.appended) == 1
+    assert not conn.session.instructions.appended
     await voice.close()
     assert conn.session.close_sent
     assert client.closed
     assert voice._finalized
+
+
+@pytest.mark.parametrize("nested", [True, False])
+async def test_rejected_app_response_breaks_delivery_without_exposing_payload(nested) -> None:
+    conn = FakeSidebandConnection(events=[])
+    session = OpenAILiveSidebandSession(FakeClient(conn), "live_rejected")
+    await session.start()
+    await session.send_response("Recorded.", delegation_id="d1")
+    event_id = conn.session.commentary.appended[0]["event_id"]
+    payload = {
+        "type": "error",
+        "event_id": "error_1",
+        "error": {
+            "code": "invalid_delegation",
+            "type": "invalid_request_error",
+            "message": "PRIVATE_PROVIDER_PAYLOAD",
+        },
+    }
+    target = payload["error"] if nested else payload
+    target["client_event_id"] = event_id
+    conn._events.append(_sideband_event(payload))
+    with pytest.raises(VoiceSessionError, match="rejected a response") as exc:
+        _ = [event async for event in session.events()]
+    assert "PRIVATE" not in str(exc.value)
+    await session.close()
+
+
+async def test_unrelated_live_error_does_not_break_delivery() -> None:
+    conn = FakeSidebandConnection(
+        events=[
+            _sideband_event(
+                {
+                    "type": "error",
+                    "event_id": "error_1",
+                    "error": {"code": "audio_cut", "type": "moderation", "message": "Audio cut"},
+                }
+            )
+        ]
+    )
+    session = OpenAILiveSidebandSession(FakeClient(conn), "live_error")
+    await session.start()
+    events = [event async for event in session.events()]
+    assert len(events) == 1 and events[0].kind == "error"
+    await session.close()
