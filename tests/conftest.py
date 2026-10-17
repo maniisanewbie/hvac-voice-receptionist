@@ -24,5 +24,7 @@ for _name in (
     "DEFAULT_TENANT_ID",
     "BUSINESS_TRANSFER_TARGET_URI",
     "PHONE_MAX_CALL_SECONDS",
+    "PHONE_MAX_CONCURRENT_CALLS",
+    "TENANTS_RELOAD_INTERVAL_SECONDS",
 ):
     os.environ[_name] = ""

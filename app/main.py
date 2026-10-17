@@ -17,7 +17,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.telephony.openai_sip import OpenAISipProvider
 from app.tenants.models import openai_api_key_for, openai_webhook_secret_for
-from app.tenants.registry import load_tenant_registry
+from app.tenants.registry import ReloadingTenantRegistry, load_tenant_registry
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.settings = settings
     app.state.tenants = load_tenant_registry(settings)
     async with contextlib.AsyncExitStack() as resources:
+        if (
+            isinstance(app.state.tenants, ReloadingTenantRegistry)
+            and settings.tenants_reload_interval_seconds > 0
+        ):
+            tenant_watch = asyncio.create_task(
+                app.state.tenants.watch(settings.tenants_reload_interval_seconds)
+            )
+            resources.push_async_callback(_stop_task, tenant_watch)
         if settings.reasoning_api_key() is None:
             logger.warning(
                 "%s is not configured; the reasoning agent is disabled.",
@@ -39,12 +47,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         else:
             app.state.agent = await resources.enter_async_context(create_agent(settings))
             model_check = asyncio.create_task(check_reasoning_model(settings))
-            resources.push_async_callback(_stop_model_check, model_check)
+            resources.push_async_callback(_stop_task, model_check)
 
         app.state.phone_calls = None
         tenants = await app.state.tenants.list_tenants()
         has_key = any(t.enabled and openai_api_key_for(t, settings) is not None for t in tenants)
-        if app.state.agent is not None and has_key:
+        # In file mode a tenant can gain a key on the next TENANTS_FILE reload,
+        # so the service must exist whenever the agent does.
+        if app.state.agent is not None and (has_key or settings.tenants_file is not None):
             provider = OpenAISipProvider(settings)
             resources.push_async_callback(provider.aclose)
             app.state.phone_calls = PhoneCallService(
@@ -55,7 +65,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             # LIFO cleanup drains calls before closing provider and agent clients.
             resources.push_async_callback(app.state.phone_calls.aclose)
-            if not any(
+            if not has_key:
+                logger.warning(
+                    "No enabled tenant has an OpenAI key; phone webhooks will be "
+                    "rejected as not_configured until TENANTS_FILE provides one."
+                )
+            elif not any(
                 t.enabled and openai_webhook_secret_for(t, settings) is not None for t in tenants
             ):
                 logger.warning(
@@ -70,7 +85,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
 
 
-async def _stop_model_check(task: asyncio.Task[None]) -> None:
+async def _stop_task(task: asyncio.Task[None]) -> None:
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task
@@ -78,7 +93,8 @@ async def _stop_model_check(task: asyncio.Task[None]) -> None:
 
 def create_app() -> FastAPI:
     configure_logging()
-    webhook_only = get_settings().webhook_only
+    settings = get_settings()
+    webhook_only = settings.webhook_only
     app = FastAPI(
         title="voice-ai-agent",
         lifespan=lifespan,
@@ -91,11 +107,17 @@ def create_app() -> FastAPI:
         logger.info("WEBHOOK_ONLY is set: only OpenAI webhooks are exposed.")
     else:
         app.include_router(health_router)
-        app.include_router(voice_router)
+        if settings.tenants_file is None:
+            app.include_router(voice_router)
 
-        @app.get("/", include_in_schema=False)
-        async def index() -> FileResponse:
-            return FileResponse(STATIC_DIR / "index.html")
+            @app.get("/", include_in_schema=False)
+            async def index() -> FileResponse:
+                return FileResponse(STATIC_DIR / "index.html")
+        else:
+            logger.info(
+                "TENANTS_FILE is set: the browser channel (GET / and /ws/voice) "
+                "is disabled in multi-tenant mode."
+            )
 
     return app
 

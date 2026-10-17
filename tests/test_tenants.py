@@ -1,4 +1,7 @@
+import asyncio
 import json
+import logging
+import os
 
 import pytest
 from pydantic import SecretStr
@@ -7,6 +10,7 @@ from app.business.profile import BusinessProfile
 from app.core.config import Settings
 from app.tenants import (
     InMemoryTenantRegistry,
+    ReloadingTenantRegistry,
     Tenant,
     TenantConfigError,
     load_tenant_registry,
@@ -217,3 +221,146 @@ def test_legacy_bad_transfer_uri_raises_config_error() -> None:
 def test_legacy_bad_default_tenant_id_raises_config_error() -> None:
     with pytest.raises(TenantConfigError, match="DEFAULT_TENANT_ID"):
         load_tenant_registry(Settings(default_tenant_id="Bad Id"))
+
+
+def _touch(path) -> None:
+    """Bump mtime_ns so a rewrite is never hidden by timestamp granularity."""
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+
+
+def _write_file(path, tenants: list[dict]) -> None:
+    path.write_text(json.dumps({"tenants": tenants}))
+    _touch(path)
+
+
+def _reloading(tmp_path, tenants: list[dict], **settings_kwargs) -> ReloadingTenantRegistry:
+    path = tmp_path / "tenants.json"
+    _write_file(path, tenants)
+    registry = load_tenant_registry(Settings(tenants_file=str(path), **settings_kwargs))
+    assert isinstance(registry, ReloadingTenantRegistry)
+    return registry
+
+
+async def test_file_mode_returns_reloading_registry(tmp_path) -> None:
+    registry = _reloading(tmp_path, [_tenant_json()])
+    assert (await registry.get_default()).id == "acme"
+
+
+async def test_reload_swaps_on_valid_change(tmp_path, caplog) -> None:
+    path = tmp_path / "tenants.json"
+    registry = _reloading(
+        tmp_path,
+        [
+            _tenant_json(),
+            _tenant_json(id="breeze", business={"name": "Breeze"}, phone_numbers=[]),
+        ],
+        default_tenant_id="acme",
+    )
+    _write_file(
+        path,
+        [
+            _tenant_json(phone_numbers=["+15555550999"]),
+            _tenant_json(id="polar", business={"name": "Polar"}, phone_numbers=["+15555550102"]),
+        ],
+    )
+    with caplog.at_level(logging.INFO):
+        assert await registry.reload_if_changed() is True
+
+    assert await registry.get("breeze") is None
+    assert (await registry.get("polar")).id == "polar"
+    assert (await registry.get_by_phone_number("+15555550102")).id == "polar"
+    assert (await registry.get_by_phone_number("+15555550101")) is None
+    assert (await registry.get_by_phone_number("+15555550999")).id == "acme"
+    assert (await registry.get_default()).id == "acme"
+    record = next(r for r in caplog.records if "Tenants reloaded" in r.message)
+    assert "added=['polar']" in record.message
+    assert "removed=['breeze']" in record.message
+    assert "changed=['acme']" in record.message
+
+
+async def test_reload_invalid_json_keeps_old(tmp_path, caplog) -> None:
+    path = tmp_path / "tenants.json"
+    registry = _reloading(tmp_path, [_tenant_json()])
+    path.write_text("{not json")
+    _touch(path)
+    with caplog.at_level(logging.ERROR):
+        assert await registry.reload_if_changed() is False
+    assert "Tenants reload failed" in caplog.text
+    assert (await registry.get("acme")).id == "acme"
+
+
+async def test_reload_rejects_removing_default_tenant(tmp_path) -> None:
+    path = tmp_path / "tenants.json"
+    registry = _reloading(
+        tmp_path,
+        [
+            _tenant_json(),
+            _tenant_json(id="breeze", business={"name": "B"}, phone_numbers=[]),
+        ],
+        default_tenant_id="acme",
+    )
+    _write_file(path, [_tenant_json(id="breeze", business={"name": "B"}, phone_numbers=[])])
+    assert await registry.reload_if_changed() is False
+    assert (await registry.get_default()).id == "acme"
+
+
+async def test_reload_unchanged_file_does_not_reparse(tmp_path, monkeypatch) -> None:
+    registry = _reloading(tmp_path, [_tenant_json()])
+    calls = 0
+
+    from app.tenants.registry import TenantsFile
+
+    original = TenantsFile.model_validate_json
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(TenantsFile, "model_validate_json", counting)
+    assert await registry.reload_if_changed() is False
+    assert calls == 0
+
+
+async def test_reload_same_failed_content_not_relogged(tmp_path, caplog) -> None:
+    path = tmp_path / "tenants.json"
+    registry = _reloading(tmp_path, [_tenant_json()])
+    path.write_text("{not json")
+    _touch(path)
+    with caplog.at_level(logging.ERROR):
+        assert await registry.reload_if_changed() is False
+    failures = [r for r in caplog.records if "Tenants reload failed" in r.message]
+    assert len(failures) == 1
+
+    # Rewriting the same bad content (new mtime) must not log again.
+    path.write_text("{not json")
+    _touch(path)
+    caplog.clear()
+    assert await registry.reload_if_changed() is False
+    assert "Tenants reload failed" not in caplog.text
+
+
+async def test_watch_survives_errors_and_is_cancellable(tmp_path, monkeypatch) -> None:
+    registry = _reloading(tmp_path, [_tenant_json()])
+    calls = 0
+
+    async def flaky_reload() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient")
+        return False
+
+    monkeypatch.setattr(registry, "reload_if_changed", flaky_reload)
+    task = asyncio.create_task(registry.watch(0.01))
+    await asyncio.sleep(0.05)
+    assert calls >= 2
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_reloading_registry_requires_tenants_file() -> None:
+    with pytest.raises(TenantConfigError):
+        ReloadingTenantRegistry(Settings())

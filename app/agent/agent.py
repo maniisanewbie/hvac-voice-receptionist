@@ -130,7 +130,17 @@ async def check_reasoning_model(settings: Settings) -> None:
         async with asyncio.timeout(MODEL_CHECK_TIMEOUT_SECONDS):
             models = await client.models.list()
     except Exception as exc:
-        logger.warning("Could not verify %s availability (%s)", setting, type(exc).__name__)
+        status_code = getattr(exc, "status_code", None)
+        if status_code in (401, 403):
+            logger.error(
+                "%s was rejected by %s (HTTP %s); agent replies and phone calls will "
+                "fail until it is replaced with a valid key",
+                settings.reasoning_key_name,
+                settings.reasoning_provider,
+                status_code,
+            )
+        else:
+            logger.warning("Could not verify %s availability (%s)", setting, type(exc).__name__)
         return
     finally:
         await client.close()

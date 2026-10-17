@@ -100,10 +100,12 @@ certify those external parts.
 | `REALTIME_VOICE_IDLE_TIMEOUT_SECONDS` | End idle calls (default 30, 0 disables). |
 | `OPENAI_WEBHOOK_SECRET` | Standard-Webhooks secret for `live.transport.incoming`. |
 | `TENANTS_FILE` | Path to a tenants JSON file (multi-tenant mode). |
+| `TENANTS_RELOAD_INTERVAL_SECONDS` | Poll interval for hot-reloading `TENANTS_FILE` (default 5, 0 disables). |
 | `WEBHOOK_ONLY` | When set, only OpenAI webhook routes are exposed (no browser client, `/ws/voice`, health, or API docs). |
 | `DEFAULT_TENANT_ID` | Default tenant id (file mode, or renames the legacy tenant). |
 | `BUSINESS_TRANSFER_TARGET_URI` | Legacy-mode transfer target (`tel:+E164`/`sip:`/`sips:`). |
 | `PHONE_MAX_CALL_SECONDS` | Hard cap per phone call (default 1800, 0 disables). |
+| `PHONE_MAX_CONCURRENT_CALLS` | Platform-wide cap on concurrent phone calls across all tenants (default 0 = unlimited). |
 | `BUSINESS_NAME` / `BUSINESS_ASSISTANT_NAME` / `BUSINESS_SERVICE_AREA` / `BUSINESS_HOURS` / `BUSINESS_TIMEZONE` | Single-tenant business profile. |
 
 ## Tenancy
@@ -116,6 +118,15 @@ per-tenant `openai_api_key`/`openai_webhook_secret`). Copy
 `tenants.example.json` as a starting point. With several tenants and no
 `DEFAULT_TENANT_ID` there is no fallback tenant; set one, or rely on dialed
 numbers / per-tenant webhook URLs.
+
+The file is hot-reloaded every `TENANTS_RELOAD_INTERVAL_SECONDS` (default 5 s;
+`0` disables): adding, editing, or removing tenants takes effect without a
+restart. An invalid or unreadable file is logged and the previous
+configuration keeps running; calls already in progress always finish with the
+tenant config they started with. In multi-tenant mode the browser channel
+(`GET /` and `/ws/voice`) is disabled — only webhooks and health routes are
+served. `PHONE_MAX_CONCURRENT_CALLS` optionally caps total concurrent calls
+across all tenants (per-tenant `max_concurrent_calls` still applies).
 
 ## OpenAI project setup (required for phone calls)
 
@@ -149,11 +160,20 @@ First, confirm GPT-Live SIP support is enabled for your OpenAI project. Then:
 - **Mode B:** one shared project and `/webhooks/openai`. Because the
   Translated Number replaces the dialed number, `To` usually carries
   `proj_...`, so dialed-number routing only works when the carrier also sends
-  `P-Called-Party-ID`; otherwise calls land on `DEFAULT_TENANT_ID`.
+  `P-Called-Party-ID`; otherwise calls land on `DEFAULT_TENANT_ID`. A call on
+  this shared route that resolves to a tenant with its own
+  `openai_webhook_secret` (Mode A tenant) is rejected with SIP 404 — that
+  tenant's calls only arrive via its own `/webhooks/openai/<tenant-id>`
+  webhook.
 
-The browser client picks the tenant from the page URL: `/?tenant=<id>`.
+The browser client picks the tenant from the page URL: `/?tenant=<id>`
+(single-tenant mode only; the browser channel is disabled in file mode).
 
 ## Testing a deployment
+
+For a first real phone call, follow the step-by-step runbook in
+[`TEST_CALL.md`](TEST_CALL.md) (key check, server, tunnel, OpenAI webhook,
+Telnyx, the call itself, and symptom-based troubleshooting).
 
 - Expose the app over HTTPS for webhooks (e.g. `ngrok http 8000` or a cloud
   tunnel) and use that URL in the OpenAI webhook.
@@ -179,9 +199,10 @@ The browser client picks the tenant from the page URL: `/?tenant=<id>`.
 - Phone-call intake is not stored or sent anywhere yet; only a PII-free
   summary is logged when a call ends.
 - Restarting the server (including `--reload`) hangs up active phone calls.
-- Webhook dedupe and `max_concurrent_calls` are tracked per process — run a
-  single worker for now.
+- Webhook dedupe, `max_concurrent_calls`, and `phone_max_concurrent_calls`
+  are tracked per process — run a single worker for now.
 - The browser channel is unauthenticated; `?tenant=` selects a tenant freely.
+  It is disabled entirely in multi-tenant (`TENANTS_FILE`) mode.
 
 ## Call reliability behavior
 

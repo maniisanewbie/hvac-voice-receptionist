@@ -115,3 +115,33 @@ async def test_process_user_message_strips_output() -> None:
 
     with agent.override(model=FunctionModel(model_fn)):
         assert await process_user_message("Caller: capital of France?", deps) == "Paris."
+
+
+async def test_model_check_reports_rejected_key_loudly(monkeypatch, caplog) -> None:
+    import httpx
+    from openai import AuthenticationError
+
+    from app.agent.agent import check_reasoning_model
+
+    request = httpx.Request("GET", "https://api.openai.com/v1/models")
+
+    class Client:
+        def __init__(self, **kwargs) -> None:
+            self.models = self
+
+        async def list(self):
+            raise AuthenticationError(
+                "PRIVATE_PROVIDER_MESSAGE",
+                response=httpx.Response(401, request=request),
+                body=None,
+            )
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("app.agent.agent.AsyncOpenAI", Client)
+    await check_reasoning_model(Settings(realtime_voice_api_key="test"))
+    (record,) = [r for r in caplog.records if r.name == "app.agent.agent"]
+    assert record.levelname == "ERROR"
+    assert "REALTIME_VOICE_API_KEY was rejected" in record.getMessage()
+    assert "PRIVATE" not in record.getMessage()

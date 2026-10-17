@@ -12,6 +12,9 @@ import asyncio
 import json
 import logging
 from dataclasses import asdict, dataclass, field
+from typing import get_args
+
+from openai.types.live.built_in_voice import BuiltInVoice
 
 from app.core.config import DEFAULT_BUSINESS_NAME, Settings
 from app.tenants.models import Tenant, openai_api_key_for, openai_webhook_secret_for
@@ -19,6 +22,10 @@ from app.tenants.registry import TenantConfigError, load_tenant_registry
 
 MIN_GROQ_TOKENS_PER_MINUTE = 30_000
 AUTH_CHECK_TIMEOUT_SECONDS = 15.0
+
+# The SDK's `voice` field also accepts arbitrary strings, so an unknown value
+# is only a warning, not a validation error.
+_BUILTIN_VOICES = frozenset(get_args(BuiltInVoice))
 
 
 @dataclass
@@ -30,7 +37,9 @@ class PhoneReadiness:
     warnings: list[str] = field(default_factory=list)
 
 
-def check_phone_configuration(settings: Settings, tenants: list[Tenant]) -> PhoneReadiness:
+def check_phone_configuration(
+    settings: Settings, tenants: list[Tenant], *, default_tenant_id: str | None = None
+) -> PhoneReadiness:
     blockers: list[str] = []
     warnings: list[str] = []
     if settings.reasoning_api_key() is None:
@@ -47,6 +56,32 @@ def check_phone_configuration(settings: Settings, tenants: list[Tenant]) -> Phon
             warnings.append(f"{tenant.id}: business profile still uses the example company name")
         if tenant.transfer_target_uri is None:
             warnings.append(f"{tenant.id}: human transfer is not configured")
+        own_key = tenant.openai_api_key is not None
+        own_secret = tenant.openai_webhook_secret is not None
+        if own_key and not own_secret:
+            warnings.append(
+                f"{tenant.id}: own OpenAI key without own webhook secret; the key "
+                "must belong to the platform OpenAI project"
+            )
+        if own_secret and not own_key:
+            warnings.append(
+                f"{tenant.id}: own webhook secret without own OpenAI key; the "
+                "platform key must belong to that tenant's OpenAI project"
+            )
+        if own_secret:
+            warnings.append(
+                f"{tenant.id}: uses its own OpenAI project; configure its webhook "
+                f"as /webhooks/openai/{tenant.id}"
+            )
+        if tenant.voice is not None and tenant.voice not in _BUILTIN_VOICES:
+            warnings.append(f"{tenant.id}: voice '{tenant.voice}' is not a known built-in voice")
+    if settings.tenants_file is not None and len(enabled) > 1:
+        for tenant in enabled:
+            if not tenant.phone_numbers and tenant.id != default_tenant_id:
+                warnings.append(
+                    f"{tenant.id}: no phone_numbers; reachable only via "
+                    f"/webhooks/openai/{tenant.id}"
+                )
     return PhoneReadiness(not blockers, blockers, warnings)
 
 
@@ -221,7 +256,9 @@ async def run(live: bool = False, tenant_id: str | None = None, auth: bool = Fal
         print(json.dumps({"configured": False, "blockers": ["Invalid application configuration"]}))
         return 1
     tenants = await registry.list_tenants()
-    readiness = check_phone_configuration(settings, tenants)
+    readiness = check_phone_configuration(
+        settings, tenants, default_tenant_id=settings.default_tenant_id
+    )
     report = asdict(readiness)
     report["webhook_paths"] = [f"/webhooks/openai/{t.id}" for t in tenants if t.enabled]
     report["external_setup"] = "Verify public HTTPS, OpenAI project SIP access, and Telnyx routing"

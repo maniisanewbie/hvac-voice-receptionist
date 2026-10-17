@@ -10,6 +10,7 @@ from app.tenants.models import (
 from app.tenants.registry import (
     DEFAULT_TENANT_ID,
     InMemoryTenantRegistry,
+    ReloadingTenantRegistry,
     TenantConfigError,
     TenantRegistry,
     load_tenant_registry,
@@ -18,6 +19,7 @@ from app.tenants.registry import (
 __all__ = [
     "DEFAULT_TENANT_ID",
     "InMemoryTenantRegistry",
+    "ReloadingTenantRegistry",
     "Tenant",
     "TenantConfigError",
     "TenantId",

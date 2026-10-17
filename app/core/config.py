@@ -61,10 +61,12 @@ class Settings(BaseSettings):
     openai_webhook_secret: SecretStr | None = None
 
     tenants_file: Path | None = None
+    tenants_reload_interval_seconds: float = Field(default=5.0, ge=0, allow_inf_nan=False)
     default_tenant_id: str | None = None
     webhook_only: bool = False
     business_transfer_target_uri: str | None = None
     phone_max_call_seconds: float = Field(default=1800.0, ge=0, allow_inf_nan=False)
+    phone_max_concurrent_calls: int = Field(default=0, ge=0)
 
     business_name: str = DEFAULT_BUSINESS_NAME
     business_assistant_name: str = DEFAULT_ASSISTANT_NAME

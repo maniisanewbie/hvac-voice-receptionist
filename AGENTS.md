@@ -96,9 +96,14 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
 - `TENANTS_FILE` set: tenants load from JSON (`tenants.example.json` shows the
   shape). A tenant has `id`, `business`, `enabled`, `phone_numbers` (E.164),
   `voice`, `transfer_target_uri`, `max_concurrent_calls`, and optional
-  `openai_api_key` / `openai_webhook_secret` overrides.
+  `openai_api_key` / `openai_webhook_secret` overrides. The file is
+  hot-reloaded (see `ReloadingTenantRegistry`); the browser channel is
+  disabled in this mode.
 - Routing priority for an incoming call: webhook URL path tenant >
   `get_by_phone_number` (To / P-Called-Party-ID) > `get_default()` > reject 404.
+  A shared-webhook call (no path tenant) that resolves to a tenant with its
+  own `openai_webhook_secret` is rejected 404 — that tenant lives in its own
+  OpenAI project and must use `/webhooks/openai/<tenant-id>`.
 - Telnyx's per-number "Translated Number" replaces the dialed number with the
   OpenAI `proj_...` id, so `To` usually does NOT carry the DID. Dialed-number
   routing only works if the carrier also sends the DID in another header
@@ -112,11 +117,15 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `TenantRegistry` into `app.state` (tenant config errors fail fast), builds
   the agent only when the selected provider's key (`Settings.reasoning_api_key()`)
   is set, and launches a non-blocking `check_reasoning_model` availability check. An async exit stack owns the agent/provider clients.
-  When an agent exists and any enabled tenant has an OpenAI
-  key, it also creates `OpenAISipProvider` + `PhoneCallService`
-  (`app.state.phone_calls`, None otherwise); shutdown drains phone calls then
-  closes the provider and the agent HTTP client, including on lifespan failure.
-  Serves `app/static/index.html` at `GET /`; with `WEBHOOK_ONLY` only OpenAI
+  In file mode with `tenants_reload_interval_seconds > 0` it also runs the
+  registry's `watch` task (cancelled on shutdown). When an agent exists and
+  any enabled tenant has an OpenAI key — or file mode is on, so a tenant can
+  gain a key on reload — it also creates `OpenAISipProvider` +
+  `PhoneCallService` (`app.state.phone_calls`, None otherwise); shutdown
+  drains phone calls then closes the provider and the agent HTTP client,
+  including on lifespan failure.
+  Serves `app/static/index.html` at `GET /` only in single-tenant mode (file
+  mode disables the browser channel); with `WEBHOOK_ONLY` only OpenAI
   webhook routes are registered (no index, `/ws/voice`, health, or API docs).
 
 - **`app/core/config.py`** — `Settings` (pydantic-settings, `.env` file,
@@ -130,10 +139,12 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `REALTIME_VOICE_API_KEY`, `REALTIME_VOICE_MODEL` (default `gpt-live-1`),
   `REALTIME_VOICE_VOICE` (default `marin`),
   `REALTIME_VOICE_IDLE_TIMEOUT_SECONDS` (default `30.0`, `0` disables),
-  `OPENAI_WEBHOOK_SECRET`, `TENANTS_FILE`, `DEFAULT_TENANT_ID`,
+  `OPENAI_WEBHOOK_SECRET`, `TENANTS_FILE`, `TENANTS_RELOAD_INTERVAL_SECONDS`
+  (default `5.0`, `0` disables hot reload), `DEFAULT_TENANT_ID`,
   `WEBHOOK_ONLY` (default off; exposes only OpenAI webhook routes),
   `BUSINESS_TRANSFER_TARGET_URI`, `PHONE_MAX_CALL_SECONDS` (default `1800`,
-  `0` disables), `BUSINESS_NAME`, `BUSINESS_ASSISTANT_NAME`,
+  `0` disables), `PHONE_MAX_CONCURRENT_CALLS` (default `0` = unlimited
+  platform-wide phone-call cap), `BUSINESS_NAME`, `BUSINESS_ASSISTANT_NAME`,
   `BUSINESS_SERVICE_AREA`, `BUSINESS_HOURS`, `BUSINESS_TIMEZONE`. Both timeout
   settings reject negative and non-finite values; zero still disables them.
 
@@ -151,7 +162,13 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `openai_api_key_for` / `openai_webhook_secret_for` (tenant value else
   platform env). `registry.py`: `TenantRegistry` protocol,
   `InMemoryTenantRegistry` (rejects duplicate ids, a number on two tenants,
-  unknown default), `load_tenant_registry` (file vs legacy mode;
+  unknown default), `ReloadingTenantRegistry` (file mode: delegates to a
+  current in-memory registry swapped atomically; `reload_if_changed` stats
+  mtime/size, skips unchanged or already-failed content by sha256, keeps the
+  old registry and logs the `TenantConfigError` message on any failure, and
+  `watch(interval)` polls until cancelled; tenants hot-reload without
+  restart), `load_tenant_registry` (legacy mode returns
+  `InMemoryTenantRegistry`, file mode returns `ReloadingTenantRegistry`;
   `TenantConfigError` on failure, secrets never appear in messages).
 
 - **`app/voice/session.py`** — provider-agnostic boundary. `VoiceEvent` union:
@@ -218,15 +235,22 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   invalid_signature with the SDK's reason logged (e.g. signature mismatch,
   timestamp too old, missing header), 400 malformed, 200 ignored/accepted/duplicate) and
   `handle_incoming_call` (TTL dedupe on session id, retaining active calls past
-  TTL; tenant routing; admission
-  rejects 404/480/486 as tracked best-effort tasks; per-tenant
-  `max_concurrent_calls`). `_run_call`: accept -> attach sideband -> bridge
+  TTL; tenant routing; a shared-webhook call resolving to a tenant with its
+  own webhook secret is rejected 404 with the platform client; admission
+  rejects 404/480/486 as tracked best-effort tasks; platform-wide
+  `phone_max_concurrent_calls` cap checked before per-tenant
+  `max_concurrent_calls`). Active calls hold a frozen `Tenant`, so
+  `TENANTS_FILE` reloads (including tenant removal) affect only new calls;
+  per-tenant concurrency counting by tenant id works across reloads. `_run_call`: accept -> attach sideband -> bridge
   raced against a per-call stop event and `phone_max_call_seconds`; end
   reasons remote/idle_timeout/max_duration/shutdown/sideband_lost/
   accept_failed/accept_unknown/not_owner/attach_failed. Control is created
   before accept so cancellation and sideband-constructor failures can clean up.
   An ambiguous accept timeout/5xx attempts sideband attachment without another
-  accept; a definite competing decision leaves the other call alone. Live
+  accept; a definite competing decision leaves the other call alone. An accept
+  404 (OpenAI returns a bare 404 with no error code for an unknown session,
+  verified 2026-10-17) or `session_id_not_found` logs the same-project key
+  hint. Live
   unrelated `error` events are logged (type/code/param) but do not end the call — per the
   OpenAI managing-sessions guide they can be a rejected command or a moderation
   cut of one utterance; the session ends via `session.closed` or socket loss.
@@ -262,7 +286,8 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
     call via `ConversationState.lock`, `AGENT_TIMEOUT_SECONDS = 20`),
     `trim_history` (keeps last 60 messages, cut at a caller turn so tool
     call/return pairs stay intact), `check_reasoning_model` (startup
-    diagnostic: model listed for the active provider's key).
+    diagnostic: model listed for the active provider's key; a 401/403 is
+    logged at ERROR naming the key setting to replace, never the payload).
   - `dependencies.py` — `AgentDependencies` (settings, shared agent,
     `BusinessProfile`, `CallContext`, `CallControl`, per-call
     `ConversationState` and `CallIntake`).
@@ -297,7 +322,12 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `with_options` copies, verify/accept/reject/attach/call_control).
 
 - **`app/preflight.py`** — `uv run python -m app.preflight` checks local phone
-  configuration without printing secrets. `--auth` adds a free `GET /v1/models`
+  configuration without printing secrets. Warnings (never blockers) flag
+  risky tenant setups: own OpenAI key without own webhook secret (and vice
+  versa), tenants on their own OpenAI project needing
+  `/webhooks/openai/<id>`, unknown `voice` values (checked against the SDK's
+  `BuiltInVoice` literal), and file-mode tenants with no `phone_numbers` that
+  are not the default. `--auth` adds a free `GET /v1/models`
   authentication check of each enabled tenant's OpenAI key (`check_openai_keys`;
   reports `failed:<status>:<code>` for expired/revoked keys, never the key)
   and `check_reasoning_access` (OpenAI: free `models.retrieve` of the
@@ -327,7 +357,8 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `invalid_signature` (also used for an unknown path tenant so ids cannot be
   enumerated), `malformed`, `not_configured`, `shutting_down`).
 
-- **`app/api/websocket/voice.py`** — `WS /ws/voice` browser channel;
+- **`app/api/websocket/voice.py`** — `WS /ws/voice` browser channel
+  (registered only in single-tenant mode; file mode does not expose it).
   `?tenant=<id>` selects the tenant (default otherwise; unknown/disabled ->
   WS 1008). Refuses with a JSON `error` + close code 1011 when the reasoning
   key (`reasoning_key_name`) or the tenant's realtime voice key is missing. Per connection: `AgentDependencies`
@@ -410,10 +441,13 @@ sideband factory failure/retry, active-call dedupe beyond TTL, readiness,
 - Persistence/CRM/notifications for intake: phone intakes are only logged
   (PII-free); appointments remain in-memory requests per call.
 - Outbound calls, DTMF handling, audio recording/playback on phone calls.
-- Admin UI/API for tenants; DB-backed `TenantRegistry` (in-memory only).
-- Authentication for the browser channel (`?tenant=` is unauthenticated).
+- Admin UI/API for tenants; DB-backed `TenantRegistry` (in-memory only; file
+  mode hot-reloads from `TENANTS_FILE` instead).
+- Authentication for the browser channel (`?tenant=` is unauthenticated;
+  the channel is disabled in file mode).
 - Shared dedupe/concurrency store for multi-instance deployments: webhook
-  dedupe and `max_concurrent_calls` are in-process only; OpenAI's
+  dedupe, `max_concurrent_calls`, and `phone_max_concurrent_calls` are
+  in-process only (single server instance assumed); OpenAI's
   first-decision-wins (`decision_already_made`) guards double accepts.
 - `AudioBuffer` framing/backpressure.
 
@@ -427,3 +461,14 @@ uv run ruff format --check .
 uv run pytest
 uvx pyright@1.1.408 --pythonpath .venv/bin/python app   # expect 0 errors
 ```
+
+## Operations notes
+
+- First real phone call: follow `TEST_CALL.md` (operator runbook). Keep it in
+  sync when setup steps, log lines, or env vars change.
+- Quick tunnel for local phone tests:
+  `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000`. The URL
+  changes on every start; a looping `Unauthorized: Tunnel not found` means the
+  quick tunnel expired, so restart it and update the OpenAI webhook URL.
+- Before a phone test, make sure no stale `uvicorn` with old code is still
+  listening (`lsof -nP -iTCP -sTCP:LISTEN`).

@@ -41,6 +41,82 @@ def test_disabled_tenants_do_not_block_enabled_tenant() -> None:
     assert not check_phone_configuration(Settings(), tenants[:1]).configured
 
 
+def _configured_settings() -> Settings:
+    return Settings(
+        groq_api_key="test", realtime_voice_api_key="test", openai_webhook_secret="test"
+    )
+
+
+def test_own_key_without_own_secret_warns() -> None:
+    tenant = Tenant(
+        id="acme",
+        business=BusinessProfile(name="Acme"),
+        openai_api_key="PRIVATE_KEY",
+    )
+    report = check_phone_configuration(_configured_settings(), [tenant])
+    assert any("acme: own OpenAI key without own webhook secret" in w for w in report.warnings)
+    assert "PRIVATE" not in str(report)
+
+
+def test_own_secret_without_own_key_warns() -> None:
+    tenant = Tenant(
+        id="acme",
+        business=BusinessProfile(name="Acme"),
+        openai_webhook_secret="PRIVATE_SECRET",
+    )
+    report = check_phone_configuration(_configured_settings(), [tenant])
+    assert any("acme: own webhook secret without own OpenAI key" in w for w in report.warnings)
+    assert "PRIVATE" not in str(report)
+
+
+def test_own_secret_warns_about_per_tenant_webhook_path() -> None:
+    tenant = Tenant(
+        id="acme",
+        business=BusinessProfile(name="Acme"),
+        openai_api_key="PRIVATE_KEY",
+        openai_webhook_secret="PRIVATE_SECRET",
+    )
+    report = check_phone_configuration(_configured_settings(), [tenant])
+    assert any(
+        "acme: uses its own OpenAI project; configure its webhook as /webhooks/openai/acme" in w
+        for w in report.warnings
+    )
+    assert "PRIVATE" not in str(report)
+
+
+def test_unknown_voice_warns_but_does_not_block() -> None:
+    tenant = Tenant(id="acme", business=BusinessProfile(name="Acme"), voice="notavoice")
+    report = check_phone_configuration(_configured_settings(), [tenant])
+    assert report.configured
+    assert any("voice 'notavoice' is not a known built-in voice" in w for w in report.warnings)
+    known = Tenant(id="acme", business=BusinessProfile(name="Acme"), voice="marin")
+    report = check_phone_configuration(_configured_settings(), [known])
+    assert not any("built-in voice" in w for w in report.warnings)
+
+
+def test_file_mode_tenant_without_numbers_warns(tmp_path) -> None:
+    path = tmp_path / "tenants.json"
+    path.write_text("{}")
+    settings = Settings(
+        groq_api_key="test",
+        realtime_voice_api_key="test",
+        openai_webhook_secret="test",
+        tenants_file=str(path),
+    )
+    tenants = [
+        Tenant(id="routed", business=BusinessProfile(name="A"), phone_numbers=("+15555550001",)),
+        Tenant(id="orphan", business=BusinessProfile(name="B")),
+        Tenant(id="defaulted", business=BusinessProfile(name="C")),
+    ]
+    report = check_phone_configuration(settings, tenants, default_tenant_id="defaulted")
+    assert any(
+        "orphan: no phone_numbers; reachable only via /webhooks/openai/orphan" in w
+        for w in report.warnings
+    )
+    assert not any("routed: no phone_numbers" in w for w in report.warnings)
+    assert not any("defaulted: no phone_numbers" in w for w in report.warnings)
+
+
 async def test_preflight_cli_exits_nonzero_for_missing_configuration(capsys) -> None:
     assert await run() == 1
     output = capsys.readouterr().out

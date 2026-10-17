@@ -150,6 +150,7 @@ def make_service(
     *,
     default_tenant_id: str | None = None,
     provider: FakeProvider | None = None,
+    registry=None,
     instructions: list[str] | None = None,
     **settings_overrides,
 ) -> tuple[PhoneCallService, FakeProvider]:
@@ -171,7 +172,8 @@ def make_service(
         return ModelResponse(parts=[TextPart(content="ok")])
 
     agent.model = FunctionModel(model_fn)
-    registry = InMemoryTenantRegistry(tenants, default_tenant_id=default_tenant_id)
+    if registry is None:
+        registry = InMemoryTenantRegistry(tenants, default_tenant_id=default_tenant_id)
     provider = provider or FakeProvider(settings)
     service = PhoneCallService(settings=settings, tenants=registry, agent=agent, provider=provider)
     return service, provider
@@ -725,6 +727,108 @@ async def test_active_call_remains_deduped_after_ttl() -> None:
     assert result.status == "duplicate"
     await service.aclose()
     assert len(provider.accepted) == 1
+
+
+async def test_shared_route_own_secret_tenant_rejected_404(caplog) -> None:
+    import base64
+    import logging
+
+    own_secret = "whsec_" + base64.b64encode(b"tenant-secret-key-32-bytes-padded!!"[:32]).decode()
+    own = make_tenant("own", openai_webhook_secret=own_secret)
+    service, provider = make_service([own], default_tenant_id="own")
+
+    body = incoming_payload("live_cross")
+    with caplog.at_level(logging.WARNING):
+        result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"  # the reject happens in the background
+    await asyncio.sleep(0.05)
+    assert provider.accepted == []
+    assert (None, "live_cross", SIP_NOT_FOUND) in provider.rejected
+    assert "/webhooks/openai/own" in caplog.text
+    await service.aclose()
+
+
+async def test_path_route_own_secret_tenant_accepted() -> None:
+    import base64
+
+    own_secret = "whsec_" + base64.b64encode(b"tenant-secret-key-32-bytes-padded!!"[:32]).decode()
+    own = make_tenant("own", openai_webhook_secret=own_secret)
+    service, provider = make_service([own], default_tenant_id="own")
+
+    body = incoming_payload("live_pathown")
+    result = await service.receive_webhook(body, sign(body, secret=own_secret), tenant_id="own")
+    assert result.status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == [("own", "live_pathown")]
+    await service.aclose()
+
+
+async def test_platform_wide_concurrent_call_cap() -> None:
+    a = make_tenant("a", phone_numbers=("+15555550001",))
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="a", phone_max_concurrent_calls=1)
+
+    body1 = incoming_payload("live_cap1", to_uri="<tel:+15555550001>")
+    await service.receive_webhook(body1, sign(body1))
+    await asyncio.sleep(0.05)
+    assert provider.accepted == [("a", "live_cap1")]
+
+    # The cap applies across tenants, not just within one.
+    body2 = incoming_payload("live_cap2", to_uri="<tel:+15555550002>")
+    await service.receive_webhook(body2, sign(body2))
+    await asyncio.sleep(0.05)
+    assert ("b", "live_cap2", SIP_BUSY_HERE) in provider.rejected
+    assert provider.accepted == [("a", "live_cap1")]
+    await service.aclose()
+
+
+async def test_per_tenant_limit_still_applies_under_global_cap() -> None:
+    a = make_tenant("a", phone_numbers=("+15555550001",), max_concurrent_calls=1)
+    service, provider = make_service([a], default_tenant_id="a", phone_max_concurrent_calls=10)
+    body1 = incoming_payload("live_p1")
+    await service.receive_webhook(body1, sign(body1))
+    await asyncio.sleep(0.05)
+    body2 = incoming_payload("live_p2")
+    await service.receive_webhook(body2, sign(body2))
+    await asyncio.sleep(0.05)
+    assert ("a", "live_p2", SIP_BUSY_HERE) in provider.rejected
+    await service.aclose()
+
+
+async def test_active_call_survives_tenant_removal_via_reload(tmp_path) -> None:
+    import json
+
+    from app.tenants.registry import ReloadingTenantRegistry
+
+    path = tmp_path / "tenants.json"
+    path.write_text(json.dumps({"tenants": [{"id": "a", "business": {"name": "A"}}]}))
+    registry = ReloadingTenantRegistry(Settings(tenants_file=str(path)))
+    service, provider = make_service([], registry=registry)
+
+    body = incoming_payload("live_keep")
+    result = await service.receive_webhook(body, sign(body), tenant_id="a")
+    assert result.status == "accepted"
+    await asyncio.sleep(0.05)
+    assert service.active_calls() == 1
+
+    # Removing the tenant mid-call: the running call holds its frozen Tenant.
+    path.write_text(json.dumps({"tenants": [{"id": "b", "business": {"name": "B"}}]}))
+    stat = path.stat()
+    import os
+
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert await registry.reload_if_changed() is True
+    assert service.active_calls() == 1
+
+    voice = provider.voices["live_keep"]
+    voice.queue.put_nowait(SessionEvent(kind="ended", detail="remote_hangup"))
+    await wait_call(service, "live_keep")
+
+    # New calls can no longer reach the removed tenant.
+    body2 = incoming_payload("live_gone")
+    result = await service.receive_webhook(body2, sign(body2), tenant_id="a")
+    assert (result.http_status, result.status) == (401, "invalid_signature")
+    await service.aclose()
 
 
 async def test_reconnecting_does_not_restart_call_duration_limit() -> None:

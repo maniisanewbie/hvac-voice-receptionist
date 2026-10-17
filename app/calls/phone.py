@@ -271,8 +271,28 @@ class PhoneCallService:
             )
             self._track(self._reject(None, call.session_id, SIP_NOT_FOUND))
             return True
+        if tenant is None and resolved.openai_webhook_secret is not None:
+            # The shared route verifies with the platform secret, but this
+            # tenant lives in its own OpenAI project: accepting with the
+            # tenant's key would fail (different project), and the platform
+            # project does not own the call. The tenant's webhook must point
+            # at its per-tenant path instead.
+            logger.warning(
+                "Call %s resolved to tenant %s via the shared webhook, but that "
+                "tenant uses its own OpenAI project; configure its webhook as "
+                "/webhooks/openai/%s",
+                call.session_id,
+                resolved.id,
+                resolved.id,
+            )
+            self._track(self._reject(None, call.session_id, SIP_NOT_FOUND))
+            return True
         if not resolved.enabled:
             self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
+            return True
+        cap = self._settings.phone_max_concurrent_calls
+        if cap and self.active_calls() >= cap:
+            self._track(self._reject(resolved, call.session_id, SIP_BUSY_HERE))
             return True
         limit = resolved.max_concurrent_calls
         if limit is not None and self.active_calls(resolved.id) >= limit:
@@ -330,7 +350,10 @@ class PhoneCallService:
                         api_error_code(exc),
                         exc.request_id,
                     )
-                    if api_error_code(exc) == "session_id_not_found":
+                    # The Live session routes answer an unknown session with a
+                    # bare 404 (no error code), which is what a key from another
+                    # project sees, so hint on either signal.
+                    if api_error_code(exc) == "session_id_not_found" or exc.status_code == 404:
                         logger.error(
                             "Hint: the OpenAI API key must belong to the same "
                             "project as the SIP trunk and webhook."
