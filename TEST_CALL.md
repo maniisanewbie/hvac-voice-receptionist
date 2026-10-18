@@ -79,6 +79,11 @@ gets a **new URL every time it starts**, and it can expire. If cloudflared keeps
 logging `Unauthorized: Tunnel not found`, that tunnel is dead: restart
 cloudflared and update the webhook URL from step 5.
 
+The tunnel only carries webhooks, so it is needed at the moment a call arrives.
+If it drops **during** a call, that call keeps working (audio flows
+Telnyx ↔ OpenAI and control flows server ↔ OpenAI), but no new call can start
+until the tunnel is back and the webhook URL is updated.
+
 **Check** (replace the URL):
 
 ```bash
@@ -129,7 +134,9 @@ Routing call live_... to tenant default (default)
 Phone conversation ready: tenant=default session=live_...
 ```
 
-You should hear the greeting, which says it is a virtual assistant. Then say:
+You should hear the greeting, which says it is a virtual assistant. If
+`BUSINESS_NAME` is still unset it says "Your HVAC Company" — cosmetic only.
+Then say:
 
 1. "My AC is not cooling. My name is Alex."
 2. "Correction: my name is Jordan."
