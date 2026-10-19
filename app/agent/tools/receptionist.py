@@ -1,16 +1,22 @@
 """HVAC receptionist tools.
 
-Tools only update the per-call `CallIntake`; they do not contact any external
-system. Their return values tell the model what actually happened so it never
-claims a booking or transfer that did not occur.
+Tools update the per-call `CallIntake` and dispatch appointment requests to
+the tenant's work calendar (a no-op when none is configured). Their return
+values tell the model what actually happened so it never claims a booking or
+transfer that did not occur.
 """
 
 from __future__ import annotations
+
+import logging
 
 from pydantic_ai import RunContext, Tool
 
 from app.agent.dependencies import AgentDependencies
 from app.agent.intake import AppointmentRequest, SafetyHazard, Urgency
+from app.scheduling.calendar import PendingAppointmentRequest
+
+logger = logging.getLogger(__name__)
 
 
 def _clean(value: str | None) -> str | None:
@@ -86,7 +92,8 @@ async def request_appointment(ctx: RunContext[AgentDependencies], preferred_wind
     """Submit a service appointment request for staff to confirm.
 
     Call only after the caller's name, callback number, service address, and issue
-    are recorded. This does not reserve a time slot.
+    are recorded. The request lands on the tenant's work calendar (when one is
+    configured) as pending; this does not reserve a time slot.
 
     Args:
         preferred_window: When the caller would like service, e.g. 'tomorrow morning'.
@@ -98,6 +105,27 @@ async def request_appointment(ctx: RunContext[AgentDependencies], preferred_wind
     if window is None:
         return "Not submitted. Ask the caller when they would like service."
     intake.appointment = AppointmentRequest(preferred_window=window)
+    call = ctx.deps.call
+    try:
+        reference = await ctx.deps.calendar.submit_request(
+            PendingAppointmentRequest(
+                tenant_id=call.tenant_id,
+                call_id=call.call_id,
+                business_name=ctx.deps.business.name,
+                caller_name=intake.caller_name,
+                callback_phone=intake.callback_phone,
+                service_address=intake.service_address,
+                system_type=intake.system_type,
+                issue_summary=intake.issue_summary,
+                urgency=intake.urgency,
+                preferred_window=window,
+            )
+        )
+    except Exception as exc:
+        # The request still lives in the intake and end-of-call report.
+        logger.warning("Calendar submission failed (%s)", type(exc).__name__)
+    else:
+        intake.appointment.calendar_ref = reference
     return (
         "Appointment request submitted and pending confirmation. Tell the caller the team "
         "will call them back to confirm the exact arrival window; do not promise a time."

@@ -20,6 +20,8 @@ from starlette.websockets import WebSocketState
 from app.agent.dependencies import AgentDependencies
 from app.calls.bridge import VoiceAgentBridge
 from app.calls.summary import log_call_summary
+from app.reporting.report import report_call, reporter_for
+from app.scheduling.calendar import calendar_for
 from app.telephony.call import CallContext
 from app.tenants.models import Tenant, openai_api_key_for
 from app.voice.openai_live import OpenAILiveVoiceSession
@@ -66,6 +68,8 @@ async def get_agent_dependencies(
         agent=agent,
         business=tenant.business,
         call=CallContext(channel="browser", tenant_id=tenant.id),
+        calendar=calendar_for(tenant, websocket.app.state.settings),
+        reporter=reporter_for(tenant, websocket.app.state.settings),
     )
 
 
@@ -189,6 +193,7 @@ async def _teardown(
     except Exception:
         logger.exception("Failed to close voice session")
     log_call_summary(deps)
+    await report_call(deps)
     if websocket.client_state is WebSocketState.CONNECTED:
         with contextlib.suppress(Exception):
             await websocket.close()

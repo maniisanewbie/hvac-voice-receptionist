@@ -40,6 +40,8 @@ class AppointmentRequest(BaseModel):
     preferred_window: str
     status: Literal["pending_confirmation"] = "pending_confirmation"
     requested_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    # Reference returned by the work calendar when the request was dispatched.
+    calendar_ref: str | None = None
 
 
 class CallIntake(BaseModel):

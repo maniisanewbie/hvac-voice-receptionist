@@ -14,3 +14,7 @@ wheels/
 
 # Local tenants file (may hold per-tenant secrets)
 tenants.json
+
+# Call reports and pending-appointment queues (contain caller PII)
+reports/
+*.jsonl

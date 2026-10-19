@@ -55,7 +55,9 @@ Before implementing, modifying, or debugging an integration, consult the relevan
 - Configuration via `pydantic-settings` (`app/core/config.py`); never hard-code credentials or commit `.env`.
 - Layers: `app/voice/` (realtime voice boundary, provider-agnostic) -> `app/api/` (FastAPI transport) -> `app/agent/` (PydanticAI orchestration) -> OpenAI or Groq (reasoning, `REASONING_PROVIDER`). The voice layer must not call the reasoning model.
   `app/telephony/` holds carrier/SIP adapters, `app/tenants/` the tenant
-  domain, and `app/calls/` channel-agnostic call orchestration.
+  domain, `app/calls/` channel-agnostic call orchestration,
+  `app/scheduling/` the work-calendar boundary (pending appointment
+  requests), and `app/reporting/` the end-of-call report sinks.
 - Run the app: `uv run uvicorn app.main:app --reload`
 
 ## Current Implementation (Built Specs)
@@ -145,8 +147,13 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `BUSINESS_TRANSFER_TARGET_URI`, `PHONE_MAX_CALL_SECONDS` (default `1800`,
   `0` disables), `PHONE_MAX_CONCURRENT_CALLS` (default `0` = unlimited
   platform-wide phone-call cap), `BUSINESS_NAME`, `BUSINESS_ASSISTANT_NAME`,
-  `BUSINESS_SERVICE_AREA`, `BUSINESS_HOURS`, `BUSINESS_TIMEZONE`. Both timeout
+  `BUSINESS_SERVICE_AREA`, `BUSINESS_HOURS`, `BUSINESS_TIMEZONE`,
+  `CALL_REPORT_PATH` (JSONL call-report sink; platform fallback for
+  per-tenant `reporting`), `WORK_CALENDAR_PATH` (JSONL pending-appointment
+  queue; platform fallback for per-tenant `calendar`). Both timeout
   settings reject negative and non-finite values; zero still disables them.
+  Reporting and the work calendar are opt-in: unconfigured means reports do
+  not fire and appointment requests stay in the intake.
 
 - **`app/core/phone.py`** — `normalize_e164` (strict `+E164`, or
   `allow_missing_plus` for bare 11-15 digit carrier strings).
@@ -159,8 +166,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   with `from_settings` and `local_now`.
 
 - **`app/tenants/`** — `models.py`: `Tenant`, `TenantsFile`, `TenantId` slug,
-  `openai_api_key_for` / `openai_webhook_secret_for` (tenant value else
-  platform env). `registry.py`: `TenantRegistry` protocol,
+  `ReportingConfig` / `CalendarConfig` (per-tenant overrides: `{"type":
+  "jsonl", "path}` / `{"type": "local", "path"}`), `openai_api_key_for` /
+  `openai_webhook_secret_for` (tenant value else platform env — same
+  resolution pattern used by `reporter_for` / `calendar_for`). `registry.py`: `TenantRegistry` protocol,
   `InMemoryTenantRegistry` (rejects duplicate ids, a number on two tenants,
   unknown default), `ReloadingTenantRegistry` (file mode: delegates to a
   current in-memory registry swapped atomically; `reload_if_changed` stats
@@ -230,6 +239,26 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
 - **`app/calls/summary.py`** — `log_call_summary(deps)`: PII-free call outcome
   (channel, tenant, urgency, hazard, booking progress).
 
+- **`app/reporting/`** — `report.py`: `CallReport` (call_id, channel,
+  tenant, business, caller/called numbers, end reason, billed seconds,
+  ended_at, full `CallIntake` — contains caller PII by design), `CallReporter`
+  protocol, `JsonlCallReporter` (appends one JSON line per call),
+  `NoCallReporter`, `reporter_for` (tenant `reporting` block else
+  `CALL_REPORT_PATH` else no-op), `report_call` (builds and dispatches the
+  report; sink failures are logged, never raised). Reporting is opt-in and
+  off until configured, so test calls produce no reports.
+
+- **`app/scheduling/`** — `calendar.py`: `PendingAppointmentRequest` (the
+  staff-confirmable booking record: caller details, issue, urgency,
+  preferred window, `status="pending_confirmation"`), `WorkCalendar`
+  protocol (`submit_request`), `LocalWorkCalendar` (JSONL queue — the
+  stand-in until a Google Calendar adapter joins), `NoWorkCalendar`,
+  `calendar_for` (tenant `calendar` block else `WORK_CALENDAR_PATH` else
+  no-op). Booking is always a request, never a confirmed slot.
+
+- **`app/core/jsonl.py`** — `append_jsonl(path, line)`: shared blocking JSONL
+  append (creates parent dirs); async callers go through `asyncio.to_thread`.
+
 - **`app/calls/phone.py`** — `PhoneCallService`: `receive_webhook` (503
   shutting_down, 503 not_configured, 401
   invalid_signature with the SDK's reason logged (e.g. signature mismatch,
@@ -263,8 +292,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   fallback runs. Shielded teardown tasks are tracked
   separately and awaited up to `TEARDOWN_TIMEOUT_SECONDS` on shutdown so
   provider clients are never closed under an in-flight hang-up; teardown
-  closes control/voice and hangs up owned, non-remote-ended calls unless a
-  transfer was requested or has an unknown outcome. Sideband close never sends
+  closes control/voice, hangs up owned, non-remote-ended calls unless a
+  transfer was requested or has an unknown outcome, and dispatches the
+  end-of-call `CallReport` via `report_call` (end reason + billed seconds).
+  Sideband close never sends
   a session-close command. SIP Call-ID header values are not logged.
   `aclose` signals calls, waits up to `SHUTDOWN_TIMEOUT_SECONDS`, then
   cancels remaining work and drains teardown tasks. `SipProvider`
@@ -289,8 +320,8 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
     diagnostic: model listed for the active provider's key; a 401/403 is
     logged at ERROR naming the key setting to replace, never the payload).
   - `dependencies.py` — `AgentDependencies` (settings, shared agent,
-    `BusinessProfile`, `CallContext`, `CallControl`, per-call
-    `ConversationState` and `CallIntake`).
+    `BusinessProfile`, `CallContext`, `CallControl`, `WorkCalendar`,
+    `CallReporter`, per-call `ConversationState` and `CallIntake`).
   - `prompts.py` — static `RECEPTIONIST_INSTRUCTIONS` (HVAC call flow: safety
     first, triage, intake, appointment request, human transfer, recap; no
     reply text alongside tool calls) plus per-turn `call_context_instructions`
@@ -301,13 +332,16 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
     appointment, transfer_requested, message_for_staff) with
     `missing_for_booking()` and `describe()`. Booking requires name, phone,
     address, and issue. Appointments are requests only —
-    `status="pending_confirmation"`; nothing is booked in an external system.
+    `status="pending_confirmation"`; `AppointmentRequest.calendar_ref` links
+    the intake to the work-calendar entry when one was dispatched.
   - `tools/receptionist.py` — `RECEPTIONIST_TOOLS`: `update_call_intake`,
     `set_urgency`, `flag_safety_emergency`, `request_appointment` (refused until
-    required fields exist), `request_human_transfer` (uses `CallControl` when
+    required fields exist; submits a `PendingAppointmentRequest` to
+    `deps.calendar` — a no-op when unconfigured — and stores the returned
+    reference on the intake), `request_human_transfer` (uses `CallControl` when
     `can_transfer`, otherwise falls back to a message), `leave_message_for_staff`.
-    Tools mutate only in-memory `CallIntake`; return strings tell the model
-    what actually happened.
+    Tools mutate `CallIntake` and dispatch to the work calendar; return strings
+    tell the model what actually happened.
 
 - **`app/telephony/`** — `call.py`: `CallContext` (channel, tenant_id,
   untrusted caller/called numbers, provider session id), `CallControl`,
@@ -363,10 +397,11 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   WS 1008). Refuses with a JSON `error` + close code 1011 when the reasoning
   key (`reasoning_key_name`) or the tenant's realtime voice key is missing. Per connection: `AgentDependencies`
   (fresh `CallIntake`, `CallContext(channel="browser", tenant_id=...)`,
-  `NoCallControl`), `OpenAILiveVoiceSession` via the injectable
+  `NoCallControl`, tenant-resolved `calendar`/`reporter`), `OpenAILiveVoiceSession` via the injectable
   `session_factory(settings, tenant)`, and `client_to_voice` + `bridge.run`
   until first completion. Teardown is shielded so the Live session always
-  closes; `log_call_summary` logs the outcome.
+  closes; `log_call_summary` logs the outcome and `report_call` dispatches
+  the end-of-call report to the tenant's reporter.
 
 - **`app/static/index.html`** — self-contained browser client: mic capture via
   AudioWorklet resampling to 24 kHz PCM16, WebSocket to `/ws/voice` (forwards
@@ -401,11 +436,15 @@ safety, credential fallbacks), `test_sip` (URI/header parsing),
 states), `test_phone_calls` (PhoneCallService end-to-end with fakes: routing,
 dedupe, admission, end reasons, transfer fallback, shutdown),
 `test_webhooks_route` (HTTP surface, streaming 413 limit), `test_preflight`
-(configuration checks and live-probe audio pumping), `test_phone_integration`
+(configuration checks and live-probe audio pumping), `test_reporting`
+(JSONL call report contents, opt-in no-op, sink-failure logging, tenant
+resolution), `test_scheduling` (local work-calendar queue,
+`request_appointment` dispatch, tenant resolution), `test_phone_integration`
   (signed HTTP webhook through the app lifespan and real OpenAI SDK,
 mock HTTP responses and an actual loopback WebSocket, three tool-using turns
 including a caller-name correction, webhook-only routing, lost-connection and
-rejected-update recovery, replay dedupe, remote hangup, and shutdown cleanup).
+rejected-update recovery, replay dedupe, remote hangup, end-of-call report
+file contents, and shutdown cleanup).
 Regression coverage includes overlapping/duplicate delegations, response send
 failure/timeout, ambiguous accept recovery, cancellation during accept/REFER,
 sideband factory failure/retry, active-call dedupe beyond TTL, readiness,
@@ -438,8 +477,14 @@ sideband factory failure/retry, active-call dedupe beyond TTL, readiness,
 
 ### Not built yet
 
-- Persistence/CRM/notifications for intake: phone intakes are only logged
-  (PII-free); appointments remain in-memory requests per call.
+- Real calendar writes and availability checking: `WorkCalendar` today only
+  has the local JSONL queue (`LocalWorkCalendar`); a Google Calendar adapter
+  (free/busy lookup, real pending events) is planned behind the same
+  protocol. Booking stays "request + pending confirmation" either way.
+- Call-report sinks beyond JSONL: `CallReporter` is designed for webhook /
+  CRM / email / Slack sinks; only `JsonlCallReporter` exists. Reports and
+  calendar queues contain caller PII and are opt-in (`CALL_REPORT_PATH`,
+  `WORK_CALENDAR_PATH`, or per-tenant `reporting`/`calendar` blocks).
 - Outbound calls, DTMF handling, audio recording/playback on phone calls.
 - Admin UI/API for tenants; DB-backed `TenantRegistry` (in-memory only; file
   mode hot-reloads from `TENANTS_FILE` instead).

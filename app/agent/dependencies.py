@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from app.agent.intake import CallIntake
+from app.reporting.report import CallReporter, NoCallReporter
+from app.scheduling.calendar import NoWorkCalendar, WorkCalendar
 from app.telephony.call import CallContext, CallControl, NoCallControl
 
 if TYPE_CHECKING:
@@ -29,6 +31,8 @@ class AgentDependencies:
 
     `agent` is shared across calls; `conversation` and `intake` belong to this
     call only. `call` and `call_control` come from the telephony layer.
+    `calendar` receives pending appointment requests; `reporter` receives the
+    finished-call report — both default to no-ops until configured.
     """
 
     settings: Settings
@@ -36,5 +40,7 @@ class AgentDependencies:
     business: BusinessProfile
     call: CallContext = field(default_factory=lambda: CallContext(channel="browser"))
     call_control: CallControl = field(default_factory=NoCallControl)
+    calendar: WorkCalendar = field(default_factory=NoWorkCalendar)
+    reporter: CallReporter = field(default_factory=NoCallReporter)
     conversation: ConversationState = field(default_factory=ConversationState)
     intake: CallIntake = field(default_factory=CallIntake)

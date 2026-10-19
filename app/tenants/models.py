@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated
+from pathlib import Path
+from typing import Annotated, Literal
 
 from pydantic import (
     BaseModel,
@@ -29,12 +30,41 @@ def _blank_to_none(value: object) -> object:
     return value
 
 
+class ReportingConfig(BaseModel):
+    """Where a tenant's finished-call reports go; `jsonl` appends to `path`.
+
+    Relative paths resolve against the server working directory. Report lines
+    contain caller PII — keep the file out of version control.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["jsonl"] = "jsonl"
+    path: Path
+
+
+class CalendarConfig(BaseModel):
+    """The tenant's work calendar for appointment requests.
+
+    `local` appends pending requests as JSON lines to `path` — the stand-in
+    until a real calendar provider (e.g. `google`) joins this union.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["local"] = "local"
+    path: Path
+
+
 class Tenant(BaseModel):
     """One HVAC company: business persona plus routing and credentials.
 
     `phone_numbers` are dialed numbers (E.164) that route calls to this tenant.
     `openai_api_key` / `openai_webhook_secret` override the platform-level
-    credentials so a tenant can use its own OpenAI project.
+    credentials so a tenant can use its own OpenAI project. `calendar` and
+    `reporting` override the platform work calendar / call-report destination;
+    unset means the env-level settings apply (and no reporting fires at all
+    when nothing is configured anywhere).
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -48,6 +78,8 @@ class Tenant(BaseModel):
     max_concurrent_calls: int | None = Field(default=None, ge=1)
     openai_api_key: SecretStr | None = None
     openai_webhook_secret: SecretStr | None = None
+    reporting: ReportingConfig | None = None
+    calendar: CalendarConfig | None = None
 
     @field_validator("phone_numbers", mode="before")
     @classmethod
@@ -86,6 +118,11 @@ class Tenant(BaseModel):
     @field_validator("openai_api_key", "openai_webhook_secret", mode="before")
     @classmethod
     def _blank_secret_to_none(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+    @field_validator("reporting", "calendar", mode="before")
+    @classmethod
+    def _blank_config_to_none(cls, value: object) -> object:
         return _blank_to_none(value)
 
 

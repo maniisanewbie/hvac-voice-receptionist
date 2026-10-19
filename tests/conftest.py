@@ -26,5 +26,7 @@ for _name in (
     "PHONE_MAX_CALL_SECONDS",
     "PHONE_MAX_CONCURRENT_CALLS",
     "TENANTS_RELOAD_INTERVAL_SECONDS",
+    "CALL_REPORT_PATH",
+    "WORK_CALENDAR_PATH",
 ):
     os.environ[_name] = ""

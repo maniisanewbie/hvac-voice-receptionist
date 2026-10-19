@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     in single-tenant mode. `tenants_file` switches to multi-tenant mode.
     `webhook_only` exposes just the phone webhook routes (no browser,
     health, or API documentation) for publicly exposed phone deployments.
+
+    `call_report_path` / `work_calendar_path` are the platform-level fallbacks
+    for call reporting and pending appointment requests (per-tenant `reporting`
+    / `calendar` blocks override them). Both are opt-in: unset means reporting
+    is off and appointment requests stay in the intake — nothing fires for
+    test calls until configured.
     """
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -73,6 +79,11 @@ class Settings(BaseSettings):
     business_service_area: str = ""
     business_hours: str = DEFAULT_BUSINESS_HOURS
     business_timezone: str = DEFAULT_TIMEZONE
+
+    # Call reporting (JSONL of finished calls) and work calendar (JSONL queue
+    # of pending appointment requests). Both contain caller PII once enabled.
+    call_report_path: Path | None = None
+    work_calendar_path: Path | None = None
 
     @field_validator("*", mode="before")
     @classmethod

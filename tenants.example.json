@@ -14,7 +14,9 @@
       "transfer_target_uri": "tel:+15555550199",
       "max_concurrent_calls": 5,
       "openai_api_key": "",
-      "openai_webhook_secret": ""
+      "openai_webhook_secret": "",
+      "reporting": {"type": "jsonl", "path": "reports/acme-calls.jsonl"},
+      "calendar": {"type": "local", "path": "reports/acme-appointments.jsonl"}
     },
     {
       "id": "cool-breeze",

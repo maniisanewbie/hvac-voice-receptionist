@@ -63,7 +63,7 @@ def delegation(index: int) -> dict:
     ],
 )
 async def test_signed_phone_call_over_real_sdk_websocket(
-    monkeypatch, webhook_only, recovery, remote_hangup
+    monkeypatch, tmp_path, webhook_only, recovery, remote_hangup
 ) -> None:
     requests: list[tuple[str, dict]] = []
     connections: asyncio.Queue[ServerConnection] = asyncio.Queue()
@@ -129,6 +129,7 @@ async def test_signed_phone_call_over_real_sdk_websocket(
             default_tenant_id="acme",
             business_name="Acme HVAC",
             webhook_only=webhook_only,
+            call_report_path=tmp_path / "call_reports.jsonl",
         )
         provider = OpenAISipProvider(settings)
         provider._clients["test"] = client
@@ -241,3 +242,13 @@ async def test_signed_phone_call_over_real_sdk_websocket(
         assert not any(c["type"] in ("session.start", "session.close") for c in all_commands)
         assert sum(path.endswith("/hangup") for path, _ in requests) == (0 if remote_hangup else 1)
         await asyncio.wait_for(socket.wait_closed(), 2)
+
+    # The finished call produced exactly one end-of-call report.
+    reports = (tmp_path / "call_reports.jsonl").read_text().splitlines()
+    assert len(reports) == 1
+    record = json.loads(reports[0])
+    assert record["channel"] == "phone"
+    assert record["tenant_id"] == "acme"
+    assert record["business_name"] == "Acme HVAC"
+    assert record["intake"]["caller_name"] == "Taylor"
+    assert record["intake"]["issue_summary"] == "AC not cooling"

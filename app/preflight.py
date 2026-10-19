@@ -56,6 +56,14 @@ def check_phone_configuration(
             warnings.append(f"{tenant.id}: business profile still uses the example company name")
         if tenant.transfer_target_uri is None:
             warnings.append(f"{tenant.id}: human transfer is not configured")
+        if tenant.calendar is None and settings.work_calendar_path is None:
+            warnings.append(
+                f"{tenant.id}: no work calendar; appointment requests are not dispatched to staff"
+            )
+        if tenant.reporting is None and settings.call_report_path is None:
+            warnings.append(
+                f"{tenant.id}: no call-report destination; call intakes are not delivered anywhere"
+            )
         own_key = tenant.openai_api_key is not None
         own_secret = tenant.openai_webhook_secret is not None
         if own_key and not own_secret:

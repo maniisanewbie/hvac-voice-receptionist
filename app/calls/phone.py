@@ -27,6 +27,8 @@ from pydantic import SecretStr
 from app.agent.dependencies import AgentDependencies
 from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
 from app.calls.summary import log_call_summary
+from app.reporting.report import report_call, reporter_for
+from app.scheduling.calendar import calendar_for
 from app.telephony.call import CallContext, SipCallControl
 from app.telephony.openai_sip import (
     IncomingSipCall,
@@ -389,6 +391,8 @@ class PhoneCallService:
                     provider_session_id=session_id,
                 ),
                 call_control=control,
+                calendar=calendar_for(tenant, self._settings),
+                reporter=reporter_for(tenant, self._settings),
             )
 
             try:
@@ -562,6 +566,7 @@ class PhoneCallService:
                 logger.exception("Failed to close sideband session")
         if deps is not None:
             log_call_summary(deps)
+            await report_call(deps, end_reason=end_reason, billed_seconds=billed_seconds)
         logger.info(
             "Phone call ended: tenant=%s session=%s reason=%s billed=%.1fs transfer=%s",
             running.tenant.id,

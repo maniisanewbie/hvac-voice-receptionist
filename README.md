@@ -106,6 +106,8 @@ certify those external parts.
 | `BUSINESS_TRANSFER_TARGET_URI` | Legacy-mode transfer target (`tel:+E164`/`sip:`/`sips:`). |
 | `PHONE_MAX_CALL_SECONDS` | Hard cap per phone call (default 1800, 0 disables). |
 | `PHONE_MAX_CONCURRENT_CALLS` | Platform-wide cap on concurrent phone calls across all tenants (default 0 = unlimited). |
+| `CALL_REPORT_PATH` | Append one JSON line per finished call (intake + outcome) to this file. Contains caller PII; unset disables reporting. |
+| `WORK_CALENDAR_PATH` | Local JSONL queue for pending appointment requests (the stand-in work calendar). |
 | `BUSINESS_NAME` / `BUSINESS_ASSISTANT_NAME` / `BUSINESS_SERVICE_AREA` / `BUSINESS_HOURS` / `BUSINESS_TIMEZONE` | Single-tenant business profile. |
 
 ## Tenancy
@@ -127,6 +129,9 @@ tenant config they started with. In multi-tenant mode the browser channel
 (`GET /` and `/ws/voice`) is disabled — only webhooks and health routes are
 served. `PHONE_MAX_CONCURRENT_CALLS` optionally caps total concurrent calls
 across all tenants (per-tenant `max_concurrent_calls` still applies).
+Per-tenant `reporting` and `calendar` blocks override the platform-level
+`CALL_REPORT_PATH` / `WORK_CALENDAR_PATH` so each company can have its own
+report file and appointment queue.
 
 ## OpenAI project setup (required for phone calls)
 
@@ -169,6 +174,27 @@ First, confirm GPT-Live SIP support is enabled for your OpenAI project. Then:
 The browser client picks the tenant from the page URL: `/?tenant=<id>`
 (single-tenant mode only; the browser channel is disabled in file mode).
 
+## Call reports and the work calendar
+
+When a call ends (phone or browser), the finished intake — caller details,
+issue, urgency, appointment request, transfer/message — is dispatched as a
+`CallReport` to the tenant's reporting sink. Today the only sink is a local
+JSONL file (`CALL_REPORT_PATH`, or a per-tenant `reporting` block:
+`{"type": "jsonl", "path": "..."}`); paths are relative to the server
+working directory. **Reporting is opt-in**: with nothing configured, no
+report is produced — test calls are safe before you wire it. Report files
+contain caller PII; `reports/` and `*.jsonl` are gitignored.
+
+`request_appointment` submits a `PendingAppointmentRequest` to the tenant's
+work calendar (`WORK_CALENDAR_PATH`, or per-tenant `calendar`:
+`{"type": "local", "path": "..."}`). Booking is always a *request* marked
+`pending_confirmation` — the agent never promises a time; staff confirm the
+slot with the caller. The `local` calendar appends JSONL queue entries and is
+the stand-in until a real provider (e.g. Google Calendar: free/busy lookup +
+pending events) is wired behind the same `WorkCalendar` boundary. Requests
+also appear in the call report, and `intake.appointment.calendar_ref` links
+the two.
+
 ## Testing a deployment
 
 For a first real phone call, follow the step-by-step runbook in
@@ -196,8 +222,12 @@ Telnyx, the call itself, and symptom-based troubleshooting).
 
 ## Current limitations
 
-- Phone-call intake is not stored or sent anywhere yet; only a PII-free
-  summary is logged when a call ends.
+- Appointments are pending requests for staff to confirm — there is no real
+  availability checking or confirmed booking yet. The work calendar is a
+  local JSONL queue; a real calendar provider (e.g. Google Calendar) is
+  pluggable behind `WorkCalendar` but not wired yet.
+- Call reports are delivered only to a local JSONL file (opt-in); no
+  CRM/email/Slack sinks yet. Report files contain caller PII.
 - Restarting the server (including `--reload`) hangs up active phone calls.
 - Webhook dedupe, `max_concurrent_calls`, and `phone_max_concurrent_calls`
   are tracked per process — run a single worker for now.
