@@ -10,12 +10,10 @@ symptom-to-fix table.
 ## Current state (checked 2026-10-21)
 
 - `.env` set: `REALTIME_VOICE_API_KEY`, `OPENAI_WEBHOOK_SECRET`,
-  `REALTIME_VOICE_IDLE_TIMEOUT_SECONDS=0`, `PHONE_MAX_CALL_SECONDS=0` — both
-  call-end timers disabled, so a call ends only when you hang up (or on
-  server shutdown). Groq fully removed — reasoning is OpenAI
-  `gpt-5.4-mini` on `REALTIME_VOICE_API_KEY`. **Warning:** GPT-Live bills for
-  the whole session; with no idle timeout a forgotten call keeps billing
-  until the caller hangs up.
+  `REALTIME_VOICE_IDLE_TIMEOUT_SECONDS=0` (no silence cut-off — the AI keeps
+  talking until you hang up), `PHONE_MAX_CALL_SECONDS=300` (hard 5-minute
+  cap so a forgotten call stops billing). Groq fully removed — reasoning is
+  OpenAI `gpt-5.4-mini` on `REALTIME_VOICE_API_KEY`.
 - `.env` unset/blank: `BUSINESS_*` (greeting says "Your HVAC Company" —
   cosmetic), `BUSINESS_TRANSFER_TARGET_URI` (transfer untestable),
   `CALL_REPORT_PATH` / `WORK_CALENDAR_PATH` (no reports/queue — opt-in).
@@ -78,9 +76,10 @@ Follow TEST_CALL.md steps 0-7 in order. Condensed:
 - Greeting plays and self-discloses as a virtual assistant.
 - Turn 1 answers about the AC issue and records "Alex"; turn 2 corrects to
   "Jordan" and the assistant uses Jordan afterwards. The AI keeps speaking
-  and replying for as long as the line is open — no idle or duration cap.
-- Your hangup logs `Phone call ended: ... reason=remote` (the only normal
-  end reason now that the timers are off).
+  and replying until you hang up; a forgotten call self-terminates at the
+  5-minute cap.
+- Your hangup logs `Phone call ended: ... reason=remote`; the 5-minute cap
+  logs `reason=max_duration` and hangs up cleanly.
 
 If any check fails, use the symptom table in TEST_CALL.md before retrying —
 each row maps a symptom to the exact fix.
