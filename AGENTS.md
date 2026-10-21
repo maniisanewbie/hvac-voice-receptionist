@@ -14,11 +14,6 @@ Before implementing, modifying, or debugging an integration, consult the relevan
 ### PydanticAI
 - Documentation: https://ai.pydantic.dev/
 
-### Groq
-- Documentation: https://console.groq.com/docs/overview
-- API Reference: https://console.groq.com/docs/api-reference
-- OpenAI Compatibility: https://console.groq.com/docs/openai
-
 ### FastAPI
 - Documentation: https://fastapi.tiangolo.com/
 - Tutorial: https://fastapi.tiangolo.com/tutorial/
@@ -53,7 +48,7 @@ Before implementing, modifying, or debugging an integration, consult the relevan
 - Dependency management: `uv` only (`uv add`, `uv add --dev`). No `pip`/`requirements.txt`.
 - Python 3.12, async where I/O occurs, type hints throughout.
 - Configuration via `pydantic-settings` (`app/core/config.py`); never hard-code credentials or commit `.env`.
-- Layers: `app/voice/` (realtime voice boundary, provider-agnostic) -> `app/api/` (FastAPI transport) -> `app/agent/` (PydanticAI orchestration) -> OpenAI or Groq (reasoning, `REASONING_PROVIDER`). The voice layer must not call the reasoning model.
+- Layers: `app/voice/` (realtime voice boundary, provider-agnostic) -> `app/api/` (FastAPI transport) -> `app/agent/` (PydanticAI orchestration) -> OpenAI (reasoning). The voice layer must not call the reasoning model.
   `app/telephony/` holds carrier/SIP adapters, `app/tenants/` the tenant
   domain, `app/calls/` channel-agnostic call orchestration,
   `app/scheduling/` the work-calendar boundary (pending appointment
@@ -68,8 +63,8 @@ Before implementing, modifying, or debugging an integration, consult the relevan
 
 **Product:** a realtime voice AI receptionist for HVAC companies. Callers reach
 it by browser or by phone: an OpenAI GPT-Live voice model handles
-speech-to-speech; a PydanticAI agent (OpenAI `gpt-5.4-mini` by default, Groq
-optional) does the reasoning, triage, and call intake; the web UI shows the live transcript and
+speech-to-speech; a PydanticAI agent (OpenAI `gpt-5.4-mini`)
+does the reasoning, triage, and call intake; the web UI shows the live transcript and
 intake record. The deployment is multi-tenant: each tenant is one HVAC company
 with its own business profile, phone numbers, voice, transfer target, and
 optionally its own OpenAI credentials.
@@ -79,7 +74,7 @@ optionally its own OpenAI credentials.
 **Browser:** browser mic -> `WS /ws/voice` (FastAPI) -> `OpenAILiveVoiceSession`
 (PCM16 audio relayed to GPT-Live) -> provider `VoiceEvent`s -> `VoiceAgentBridge`
 -> on each client `delegation`, transcript snapshot -> `process_user_message` ->
-PydanticAI agent (OpenAI or Groq) -> reply text -> `session.commentary.append` (tied to
+PydanticAI agent (OpenAI) -> reply text -> `session.commentary.append` (tied to
 the delegation) -> spoken audio back to the browser.
 
 **Phone (direct SIP):** a carrier number (Telnyx) routes the call over TLS/SRTP
@@ -117,7 +112,7 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
 
 - **`app/main.py`** — `create_app()` factory; lifespan loads `Settings` and the
   `TenantRegistry` into `app.state` (tenant config errors fail fast), builds
-  the agent only when the selected provider's key (`Settings.reasoning_api_key()`)
+  the agent only when `REALTIME_VOICE_API_KEY`
   is set, and launches a non-blocking `check_reasoning_model` availability check. An async exit stack owns the agent/provider clients.
   In file mode with `tenants_reload_interval_seconds > 0` it also runs the
   registry's `watch` task (cancelled on shutdown). When an agent exists and
@@ -132,12 +127,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
 
 - **`app/core/config.py`** — `Settings` (pydantic-settings, `.env` file,
   `extra="ignore"`). Blank env values fall back to field defaults;
-  `IanaTimezone` validates IANA names. `reasoning_api_key()` /
-  `reasoning_key_name` resolve the active reasoning credential. Env vars:
-  `REASONING_PROVIDER` (`openai` default, or `groq`), `OPENAI_REASONING_MODEL`
+  `IanaTimezone` validates IANA names. Env vars:
+  `OPENAI_REASONING_MODEL`
   (default `gpt-5.4-mini`, authenticated with `REALTIME_VOICE_API_KEY`),
-  `OPENAI_REASONING_EFFORT` (default `none`), `GROQ_API_KEY`, `GROQ_MODEL`
-  (default `openai/gpt-oss-120b`), `GROQ_REASONING_EFFORT` (default `low`),
+  `OPENAI_REASONING_EFFORT` (default `none`),
   `REALTIME_VOICE_API_KEY`, `REALTIME_VOICE_MODEL` (default `gpt-live-1`),
   `REALTIME_VOICE_VOICE` (default `marin`),
   `REALTIME_VOICE_IDLE_TIMEOUT_SECONDS` (default `30.0`, `0` disables),
@@ -302,13 +295,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   protocol decouples it from OpenAI.
 
 - **`app/agent/`** — PydanticAI agent `hvac_receptionist_agent`,
-  `output_type=str`, `deps_type=AgentDependencies`. `_build_model` picks the
-  backend: default `OpenAIResponsesModel(openai_reasoning_model)` via
+  `output_type=str`, `deps_type=AgentDependencies`. `_build_model` builds
+  `OpenAIResponsesModel(openai_reasoning_model)` via
   `OpenAIProvider` with `openai_store=False` (caller details are not stored by
-  OpenAI) and `openai_reasoning_effort`; or `GroqModel` + `GroqProvider` with
-  `groq_reasoning_effort` when `REASONING_PROVIDER=groq`. OpenAI is the default
-  because Groq's free plan (8K TPM) stalls real calls and its paid tier was
-  unavailable at the time.
+  OpenAI) and `openai_reasoning_effort`.
   - `agent.py` — `create_agent` (static `RECEPTIONIST_INSTRUCTIONS` only),
     `build_turn_prompt` (caller excerpt + `<call_state>` block from
     `call_context_instructions`; per-turn state rides the user turn so the
@@ -317,7 +307,7 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
     call via `ConversationState.lock`, `AGENT_TIMEOUT_SECONDS = 20`),
     `trim_history` (keeps last 60 messages, cut at a caller turn so tool
     call/return pairs stay intact), `check_reasoning_model` (startup
-    diagnostic: model listed for the active provider's key; a 401/403 is
+    diagnostic: model listed for `REALTIME_VOICE_API_KEY`; a 401/403 is
     logged at ERROR naming the key setting to replace, never the payload).
   - `dependencies.py` — `AgentDependencies` (settings, shared agent,
     `BusinessProfile`, `CallContext`, `CallControl`, `WorkCalendar`,
@@ -364,10 +354,8 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   are not the default. `--auth` adds a free `GET /v1/models`
   authentication check of each enabled tenant's OpenAI key (`check_openai_keys`;
   reports `failed:<status>:<code>` for expired/revoked keys, never the key)
-  and `check_reasoning_access` (OpenAI: free `models.retrieve` of the
-  reasoning model; Groq: a 1-token completion that fails when
-  `x-ratelimit-limit-tokens` is below `MIN_GROQ_TOKENS_PER_MINUTE` = 30K —
-  the free plan's 8K TPM stalls a real call on 429 retries).
+  and `check_reasoning_access` (free `models.retrieve` of the
+  reasoning model).
   Auth/model checks have a 15-second deadline each. `--live [--tenant <id>]`
   also runs those checks and skips billable probes if the selected voice key
   or reasoning access fails. Otherwise it checks two reasoning turns (record a
@@ -394,8 +382,8 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
 - **`app/api/websocket/voice.py`** — `WS /ws/voice` browser channel
   (registered only in single-tenant mode; file mode does not expose it).
   `?tenant=<id>` selects the tenant (default otherwise; unknown/disabled ->
-  WS 1008). Refuses with a JSON `error` + close code 1011 when the reasoning
-  key (`reasoning_key_name`) or the tenant's realtime voice key is missing. Per connection: `AgentDependencies`
+  WS 1008). Refuses with a JSON `error` + close code 1011 when
+  `REALTIME_VOICE_API_KEY` or the tenant's realtime voice key is missing. Per connection: `AgentDependencies`
   (fresh `CallIntake`, `CallContext(channel="browser", tenant_id=...)`,
   `NoCallControl`, tenant-resolved `calendar`/`reporter`), `OpenAILiveVoiceSession` via the injectable
   `session_factory(settings, tenant)`, and `client_to_voice` + `bridge.run`
@@ -422,8 +410,8 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
 
 ### Tests (`tests/`, pytest + pytest-asyncio, `asyncio_mode = "auto"`)
 
-`conftest.py` blanks configuration env vars, including reasoning-provider and
-webhook-only settings, so tests never use real credentials or the
+`conftest.py` blanks configuration env vars, including webhook-only
+settings, so tests never use real credentials or the
 network. Coverage: `test_health`, `test_config` (incl. new settings defaults),
 `test_agent` (history trim, process_user_message), `test_receptionist` (all
 tools incl. booking gating and transfer fallback), `test_bridge` (delegation

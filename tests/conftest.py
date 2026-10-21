@@ -3,13 +3,9 @@ import os
 # Process env takes precedence over `.env`, and blank values resolve to defaults,
 # so tests never pick up a developer's real credentials or hit the network.
 for _name in (
-    "REASONING_PROVIDER",
     "OPENAI_REASONING_MODEL",
     "OPENAI_REASONING_EFFORT",
     "WEBHOOK_ONLY",
-    "GROQ_API_KEY",
-    "GROQ_MODEL",
-    "GROQ_REASONING_EFFORT",
     "REALTIME_VOICE_API_KEY",
     "REALTIME_VOICE_MODEL",
     "REALTIME_VOICE_VOICE",

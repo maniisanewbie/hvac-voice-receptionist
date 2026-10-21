@@ -3,17 +3,11 @@ from app.core.config import Settings
 
 def test_blank_env_values_fall_back_to_defaults() -> None:
     settings = Settings(
-        groq_api_key="",
-        groq_model="",
-        groq_reasoning_effort="",
         realtime_voice_api_key="",
         realtime_voice_model="",
         realtime_voice_voice="",
         realtime_voice_idle_timeout_seconds="",
     )
-    assert settings.groq_api_key is None
-    assert settings.groq_model == "openai/gpt-oss-120b"
-    assert settings.groq_reasoning_effort == "low"
     assert settings.realtime_voice_api_key is None
     assert settings.realtime_voice_model == "gpt-live-1"
     assert settings.realtime_voice_voice == "marin"
@@ -22,13 +16,10 @@ def test_blank_env_values_fall_back_to_defaults() -> None:
 
 def test_explicit_values_are_kept() -> None:
     settings = Settings(
-        groq_api_key="k",
-        groq_model="m",
         realtime_voice_api_key="k2",
         realtime_voice_model="m2",
         realtime_voice_voice="v2",
     )
-    assert settings.groq_model == "m"
     assert settings.realtime_voice_model == "m2"
     assert settings.realtime_voice_voice == "v2"
 

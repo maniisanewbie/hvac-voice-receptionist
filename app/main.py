@@ -38,10 +38,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.tenants.watch(settings.tenants_reload_interval_seconds)
             )
             resources.push_async_callback(_stop_task, tenant_watch)
-        if settings.reasoning_api_key() is None:
+        if settings.realtime_voice_api_key is None:
             logger.warning(
-                "%s is not configured; the reasoning agent is disabled.",
-                settings.reasoning_key_name,
+                "REALTIME_VOICE_API_KEY is not configured; the reasoning agent is disabled."
             )
             app.state.agent = None
         else:

@@ -35,7 +35,6 @@ def test_ready_checks_enabled_tenants_and_shutdown() -> None:
 
     with TestClient(app) as client:
         app.state.settings = Settings(
-            groq_api_key="PRIVATE",
             realtime_voice_api_key="PRIVATE",
             openai_webhook_secret="PRIVATE",
         )

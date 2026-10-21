@@ -20,7 +20,6 @@ from app.core.config import DEFAULT_BUSINESS_NAME, Settings
 from app.tenants.models import Tenant, openai_api_key_for, openai_webhook_secret_for
 from app.tenants.registry import TenantConfigError, load_tenant_registry
 
-MIN_GROQ_TOKENS_PER_MINUTE = 30_000
 AUTH_CHECK_TIMEOUT_SECONDS = 15.0
 
 # The SDK's `voice` field also accepts arbitrary strings, so an unknown value
@@ -42,8 +41,8 @@ def check_phone_configuration(
 ) -> PhoneReadiness:
     blockers: list[str] = []
     warnings: list[str] = []
-    if settings.reasoning_api_key() is None:
-        blockers.append(f"{settings.reasoning_key_name} is missing (reasoning agent)")
+    if settings.realtime_voice_api_key is None:
+        blockers.append("REALTIME_VOICE_API_KEY is missing (reasoning agent)")
     enabled = [tenant for tenant in tenants if tenant.enabled]
     if not enabled:
         blockers.append("No enabled tenant")
@@ -126,47 +125,27 @@ async def check_openai_keys(settings: Settings, tenants: list[Tenant]) -> dict[s
 
 
 async def check_reasoning_access(settings: Settings) -> str:
-    """Check the reasoning provider can actually serve a phone call.
+    """Check the reasoning model is available to the configured OpenAI key.
 
-    OpenAI: free `GET /v1/models/{model}` (key valid, model available).
-    Groq: read the tokens-per-minute limit from a 1-token completion. A phone
-    turn sends the instructions, tool schemas, and history (often twice when a
-    tool runs), roughly 1.5-3.5K tokens; Groq's free plan allows 8K TPM for
-    gpt-oss models, so a call stalls on 429 retries within a minute.
-    Limits: https://console.groq.com/docs/rate-limits
+    Free `GET /v1/models/{model}`: the key is valid and the model is
+    available to it.
     """
-    from groq import APIStatusError as GroqStatusError
-    from groq import AsyncGroq
     from openai import APIStatusError, AsyncOpenAI
 
-    api_key = settings.reasoning_api_key()
+    api_key = settings.realtime_voice_api_key
     if api_key is None:
         return "missing_key"
     try:
-        if settings.reasoning_provider == "openai":
-            async with (
-                asyncio.timeout(AUTH_CHECK_TIMEOUT_SECONDS),
-                AsyncOpenAI(api_key=api_key.get_secret_value(), max_retries=1) as client,
-            ):
-                await client.models.retrieve(settings.openai_reasoning_model)
-            return "passed"
         async with (
             asyncio.timeout(AUTH_CHECK_TIMEOUT_SECONDS),
-            AsyncGroq(api_key=api_key.get_secret_value()) as groq_client,
+            AsyncOpenAI(api_key=api_key.get_secret_value(), max_retries=1) as client,
         ):
-            raw = await groq_client.chat.completions.with_raw_response.create(
-                model=settings.groq_model,
-                messages=[{"role": "user", "content": "ok"}],
-                max_completion_tokens=1,
-            )
-    except (APIStatusError, GroqStatusError) as exc:
+            await client.models.retrieve(settings.openai_reasoning_model)
+        return "passed"
+    except APIStatusError as exc:
         return f"failed:{exc.status_code}"
     except Exception as exc:
         return f"failed:{type(exc).__name__}"
-    limit = raw.headers.get("x-ratelimit-limit-tokens", "")
-    if limit.isdigit() and int(limit) < MIN_GROQ_TOKENS_PER_MINUTE:
-        return f"failed:tpm_limit={limit}:need>={MIN_GROQ_TOKENS_PER_MINUTE}:upgrade_groq_plan"
-    return "passed"
 
 
 async def probe_providers(settings: Settings, tenant: Tenant) -> dict[str, str]:
@@ -181,7 +160,7 @@ async def probe_providers(settings: Settings, tenant: Tenant) -> dict[str, str]:
     from app.voice.session import AudioOutputEvent, SessionEvent, TranscriptEvent
 
     results: dict[str, str] = {}
-    if settings.reasoning_api_key() is None:
+    if settings.realtime_voice_api_key is None:
         results["reasoning"] = "missing_key"
     else:
         try:

@@ -59,7 +59,7 @@ async def get_tenant(websocket: WebSocket) -> Tenant:
 async def get_agent_dependencies(
     websocket: WebSocket, tenant: Annotated[Tenant, Depends(get_tenant)]
 ) -> AgentDependencies | None:
-    """Build per-call agent dependencies; None when no Groq key is configured."""
+    """Build per-call agent dependencies; None when the reasoning agent is off."""
     agent = websocket.app.state.agent
     if agent is None:
         return None
@@ -100,7 +100,7 @@ async def voice_ws(
     if deps is None:
         await _send_error(
             websocket,
-            f"Reasoning agent is not configured (missing {settings.reasoning_key_name}).",
+            "Reasoning agent is not configured (missing REALTIME_VOICE_API_KEY).",
         )
         await websocket.close(code=1011)
         return

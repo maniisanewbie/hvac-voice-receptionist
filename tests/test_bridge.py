@@ -50,7 +50,7 @@ class FakeVoiceSession:
 
 
 def make_deps(model_fn) -> tuple[AgentDependencies, FunctionModel]:
-    settings = Settings(groq_api_key="test", realtime_voice_api_key="test")
+    settings = Settings(realtime_voice_api_key="test")
     agent = create_agent(settings)
     deps = AgentDependencies(
         settings=settings, agent=agent, business=BusinessProfile.from_settings(settings)

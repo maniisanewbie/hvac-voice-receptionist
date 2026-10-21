@@ -518,7 +518,7 @@
     <div class="conversation-card">
       <div class="card-header">
         <span>LIVE TRANSCRIPT</span>
-        <span>GPT-Live voice · Groq reasoning</span>
+        <span>GPT-Live voice · OpenAI reasoning</span>
       </div>
       <div class="transcript-box" id="transcript-box">
         <div class="empty-state" id="empty-state">
@@ -760,7 +760,7 @@
           sessionBadge.className = "stat-badge active";
           sessionText.textContent = "Live";
         } else if (msg.kind === "thinking") {
-          setStatus("Working on it…", "The receptionist is reasoning with Groq.");
+          setStatus("Working on it…", "The receptionist is reasoning with OpenAI.");
           orbBase = "thinking";
           setOrbState(orbBase);
         } else if (msg.kind === "error") {

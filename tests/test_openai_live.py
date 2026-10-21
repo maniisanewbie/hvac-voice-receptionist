@@ -43,7 +43,7 @@ from app.voice.session import (
 
 
 def make_settings() -> Settings:
-    return Settings(groq_api_key="test", realtime_voice_api_key="test")
+    return Settings(realtime_voice_api_key="test")
 
 
 def make_tenant(settings: Settings | None = None, **overrides) -> Tenant:

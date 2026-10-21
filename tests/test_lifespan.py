@@ -82,9 +82,7 @@ async def test_shutdown_closes_calls_before_provider_and_agent(monkeypatch, fail
     monkeypatch.setattr(
         main,
         "get_settings",
-        lambda: Settings(
-            groq_api_key="test", realtime_voice_api_key="test", openai_webhook_secret="test"
-        ),
+        lambda: Settings(realtime_voice_api_key="test", openai_webhook_secret="test"),
     )
     monkeypatch.setattr(main, "create_agent", lambda settings: agent_context())
     monkeypatch.setattr(main, "check_reasoning_model", model_check)

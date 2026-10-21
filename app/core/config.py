@@ -5,9 +5,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import AfterValidator, Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-GroqReasoningEffort = Literal["none", "default", "low", "medium", "high"]
 OpenAIReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
-ReasoningProvider = Literal["openai", "groq"]
 
 DEFAULT_BUSINESS_NAME = "Your HVAC Company"
 DEFAULT_ASSISTANT_NAME = "Riley"
@@ -31,9 +29,8 @@ class Settings(BaseSettings):
 
     The realtime voice model and the reasoning model are configured
     independently: `realtime_voice_model` belongs to the voice/session layer;
-    `reasoning_provider` picks the PydanticAI agent's backend — `openai`
-    (`openai_reasoning_model`, authenticated with `realtime_voice_api_key`) or
-    `groq` (`groq_model` with `groq_api_key`).
+    `openai_reasoning_model` is the PydanticAI agent's backend, authenticated
+    with `realtime_voice_api_key`.
 
     GPT-Live bills for the whole session duration, not just speech, so voice
     sessions end after `realtime_voice_idle_timeout_seconds` without
@@ -54,12 +51,8 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    reasoning_provider: ReasoningProvider = "openai"
     openai_reasoning_model: str = "gpt-5.4-mini"
     openai_reasoning_effort: OpenAIReasoningEffort | None = "none"
-    groq_api_key: SecretStr | None = None
-    groq_model: str = "openai/gpt-oss-120b"
-    groq_reasoning_effort: GroqReasoningEffort | None = "low"
     realtime_voice_api_key: SecretStr | None = None
     realtime_voice_model: str = "gpt-live-1"
     realtime_voice_voice: str = "marin"
@@ -97,16 +90,6 @@ class Settings(BaseSettings):
     @classmethod
     def _valid_timezone(cls, value: str) -> str:
         return validate_timezone(value)
-
-    def reasoning_api_key(self) -> SecretStr | None:
-        """API key for the selected reasoning provider (None: agent disabled)."""
-        if self.reasoning_provider == "groq":
-            return self.groq_api_key
-        return self.realtime_voice_api_key
-
-    @property
-    def reasoning_key_name(self) -> str:
-        return "GROQ_API_KEY" if self.reasoning_provider == "groq" else "REALTIME_VOICE_API_KEY"
 
 
 def get_settings() -> Settings:

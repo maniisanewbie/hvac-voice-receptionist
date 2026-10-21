@@ -156,7 +156,6 @@ def make_service(
 ) -> tuple[PhoneCallService, FakeProvider]:
     settings_overrides.setdefault("realtime_voice_idle_timeout_seconds", 0.0)
     settings = Settings(
-        groq_api_key="test",
         realtime_voice_api_key="test",
         openai_webhook_secret=SECRET,
         **settings_overrides,
@@ -563,7 +562,7 @@ async def test_receive_webhook_status_codes(caplog) -> None:
 
 
 async def test_receive_webhook_not_configured_without_secret() -> None:
-    settings = Settings(groq_api_key="test", realtime_voice_api_key="test")
+    settings = Settings(realtime_voice_api_key="test")
     agent = create_agent(settings)
     registry = InMemoryTenantRegistry([make_tenant("default")], default_tenant_id="default")
     provider = FakeProvider(settings)

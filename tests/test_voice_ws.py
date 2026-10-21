@@ -69,7 +69,7 @@ class FailingVoiceSession(FakeVoiceSession):
 
 def test_voice_start_failure_reports_safe_error() -> None:
     fake = FailingVoiceSession(events=[])
-    settings = Settings(groq_api_key="test", realtime_voice_api_key="test")
+    settings = Settings(realtime_voice_api_key="test")
     deps = AgentDependencies(
         settings=settings,
         agent=create_agent(settings),
@@ -103,7 +103,7 @@ def test_voice_ws_sends_intake_after_agent_turn() -> None:
             DelegationRequestEvent(delegation_id="d1"),
         ]
     )
-    settings = Settings(groq_api_key="test", realtime_voice_api_key="test")
+    settings = Settings(realtime_voice_api_key="test")
     agent = create_agent(settings)
     deps = AgentDependencies(
         settings=settings, agent=agent, business=BusinessProfile.from_settings(settings)
@@ -156,7 +156,7 @@ def test_voice_ws_happy_path() -> None:
         ]
     )
 
-    settings = Settings(groq_api_key="test", realtime_voice_api_key="test")
+    settings = Settings(realtime_voice_api_key="test")
     agent = create_agent(settings)
     deps = AgentDependencies(
         settings=settings, agent=agent, business=BusinessProfile.from_settings(settings)

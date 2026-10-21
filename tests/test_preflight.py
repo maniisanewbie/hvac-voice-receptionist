@@ -19,8 +19,8 @@ def test_tenant_credentials_satisfy_readiness_without_platform_keys() -> None:
         openai_api_key="PRIVATE_OPENAI_KEY",
         openai_webhook_secret="PRIVATE_WEBHOOK_SECRET",
     )
-    groq = Settings(reasoning_provider="groq", groq_api_key="PRIVATE_GROQ_KEY")
-    report = check_phone_configuration(groq, [tenant])
+    settings = Settings(realtime_voice_api_key="PRIVATE_PLATFORM_KEY")
+    report = check_phone_configuration(settings, [tenant])
     assert report.configured
     assert "PRIVATE" not in str(report)
     # OpenAI reasoning runs on the platform key, which tenant keys do not replace.
@@ -34,7 +34,7 @@ def test_disabled_tenants_do_not_block_enabled_tenant() -> None:
         Tenant(id="enabled", business=BusinessProfile(name="B")),
     ]
     report = check_phone_configuration(
-        Settings(groq_api_key="test", realtime_voice_api_key="test", openai_webhook_secret="test"),
+        Settings(realtime_voice_api_key="test", openai_webhook_secret="test"),
         tenants,
     )
     assert report.configured
@@ -42,9 +42,7 @@ def test_disabled_tenants_do_not_block_enabled_tenant() -> None:
 
 
 def _configured_settings() -> Settings:
-    return Settings(
-        groq_api_key="test", realtime_voice_api_key="test", openai_webhook_secret="test"
-    )
+    return Settings(realtime_voice_api_key="test", openai_webhook_secret="test")
 
 
 def test_own_key_without_own_secret_warns() -> None:
@@ -98,7 +96,6 @@ def test_file_mode_tenant_without_numbers_warns(tmp_path) -> None:
     path = tmp_path / "tenants.json"
     path.write_text("{}")
     settings = Settings(
-        groq_api_key="test",
         realtime_voice_api_key="test",
         openai_webhook_secret="test",
         tenants_file=str(path),
@@ -197,37 +194,6 @@ async def test_reasoning_access_checks_openai_model(monkeypatch) -> None:
     assert await check_reasoning_access(Settings()) == "missing_key"
 
 
-async def test_groq_reasoning_access_flags_free_tier_token_limit(monkeypatch) -> None:
-    from types import SimpleNamespace
-
-    from app.preflight import check_reasoning_access as check_groq_capacity
-
-    limit = {"value": "8000"}
-
-    class Client:
-        def __init__(self, api_key: str) -> None:
-            async def create(**kwargs):
-                return SimpleNamespace(headers={"x-ratelimit-limit-tokens": limit["value"]})
-
-            self.chat = SimpleNamespace(
-                completions=SimpleNamespace(with_raw_response=SimpleNamespace(create=create))
-            )
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return None
-
-    monkeypatch.setattr("groq.AsyncGroq", Client)
-    settings = Settings(reasoning_provider="groq", groq_api_key="PRIVATE_GROQ_KEY")
-    result = await check_groq_capacity(settings)
-    assert result.startswith("failed:tpm_limit=8000")
-    assert "PRIVATE" not in result
-    limit["value"] = "250000"
-    assert await check_groq_capacity(settings) == "passed"
-
-
 async def test_live_voice_probe_feeds_silence_and_closes_session(monkeypatch) -> None:
     import asyncio
 
@@ -258,8 +224,12 @@ async def test_live_voice_probe_feeds_silence_and_closes_session(monkeypatch) ->
             closed = True
 
     monkeypatch.setattr("app.voice.openai_live.OpenAILiveVoiceSession", Voice)
-    tenant = Tenant(id="default", business=BusinessProfile(name="Example HVAC"))
-    settings = Settings(reasoning_provider="groq", realtime_voice_api_key="test")
+    tenant = Tenant(
+        id="default",
+        business=BusinessProfile(name="Example HVAC"),
+        openai_api_key="test",
+    )
+    settings = Settings()
     result = await probe_providers(settings, tenant)
     assert result == {"reasoning": "missing_key", "voice_greeting": "passed"}
     assert closed
@@ -322,8 +292,11 @@ async def test_reasoning_probe_requires_real_intake_updates_and_correction(monke
     from app.agent.agent import create_agent
     from app.preflight import probe_providers
 
-    settings = Settings(reasoning_provider="groq", groq_api_key="test")
+    settings = Settings(realtime_voice_api_key="test")
     tenant = Tenant(id="default", business=BusinessProfile(name="Acme"))
+    # Reasoning and voice share the platform key; simulate a tenant without a
+    # voice key so only the reasoning probe runs.
+    monkeypatch.setattr("app.preflight.openai_api_key_for", lambda tenant, settings: None)
     agent = create_agent(settings)
     monkeypatch.setattr("app.agent.agent.create_agent", lambda _: agent)
     agent.model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart("Okay.")]))

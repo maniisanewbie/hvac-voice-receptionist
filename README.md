@@ -1,8 +1,8 @@
 # voice-ai-agent
 
 A realtime voice AI receptionist for HVAC companies. Callers talk to an OpenAI
-GPT-Live voice model; a PydanticAI agent (OpenAI `gpt-5.4-mini` by default, or
-Groq) does the reasoning, triage, and call intake. Two channels:
+GPT-Live voice model; a PydanticAI agent (OpenAI `gpt-5.4-mini`) does the
+reasoning, triage, and call intake. Two channels:
 
 - **Browser** — the built-in web UI at `GET /` relays audio over WebSocket.
 - **Phone** — direct SIP: the carrier (e.g. Telnyx) sends calls over TLS/SRTP
@@ -36,9 +36,7 @@ The first command validates local phone configuration and reports missing
 keys/secrets without printing their values. `--auth` adds a free
 `GET /v1/models` check per enabled tenant's OpenAI key, catching expired or
 revoked keys (reported as `failed:<status>:<code>`), plus `reasoning_access`:
-with OpenAI reasoning, that the reasoning model is available to the key; with
-Groq, that the key allows at least 30K tokens/minute (Groq's free plan, 8K TPM,
-cannot sustain a phone call). The optional `--live` command
+that the reasoning model is available to `REALTIME_VOICE_API_KEY`. The optional `--live` command
 runs the same checks and makes
 small billable requests: it verifies that the receptionist records a fictional
 caller's name and problem, then correctly updates the name on a second turn.
@@ -88,13 +86,9 @@ certify those external parts.
 
 | Variable | Purpose |
 |---|---|
-| `REASONING_PROVIDER` | `openai` (default) or `groq`: backend for the reasoning agent. |
 | `OPENAI_REASONING_MODEL` | Default `gpt-5.4-mini` (uses `REALTIME_VOICE_API_KEY`). |
 | `OPENAI_REASONING_EFFORT` | `none` (default)/`low`/`medium`/`high`/`xhigh`. |
-| `GROQ_API_KEY` | Reasoning key when `REASONING_PROVIDER=groq`. |
-| `GROQ_MODEL` | Default `openai/gpt-oss-120b`. |
-| `GROQ_REASONING_EFFORT` | `none`/`default`/`low`/`medium`/`high`. |
-| `REALTIME_VOICE_API_KEY` | Platform OpenAI key for voice, SIP call control, and OpenAI reasoning. |
+| `REALTIME_VOICE_API_KEY` | Platform OpenAI key for voice, SIP call control, and reasoning. |
 | `REALTIME_VOICE_MODEL` | Default `gpt-live-1`. |
 | `REALTIME_VOICE_VOICE` | Default `marin`. |
 | `REALTIME_VOICE_IDLE_TIMEOUT_SECONDS` | End idle calls (default 30, 0 disables). |

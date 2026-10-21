@@ -1,14 +1,11 @@
 import asyncio
 import logging
 
-from groq import AsyncGroq
 from openai import AsyncOpenAI
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import Model
-from pydantic_ai.models.groq import GroqModel, GroqModelSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
-from pydantic_ai.providers.groq import GroqProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
@@ -28,26 +25,18 @@ def build_turn_prompt(message: str, dependencies: AgentDependencies) -> str:
     """The caller excerpt followed by the current call state.
 
     Per-turn state (local time, intake) goes in the user turn, not the
-    instructions, so the system prompt, tools, and earlier history form a stable
-    prefix that OpenAI and Groq can prompt-cache (faster, cheaper, and on Groq
-    exempt from rate limits): https://console.groq.com/docs/prompt-caching
+    instructions, so the system prompt, tools, and earlier history form a
+    stable, prompt-cacheable prefix.
     """
     return f"{message}\n\n<call_state>\n{call_context_instructions(dependencies)}\n</call_state>"
 
 
 def _build_model(settings: Settings) -> tuple[Model, ModelSettings]:
-    api_key = settings.reasoning_api_key()
+    api_key = settings.realtime_voice_api_key
     if api_key is None:
         raise RuntimeError(
-            f"{settings.reasoning_key_name} is not configured; "
-            "the reasoning agent cannot be created."
+            "REALTIME_VOICE_API_KEY is not configured; the reasoning agent cannot be created."
         )
-    if settings.reasoning_provider == "groq":
-        groq_settings = GroqModelSettings()
-        if settings.groq_reasoning_effort is not None:
-            groq_settings["groq_reasoning_effort"] = settings.groq_reasoning_effort
-        provider = GroqProvider(api_key=api_key.get_secret_value())
-        return GroqModel(settings.groq_model, provider=provider), groq_settings
     # Responses API; store=False keeps caller details out of OpenAI's stored
     # responses. https://developers.openai.com/api/docs/models/gpt-5.4-mini
     openai_settings = OpenAIResponsesModelSettings(openai_store=False)
@@ -59,7 +48,7 @@ def _build_model(settings: Settings) -> tuple[Model, ModelSettings]:
 
 
 def create_agent(settings: Settings) -> Agent[AgentDependencies, str]:
-    """Build the HVAC receptionist agent on the configured reasoning provider."""
+    """Build the HVAC receptionist agent on the OpenAI reasoning model."""
     model, model_settings = _build_model(settings)
     return Agent(
         model,
@@ -94,7 +83,7 @@ def trim_history(messages: list[ModelMessage], limit: int = MAX_HISTORY_MESSAGES
 
 
 async def process_user_message(message: str, dependencies: AgentDependencies) -> str:
-    """Route a delegation request through the Groq-backed reasoning agent.
+    """Route a delegation request through the reasoning agent.
 
     Runs are serialized per conversation so history stays ordered, and bounded
     by `AGENT_TIMEOUT_SECONDS` so a stalled model call cannot hang the caller.
@@ -117,15 +106,11 @@ async def check_reasoning_model(settings: Settings) -> None:
 
     Purely diagnostic: failures are logged and never block the application.
     """
-    api_key = settings.reasoning_api_key()
+    api_key = settings.realtime_voice_api_key
     if api_key is None:
         return
-    if settings.reasoning_provider == "groq":
-        client: AsyncGroq | AsyncOpenAI = AsyncGroq(api_key=api_key.get_secret_value())
-        model_name, setting = settings.groq_model, "GROQ_MODEL"
-    else:
-        client = AsyncOpenAI(api_key=api_key.get_secret_value())
-        model_name, setting = settings.openai_reasoning_model, "OPENAI_REASONING_MODEL"
+    client = AsyncOpenAI(api_key=api_key.get_secret_value())
+    model_name = settings.openai_reasoning_model
     try:
         async with asyncio.timeout(MODEL_CHECK_TIMEOUT_SECONDS):
             models = await client.models.list()
@@ -133,14 +118,15 @@ async def check_reasoning_model(settings: Settings) -> None:
         status_code = getattr(exc, "status_code", None)
         if status_code in (401, 403):
             logger.error(
-                "%s was rejected by %s (HTTP %s); agent replies and phone calls will "
-                "fail until it is replaced with a valid key",
-                settings.reasoning_key_name,
-                settings.reasoning_provider,
+                "REALTIME_VOICE_API_KEY was rejected by OpenAI (HTTP %s); agent replies and "
+                "phone calls will fail until it is replaced with a valid key",
                 status_code,
             )
         else:
-            logger.warning("Could not verify %s availability (%s)", setting, type(exc).__name__)
+            logger.warning(
+                "Could not verify OPENAI_REASONING_MODEL availability (%s)",
+                type(exc).__name__,
+            )
         return
     finally:
         await client.close()
@@ -148,4 +134,7 @@ async def check_reasoning_model(settings: Settings) -> None:
     if model_name in available:
         logger.info("Reasoning model %s is available", model_name)
     else:
-        logger.error("%s %r is not available for the configured API key", setting, model_name)
+        logger.error(
+            "OPENAI_REASONING_MODEL %r is not available for the configured API key",
+            model_name,
+        )
