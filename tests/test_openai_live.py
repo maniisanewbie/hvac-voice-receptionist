@@ -220,22 +220,24 @@ def test_map_unmapped_event_ignored() -> None:
     assert map_server_event(event, TranscriptFragmenter()) == []
 
 
-def test_misparsed_sideband_events_map_to_nothing() -> None:
-    import json
-    from unittest.mock import MagicMock
+async def test_sideband_drops_reflected_audio_and_control_events() -> None:
+    """Reflected sideband events must surface nothing, on any SDK version.
 
-    from openai.resources.live.sideband import AsyncSidebandConnection
-
+    Older SDKs misparsed these unknown-to-the-union types as
+    `SessionStartedEvent`; current releases parse them as their real types.
+    Either way the sideband carries no audio or call control of its own, so
+    its event stream must stay empty for them.
+    """
     for payload in (
         {"type": "session.output_audio.delta", "delta": "AAAA", "start_ms": 0, "end_ms": 10},
         {"type": "session.input_audio.append"},
         {"type": "transport.dtmf.received", "digit": "1"},
     ):
-        event = AsyncSidebandConnection(MagicMock()).parse_event(json.dumps(payload))
-        # The SDK quirk: unknown sideband event types parse as SessionStartedEvent.
-        assert isinstance(event, SessionStartedEvent)
-        assert event.type == payload["type"]
-        assert map_server_event(event, TranscriptFragmenter()) == []
+        conn = FakeSidebandConnection(events=[_sideband_event(payload)])
+        session = OpenAILiveSidebandSession(FakeClient(conn), "live_1")
+        await session.start()
+        mapped = [event async for event in session.events()]
+        assert mapped == [], f"{payload['type']} leaked: {mapped}"
 
 
 def test_build_session_config_voice_override() -> None:
@@ -376,6 +378,21 @@ async def test_sideband_attach_does_not_repeat_startup_greeting() -> None:
 
     assert client.live.sideband.session_ids == ["live_123"]
     assert not conn.session.instructions.appended
+
+
+async def test_sideband_send_greeting_appends_commentary_without_delegation() -> None:
+    conn = FakeSidebandConnection(events=[])
+    session = OpenAILiveSidebandSession(FakeClient(conn), "live_2")
+    await session.start()
+
+    await session.send_greeting("Greet the caller now.", event_id="greeting_live_2")
+
+    (entry,) = conn.session.commentary.appended
+    assert entry == {
+        "content": "Greet the caller now.",
+        "delegation_id": None,
+        "event_id": "greeting_live_2",
+    }
 
 
 async def test_sideband_send_response_truncates_and_keeps_delegation() -> None:
