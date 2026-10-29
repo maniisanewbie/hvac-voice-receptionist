@@ -193,11 +193,13 @@ def map_server_event(
 ) -> list[VoiceEvent]:
     """Map a Live server event to provider-agnostic voice events.
 
-    SDK quirk: on the sideband, event types missing from the `ConnectServerEvent`
-    union (reflected audio `session.output_audio.delta`,
-    `session.input_audio.append`, `transport.dtmf.received`) parse as
-    `SessionStartedEvent` while `.type` keeps the real string, so every class
-    match must also check the `type` literal.
+    Older SDKs had a sideband quirk: event types missing from the
+    `ConnectServerEvent` union (reflected audio `session.output_audio.delta`,
+    `session.input_audio.append`, `transport.dtmf.received`) parsed as
+    `SessionStartedEvent` while `.type` kept the real string, so every class
+    match also checks the `type` literal. Current SDK releases parse these as
+    their real types; `OpenAILiveSidebandSession` drops the reflected audio
+    explicitly (see `_drops_reflected_audio`).
     """
     match event:
         case SessionStartedEvent(type="session.started"):
@@ -250,9 +252,16 @@ def _connect_error(exc: Exception) -> VoiceSessionError:
 class _LiveSessionBase:
     """Shared logic for primary and sideband GPT-Live sessions.
 
+    `_drops_reflected_audio` is set by the sideband subclass: SIP call audio
+    flows between the carrier and OpenAI directly, so reflected
+    `session.output_audio.delta` events are noise here, whatever SDK version
+    parsed them.
+
     Subclasses own the connection (`_conn`) with its `session` resource
     (instructions/commentary append, close) and async event iteration.
     """
+
+    _drops_reflected_audio = False
 
     def __init__(self) -> None:
         self._exit_stack = contextlib.AsyncExitStack()
@@ -288,6 +297,17 @@ class _LiveSessionBase:
             content=text, delegation_id=None, event_id=self._update_id()
         )
 
+    async def send_greeting(self, text: str, *, event_id: str) -> None:
+        """Speak-first nudge: append the greeting as commentary with no delegation.
+
+        Step 2 of "Greet before the caller speaks": the greeting also rode in
+        `session.input` at acceptance (step 1); this one-time append makes the
+        model actually say it. Sent once per call, after `session.started`.
+        """
+        await self._connection().session.commentary.append(
+            content=text, delegation_id=None, event_id=event_id
+        )
+
     def _observe(self, event: ServerEvent | ConnectServerEvent) -> None:
         # Same sideband quirk as map_server_event: check the type literal too.
         if isinstance(event, SessionUsageUpdatedEvent) and event.type == "session.usage.updated":
@@ -320,6 +340,8 @@ class _LiveSessionBase:
         async for event in self._connection():
             self._observe(event)
             for voice_event in map_server_event(event, self._fragmenter):
+                if self._drops_reflected_audio and isinstance(voice_event, AudioOutputEvent):
+                    continue
                 yield voice_event
 
     async def _finalize(self, conn: AsyncLiveConnection | AsyncSidebandConnection) -> None:
@@ -417,6 +439,8 @@ class OpenAILiveSidebandSession(_LiveSessionBase):
     receives events and sends instructions/commentary. The `client` is shared
     (owned by the provider) and is never closed here.
     """
+
+    _drops_reflected_audio = True
 
     def __init__(
         self,
