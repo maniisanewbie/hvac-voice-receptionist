@@ -140,7 +140,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `BUSINESS_TRANSFER_TARGET_URI`, `PHONE_MAX_CALL_SECONDS` (default `1800`,
   `0` disables), `PHONE_MIN_VIABLE_CALL_SECONDS` (default `20`; a nonzero
   call cap below this floor is rejected SIP 486 at admission, before accept —
-  the configured cap is never extended),
+  the configured cap is never extended), `PHONE_WRAP_UP_SECONDS` (default
+  `45`, `0` disables; in the last window before the call cap the assistant
+  gets one wrap-up instruction so it can recap and say goodbye — the cap
+  itself is never extended),
   `PHONE_MAX_CONCURRENT_CALLS` (default `0` = unlimited
   platform-wide phone-call cap), `BUSINESS_NAME`, `BUSINESS_ASSISTANT_NAME`,
   `BUSINESS_SERVICE_AREA`, `BUSINESS_HOURS`, `BUSINESS_TIMEZONE`,
@@ -243,7 +246,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
 
 - **`app/reporting/`** — `report.py`: `CallReport` (call_id, channel,
   tenant, business, caller/called numbers, end reason, billed seconds,
-  ended_at, full `CallIntake` — contains caller PII by design), `CallReporter`
+  ended_at, full `CallIntake` — contains caller PII by design — plus
+  `missing_for_booking`, the required-for-booking fields still empty at
+  call end, and `appointment_calendar_ref`, the work-calendar reference of
+  a submitted appointment request), `CallReporter`
   protocol, `JsonlCallReporter` (appends one JSON line per call),
   `NoCallReporter`, `reporter_for` (tenant `reporting` block else
   `CALL_REPORT_PATH` else no-op), `report_call` (builds and dispatches the
@@ -297,6 +303,12 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   and delegations cut off mid-turn are replayed from
   `in_flight_delegations` on the new bridge.
   The duration limit uses the original admission time across reattachments.
+  When the remaining budget enters `phone_wrap_up_seconds`, one
+  `WRAP_UP_INSTRUCTION` is sent to the voice session (tracked on
+  `_RunningCall.wrap_up_sent` like `greeting_sent`, so exactly once per call
+  including across reattach); it waits for the greeting nudge first, so a
+  window larger than the budget fires right after the greeting. The hard
+  cap still ends the call — wrap-up never extends it.
   Rejected app commentary/instructions also trigger this recovery. If all re-attach attempts fail, the transfer-then-hangup
   fallback runs. Shielded teardown tasks are tracked
   separately and awaited up to `TEARDOWN_TIMEOUT_SECONDS` on shutdown so
@@ -439,7 +451,9 @@ safety, credential fallbacks), `test_sip` (URI/header parsing),
 `test_openai_sip` (webhook parse, real signature verification, call control
 states), `test_phone_calls` (PhoneCallService end-to-end with fakes: routing,
 dedupe, admission, end reasons, transfer fallback, shutdown, bounded
-reattach retry, in-flight delegation replay, min-viable-cap rejection),
+reattach retry, in-flight delegation replay, min-viable-cap rejection,
+wrap-up instruction timing/disable, scripted full/incomplete calls driving
+the report's `missing_for_booking` and `appointment_calendar_ref`),
 `test_webhooks_route` (HTTP surface, streaming 413 limit), `test_preflight`
 (configuration checks and live-probe audio pumping), `test_reporting`
 (JSONL call report contents, opt-in no-op, sink-failure logging, tenant
