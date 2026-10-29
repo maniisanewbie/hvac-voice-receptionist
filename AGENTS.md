@@ -153,7 +153,13 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   queue; platform fallback for per-tenant `calendar`), `OWNER_DASHBOARD_TOKEN`
   (shared read-only token for `GET /owner`; unset disables the page with
   404), `CALL_LOG_PATH` (JSONL ended-call log the dashboard reads; default
-  `reports/call_log.jsonl`, contains caller PII). Both timeout
+  `reports/call_log.jsonl`, contains caller PII). Report-webhook delivery is
+  configured by `REPORT_WEBHOOK_URL` (off when unset),
+  `REPORT_WEBHOOK_SECRET` (required for live sends),
+  `REPORT_WEBHOOK_DRY_RUN` (default on; logs instead of sending),
+  `REPORT_WEBHOOK_TIMEOUT_SECONDS` (default `5`, range `0.5`–`30`), and
+  `REPORT_WEBHOOK_ALLOW_INSECURE_TARGETS` (default off; local-testing escape
+  hatch for the HTTPS/public-target guard). Both timeout
   settings reject negative and non-finite values; zero still disables them.
   Reporting and the work calendar are opt-in: unconfigured means reports do
   not fire and appointment requests stay in the intake.
@@ -255,11 +261,20 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   call end, and `appointment_calendar_ref`, the work-calendar reference of
   a submitted appointment request), `CallReporter`
   protocol, `JsonlCallReporter` (appends one JSON line per call),
-  `NoCallReporter`, `reporter_for` (tenant `reporting` block else
-  `CALL_REPORT_PATH` else no-op), `report_call` (builds the report, appends
+  `CompositeCallReporter` (fans out to every configured platform sink),
+  `NoCallReporter`, `reporter_for` (tenant `reporting` block else every
+  configured platform sink — `REPORT_WEBHOOK_URL` and/or
+  `CALL_REPORT_PATH` — else no-op), `report_call` (builds the report, appends
   it to the `CALL_LOG_PATH` JSONL call log for the owner dashboard, and
   dispatches to the reporter; sink failures are logged, never raised).
-  Reporting is opt-in and
+  `webhook.py`: `WebhookCallReporter`, an operator-owned HTTPS POST sink
+  with `X-Report-Signature: sha256=<hex>` HMAC over the raw body. It is
+  dry-run by default, fails closed for live sends without
+  `REPORT_WEBHOOK_SECRET`, never follows redirects, retries once on
+  transport errors/5xx, bounds response-body reads, and blocks non-public
+  or credential-bearing targets by default (hostname suffixes plus DNS
+  A/AAAA resolution; `REPORT_WEBHOOK_ALLOW_INSECURE_TARGETS` is the test
+  escape hatch). Reporting is opt-in and
   off until configured, so test calls produce no reports.
 
 - **`app/scheduling/`** — `calendar.py`: `PendingAppointmentRequest` (the
@@ -511,7 +526,13 @@ lines, GET-only `/owner`), `test_preflight`
 dashboard disabled/enabled notes, unwritable/missing paths — and
 live-probe audio pumping), `test_reporting`
 (JSONL call report contents, opt-in no-op, sink-failure logging, tenant
-resolution), `test_scheduling` (local work-calendar queue,
+resolution), `test_webhook_reporter` (HMAC signature, dry-run default,
+fail-closed unsigned live sends, SSRF hostname/DNS guards, bounded
+redirect/4xx/5xx/timeout retry behavior, platform-sink composition),
+`test_persistence_restart` (fresh dashboard instance rereads valid JSONL
+records across a restart, skips corrupt lines without truncating them, and
+independent append handles keep interleaved writes), `test_scheduling`
+(local work-calendar queue,
 `request_appointment` dispatch, tenant resolution), `test_phone_integration`
   (signed HTTP webhook through the app lifespan and real OpenAI SDK,
 mock HTTP responses and an actual loopback WebSocket, three tool-using turns
@@ -554,9 +575,10 @@ sideband factory failure/retry, active-call dedupe beyond TTL, readiness,
   has the local JSONL queue (`LocalWorkCalendar`); a Google Calendar adapter
   (free/busy lookup, real pending events) is planned behind the same
   protocol. Booking stays "request + pending confirmation" either way.
-- Call-report sinks beyond JSONL: `CallReporter` is designed for webhook /
-  CRM / email / Slack sinks; only `JsonlCallReporter` exists. Reports and
-  calendar queues contain caller PII and are opt-in (`CALL_REPORT_PATH`,
+- Call-report sinks beyond JSONL and the operator webhook: `CallReporter`
+  is designed for CRM / email / Slack sinks; `JsonlCallReporter` and
+  `WebhookCallReporter` exist. Reports and calendar queues contain caller
+  PII and are opt-in (`CALL_REPORT_PATH`, `REPORT_WEBHOOK_URL`,
   `WORK_CALENDAR_PATH`, or per-tenant `reporting`/`calendar` blocks).
 - Outbound calls, DTMF handling, audio recording/playback on phone calls.
 - Admin UI/API for tenants; DB-backed `TenantRegistry` (in-memory only; file
