@@ -11,7 +11,9 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import get_args
 
 from openai.types.live.built_in_voice import BuiltInVoice
@@ -90,6 +92,82 @@ def check_phone_configuration(
                     f"/webhooks/openai/{tenant.id}"
                 )
     return PhoneReadiness(not blockers, blockers, warnings)
+
+
+@dataclass
+class EnvContractReport:
+    """Plain-language result of the deployment env-contract check (`--env`)."""
+
+    ok: bool
+    problems: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def _writable_path_problem(name: str, path: Path) -> str | None:
+    """None when `path`'s parent directory exists or can be created by this process."""
+    if path.is_dir():
+        return f"{name} points at a directory ({path}); it must be a file path"
+    ancestor = path.parent if path.is_absolute() else Path.cwd() / path.parent
+    while not ancestor.exists() and ancestor != ancestor.parent:
+        ancestor = ancestor.parent
+    # Mode bits are checked as well as os.access so a read-only directory is
+    # still reported when this runs as root (which bypasses permission bits).
+    if (
+        not ancestor.exists()
+        or not os.access(ancestor, os.W_OK)
+        or (ancestor.stat().st_mode & 0o222) == 0
+    ):
+        return f"{name} directory {ancestor} is not writable"
+    return None
+
+
+def check_environment(settings: Settings) -> EnvContractReport:
+    """Validate the deployment env contract and describe what is enabled.
+
+    Local configuration checks only — no network, carrier, or provider
+    verification. Secret values are never included in the output.
+    """
+    problems: list[str] = []
+    notes: list[str] = []
+    if settings.realtime_voice_api_key is None:
+        problems.append("REALTIME_VOICE_API_KEY is not set (agent and voice calls need it)")
+    if settings.openai_webhook_secret is None:
+        problems.append("OPENAI_WEBHOOK_SECRET is not set (phone calls cannot be verified)")
+    notes.append(
+        "owner dashboard disabled (set OWNER_DASHBOARD_TOKEN to enable GET /owner)"
+        if settings.owner_dashboard_token is None
+        else "owner dashboard enabled at GET /owner"
+    )
+    for name, path, disabled in (
+        ("CALL_LOG_PATH", settings.call_log_path, "the dashboard shows no calls"),
+        ("CALL_REPORT_PATH", settings.call_report_path, "no per-call reports are written"),
+        (
+            "WORK_CALENDAR_PATH",
+            settings.work_calendar_path,
+            "appointment requests are not queued for staff",
+        ),
+    ):
+        if path is None:
+            notes.append(f"{name} is not set — {disabled}")
+            continue
+        problem = _writable_path_problem(name, path)
+        if problem is not None:
+            problems.append(problem)
+        else:
+            notes.append(f"{name} writes to {path}")
+    if settings.tenants_file is not None and not settings.tenants_file.exists():
+        problems.append(f"TENANTS_FILE {settings.tenants_file} does not exist")
+    if settings.webhook_only:
+        notes.append("WEBHOOK_ONLY is on — only the webhook routes are exposed")
+    return EnvContractReport(not problems, problems, notes)
+
+
+def print_env_report(report: EnvContractReport) -> None:
+    print("Environment check: READY" if report.ok else "Environment check: NOT READY")
+    for problem in report.problems:
+        print(f"  FIX: {problem}")
+    for note in report.notes:
+        print(f"  note: {note}")
 
 
 async def check_openai_keys(settings: Settings, tenants: list[Tenant]) -> dict[str, str]:
@@ -233,13 +311,34 @@ async def probe_providers(settings: Settings, tenant: Tenant) -> dict[str, str]:
     return results
 
 
-async def run(live: bool = False, tenant_id: str | None = None, auth: bool = False) -> int:
+async def run(
+    live: bool = False, tenant_id: str | None = None, auth: bool = False, env: bool = False
+) -> int:
     from pydantic import ValidationError
 
     try:
         settings = Settings()
+    except ValidationError:
+        if env:
+            print_env_report(
+                EnvContractReport(
+                    ok=False, problems=[".env could not be loaded (an invalid value was set)"]
+                )
+            )
+        else:
+            print(
+                json.dumps(
+                    {"configured": False, "blockers": ["Invalid application configuration"]}
+                )
+            )
+        return 1
+    if env:
+        report = check_environment(settings)
+        print_env_report(report)
+        return 0 if report.ok else 1
+    try:
         registry = load_tenant_registry(settings)
-    except (ValidationError, TenantConfigError):
+    except TenantConfigError:
         print(json.dumps({"configured": False, "blockers": ["Invalid application configuration"]}))
         return 1
     tenants = await registry.list_tenants()
@@ -277,6 +376,11 @@ async def run(live: bool = False, tenant_id: str | None = None, auth: bool = Fal
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--env",
+        action="store_true",
+        help="Check the deployment env contract and print a plain-language report",
+    )
     parser.add_argument("--live", action="store_true", help="Make billable voice/reasoning probes")
     parser.add_argument(
         "--auth", action="store_true", help="Free check that OpenAI keys authenticate"
@@ -284,4 +388,6 @@ if __name__ == "__main__":
     parser.add_argument("--tenant", help="Tenant to use for live probes (default tenant otherwise)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
-    raise SystemExit(asyncio.run(run(live=args.live, tenant_id=args.tenant, auth=args.auth)))
+    raise SystemExit(
+        asyncio.run(run(live=args.live, tenant_id=args.tenant, auth=args.auth, env=args.env))
+    )
