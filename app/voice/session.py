@@ -104,5 +104,9 @@ class SteerableVoiceSession(VoiceSession, Protocol):
         """Append provider instructions outside a delegation (e.g. call alerts)."""
         ...
 
+    async def send_greeting(self, text: str, *, event_id: str) -> None:
+        """Nudge the provider to speak the greeting, outside any delegation."""
+        ...
+
 
 VoiceSessionFactory = Callable[["Settings", "Tenant"], AudioVoiceSession]
