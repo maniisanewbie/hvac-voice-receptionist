@@ -31,6 +31,7 @@ def test_new_settings_defaults() -> None:
     assert settings.default_tenant_id is None
     assert settings.business_transfer_target_uri is None
     assert settings.phone_max_call_seconds == 1800.0
+    assert settings.phone_min_viable_call_seconds == 20.0
 
 
 def test_blank_new_settings_fall_back() -> None:
@@ -50,7 +51,11 @@ def test_timeouts_reject_negative_and_nonfinite_values() -> None:
     import pytest
     from pydantic import ValidationError
 
-    for field in ("phone_max_call_seconds", "realtime_voice_idle_timeout_seconds"):
+    for field in (
+        "phone_max_call_seconds",
+        "phone_min_viable_call_seconds",
+        "realtime_voice_idle_timeout_seconds",
+    ):
         for value in (-1, float("inf"), float("nan")):
             with pytest.raises(ValidationError):
                 Settings(**{field: value})
