@@ -78,6 +78,11 @@ TRANSFER_FAILED_INSTRUCTION = (
     "number are recorded."
 )
 
+WRAP_UP_INSTRUCTION = (
+    "You have about a minute left on this call. Briefly recap what happens "
+    "next for the caller and say goodbye."
+)
+
 
 class SipProvider(Protocol):
     """Telephony adapter boundary used by `PhoneCallService`."""
@@ -149,6 +154,12 @@ class _RunningCall:
         # Sideband reattachment replays recent events, so this guard must live
         # here (per call), not on the voice session (per attachment).
         self.greeting_sent = False
+        # Set once the greeting nudge was attempted; the wrap-up instruction
+        # waits on it so it never lands before the hello.
+        self.greeting_delivered = asyncio.Event()
+        # Same per-call reasoning as greeting_sent: the wrap-up instruction
+        # must fire exactly once, even across a reattach.
+        self.wrap_up_sent = False
 
 
 class PhoneCallService:
@@ -515,6 +526,7 @@ class PhoneCallService:
                         )
                     else:
                         running.greeting_sent = True
+                    running.greeting_delivered.set()
             elif isinstance(event, SessionEvent) and event.kind == "ended":
                 if event.detail == "idle_timeout":
                     idle_ended = True
@@ -533,6 +545,7 @@ class PhoneCallService:
         bridge.replay_delegations()
         bridge_task = asyncio.create_task(bridge.run(emit))
         stop_task = asyncio.create_task(running.stop.wait())
+        wrap_task = asyncio.create_task(self._wrap_up_when_due(running, voice))
         try:
             max_seconds = self._settings.phone_max_call_seconds
             timeout = (
@@ -561,8 +574,45 @@ class PhoneCallService:
         finally:
             bridge_task.cancel()
             stop_task.cancel()
+            wrap_task.cancel()
             with contextlib.suppress(Exception):
-                await asyncio.gather(bridge_task, stop_task, return_exceptions=True)
+                await asyncio.gather(
+                    bridge_task, stop_task, wrap_task, return_exceptions=True
+                )
+
+    async def _wrap_up_when_due(
+        self, running: _RunningCall, voice: SteerableVoiceSession
+    ) -> None:
+        """Send the once-per-call wrap-up nudge when the cap's last window opens.
+
+        The duration cap is never extended: this only gives the assistant a
+        heads-up so it can recap and say goodbye before the hard cutoff. When
+        the configured window is larger than the whole budget the instruction
+        fires as soon as the greeting has gone out.
+        """
+        max_seconds = self._settings.phone_max_call_seconds
+        window = self._settings.phone_wrap_up_seconds
+        if not max_seconds or not window or running.wrap_up_sent:
+            return
+        delay = max_seconds - window - (time.monotonic() - running.started_at)
+        if delay > 0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(running.stop.wait(), delay)
+            if running.stop.is_set():
+                return
+        await running.greeting_delivered.wait()
+        if running.wrap_up_sent or running.stop.is_set():
+            return
+        try:
+            await voice.send_instruction(WRAP_UP_INSTRUCTION)
+        except Exception as exc:
+            logger.warning(
+                "Wrap-up instruction failed for %s: %s",
+                running.session_id,
+                type(exc).__name__,
+            )
+        else:
+            running.wrap_up_sent = True
 
     async def _fallback(self, control: SipCallControl) -> None:
         """Voice path is gone: transfer to staff if possible, else hang up."""
