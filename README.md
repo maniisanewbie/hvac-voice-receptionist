@@ -99,6 +99,7 @@ certify those external parts.
 | `DEFAULT_TENANT_ID` | Default tenant id (file mode, or renames the legacy tenant). |
 | `BUSINESS_TRANSFER_TARGET_URI` | Legacy-mode transfer target (`tel:+E164`/`sip:`/`sips:`). |
 | `PHONE_MAX_CALL_SECONDS` | Hard cap per phone call (default 1800, 0 disables). |
+| `PHONE_WRAP_UP_SECONDS` | In the last window before the call cap, the assistant gets one wrap-up instruction to recap and say goodbye (default 45, 0 disables). The cap is never extended. |
 | `PHONE_MAX_CONCURRENT_CALLS` | Platform-wide cap on concurrent phone calls across all tenants (default 0 = unlimited). |
 | `CALL_REPORT_PATH` | Append one JSON line per finished call (intake + outcome) to this file. Contains caller PII; unset disables reporting. |
 | `WORK_CALENDAR_PATH` | Local JSONL queue for pending appointment requests (the stand-in work calendar). |
@@ -245,6 +246,12 @@ Telnyx, the call itself, and symptom-based troubleshooting).
   re-attached once, preserving intake, history, and delegation dedupe; the caller
   is asked to repeat an interrupted request. Failed recovery uses transfer/hangup
   fallback. Reconnection does not restart the overall call-duration limit.
+- In the last `PHONE_WRAP_UP_SECONDS` before the duration cap, the assistant
+  gets a single wrap-up instruction so it can recap next steps and say
+  goodbye; the hard cap still ends the call on time.
+- The end-of-call report lists `missing_for_booking` (required intake fields
+  still empty when the call ended) and `appointment_calendar_ref` when an
+  appointment request reached the work calendar.
 - Sideband cleanup detaches the socket; REST call control owns hangup. Cleanup
   does not send `session.close` after a transfer request. A cancelled in-flight
   transfer has an unknown outcome and is never sent again.
