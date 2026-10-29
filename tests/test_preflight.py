@@ -1,6 +1,6 @@
 from app.business.profile import BusinessProfile
 from app.core.config import Settings
-from app.preflight import check_phone_configuration, run
+from app.preflight import check_environment, check_phone_configuration, run
 from app.tenants.models import Tenant
 
 
@@ -112,6 +112,71 @@ def test_file_mode_tenant_without_numbers_warns(tmp_path) -> None:
     )
     assert not any("routed: no phone_numbers" in w for w in report.warnings)
     assert not any("defaulted: no phone_numbers" in w for w in report.warnings)
+
+
+def test_env_check_names_each_missing_required_variable() -> None:
+    report = check_environment(Settings())
+    assert not report.ok
+    assert any("REALTIME_VOICE_API_KEY" in problem for problem in report.problems)
+    assert any("OPENAI_WEBHOOK_SECRET" in problem for problem in report.problems)
+
+
+def test_env_check_flags_dashboard_disabled_instead_of_failing() -> None:
+    settings = Settings(realtime_voice_api_key="k", openai_webhook_secret="s")
+    report = check_environment(settings)
+    assert report.ok
+    assert any("dashboard disabled" in note for note in report.notes)
+
+    settings = Settings(
+        realtime_voice_api_key="k", openai_webhook_secret="s", owner_dashboard_token="SECRET"
+    )
+    report = check_environment(settings)
+    assert report.ok
+    assert any("dashboard enabled" in note for note in report.notes)
+    assert "SECRET" not in str(report)
+
+
+def test_env_check_reports_unwritable_paths(tmp_path) -> None:
+    blocked = tmp_path / "readonly"
+    blocked.mkdir()
+    blocked.chmod(0o555)
+    settings = Settings(
+        realtime_voice_api_key="k",
+        openai_webhook_secret="s",
+        call_report_path=blocked / "reports" / "calls.jsonl",
+    )
+    report = check_environment(settings)
+    assert not report.ok
+    assert any("CALL_REPORT_PATH" in problem for problem in report.problems)
+
+    writable = tmp_path / "data"
+    settings = Settings(
+        realtime_voice_api_key="k",
+        openai_webhook_secret="s",
+        call_report_path=writable / "reports" / "calls.jsonl",
+        work_calendar_path=writable / "queue.jsonl",
+    )
+    report = check_environment(settings)
+    assert report.ok
+    assert any("WORK_CALENDAR_PATH writes to" in note for note in report.notes)
+
+
+def test_env_check_reports_missing_tenants_file(tmp_path) -> None:
+    settings = Settings(
+        realtime_voice_api_key="k",
+        openai_webhook_secret="s",
+        tenants_file=tmp_path / "tenants.json",
+    )
+    report = check_environment(settings)
+    assert not report.ok
+    assert any("TENANTS_FILE" in problem for problem in report.problems)
+
+
+async def test_env_flag_prints_plain_report(capsys) -> None:
+    assert await run(env=True) == 1
+    output = capsys.readouterr().out
+    assert "Environment check: NOT READY" in output
+    assert "FIX: REALTIME_VOICE_API_KEY" in output
 
 
 async def test_preflight_cli_exits_nonzero_for_missing_configuration(capsys) -> None:
