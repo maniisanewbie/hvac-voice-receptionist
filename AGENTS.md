@@ -123,7 +123,8 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   including on lifespan failure.
   Serves `app/static/index.html` at `GET /` only in single-tenant mode (file
   mode disables the browser channel); with `WEBHOOK_ONLY` only OpenAI
-  webhook routes are registered (no index, `/ws/voice`, health, or API docs).
+  webhook routes and the token-gated `GET /owner` dashboard are registered
+  (no index, `/ws/voice`, health, or API docs).
 
 - **`app/core/config.py`** — `Settings` (pydantic-settings, `.env` file,
   `extra="ignore"`). Blank env values fall back to field defaults;
@@ -149,7 +150,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `BUSINESS_SERVICE_AREA`, `BUSINESS_HOURS`, `BUSINESS_TIMEZONE`,
   `CALL_REPORT_PATH` (JSONL call-report sink; platform fallback for
   per-tenant `reporting`), `WORK_CALENDAR_PATH` (JSONL pending-appointment
-  queue; platform fallback for per-tenant `calendar`). Both timeout
+  queue; platform fallback for per-tenant `calendar`), `OWNER_DASHBOARD_TOKEN`
+  (shared read-only token for `GET /owner`; unset disables the page with
+  404), `CALL_LOG_PATH` (JSONL ended-call log the dashboard reads; default
+  `reports/call_log.jsonl`, contains caller PII). Both timeout
   settings reject negative and non-finite values; zero still disables them.
   Reporting and the work calendar are opt-in: unconfigured means reports do
   not fire and appointment requests stay in the intake.
@@ -252,8 +256,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   a submitted appointment request), `CallReporter`
   protocol, `JsonlCallReporter` (appends one JSON line per call),
   `NoCallReporter`, `reporter_for` (tenant `reporting` block else
-  `CALL_REPORT_PATH` else no-op), `report_call` (builds and dispatches the
-  report; sink failures are logged, never raised). Reporting is opt-in and
+  `CALL_REPORT_PATH` else no-op), `report_call` (builds the report, appends
+  it to the `CALL_LOG_PATH` JSONL call log for the owner dashboard, and
+  dispatches to the reporter; sink failures are logged, never raised).
+  Reporting is opt-in and
   off until configured, so test calls produce no reports.
 
 - **`app/scheduling/`** — `calendar.py`: `PendingAppointmentRequest` (the
@@ -407,6 +413,27 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `invalid_signature` (also used for an unknown path tenant so ids cannot be
   enumerated), `malformed`, `not_configured`, `shutting_down`).
 
+- **`app/api/routes/dashboard.py`** — the read-only owner dashboard (S3):
+  a token-gated, server-rendered HTML page with, per tenant section,
+  pending appointment requests (read from `WORK_CALENDAR_PATH`) and recent
+  calls (read from `CALL_LOG_PATH`), each with its intake summary and
+  `missing_for_booking`. Enabled only when `OWNER_DASHBOARD_TOKEN` is set.
+  Browsers sign in at `POST /owner/login` (urlencoded form field `token`,
+  parsed with stdlib `parse_qsl` — `request.form()` would require the
+  uninstalled python-multipart); a match sets an HttpOnly + Secure +
+  SameSite=Strict `owner_token` cookie and 303-redirects to `GET /owner`.
+  `GET /owner` authenticates via that cookie or `Authorization: Bearer`,
+  both checked with `hmac.compare_digest`; tokens never appear in URLs.
+  Unauthenticated -> 403, failed login -> generic 403, token unset -> 404.
+  `GET /owner/login` renders the minimal form. No mutation routes on
+  `/owner` — staff confirm appointments out of band. The router is mounted
+  in every mode including `WEBHOOK_ONLY` because it 404s on its own until
+  configured. Records render grouped under their `tenant_id` (records with
+  none land in a `(no tenant)` section); all caller-captured strings are
+  HTML-escaped via `html.escape`. Malformed JSONL lines are skipped and
+  counted on the page; the page works after a restart since it reads
+  files, not memory.
+
 - **`app/api/websocket/voice.py`** — `WS /ws/voice` browser channel
   (registered only in single-tenant mode; file mode does not expose it).
   `?tenant=<id>` selects the tenant (default otherwise; unknown/disabled ->
@@ -454,7 +481,10 @@ dedupe, admission, end reasons, transfer fallback, shutdown, bounded
 reattach retry, in-flight delegation replay, min-viable-cap rejection,
 wrap-up instruction timing/disable, scripted full/incomplete calls driving
 the report's `missing_for_booking` and `appointment_calendar_ref`),
-`test_webhooks_route` (HTTP surface, streaming 413 limit), `test_preflight`
+`test_webhooks_route` (HTTP surface, streaming 413 limit), `test_dashboard`
+(token gate: disabled 404, missing/query-token 403, cookie + Bearer 200,
+login redirect/cookie/wrong-token, tenant scoping, XSS escaping, corrupt
+lines, GET-only `/owner`), `test_preflight`
 (configuration checks and live-probe audio pumping), `test_reporting`
 (JSONL call report contents, opt-in no-op, sink-failure logging, tenant
 resolution), `test_scheduling` (local work-calendar queue,
@@ -506,7 +536,9 @@ sideband factory failure/retry, active-call dedupe beyond TTL, readiness,
   `WORK_CALENDAR_PATH`, or per-tenant `reporting`/`calendar` blocks).
 - Outbound calls, DTMF handling, audio recording/playback on phone calls.
 - Admin UI/API for tenants; DB-backed `TenantRegistry` (in-memory only; file
-  mode hot-reloads from `TENANTS_FILE` instead).
+  mode hot-reloads from `TENANTS_FILE` instead). The `GET /owner` dashboard
+  is read-only and platform-scoped (it reads `CALL_LOG_PATH` and
+  `WORK_CALENDAR_PATH`, not per-tenant `reporting`/`calendar` paths).
 - Authentication for the browser channel (`?tenant=` is unauthenticated;
   the channel is disabled in file mode).
 - Shared dedupe/concurrency store for multi-instance deployments: webhook
