@@ -101,6 +101,7 @@ certify those external parts.
 | `PHONE_MAX_CALL_SECONDS` | Hard cap per phone call (default 1800, 0 disables). |
 | `PHONE_WRAP_UP_SECONDS` | In the last window before the call cap, the assistant gets one wrap-up instruction to recap and say goodbye (default 45, 0 disables). The cap is never extended. |
 | `PHONE_MAX_CONCURRENT_CALLS` | Platform-wide cap on concurrent phone calls across all tenants (default 0 = unlimited). |
+| `PHONE_MIN_VIABLE_CALL_SECONDS` | A configured call cap below this floor is rejected SIP 486 before accept (default 20). |
 | `CALL_REPORT_PATH` | Append one JSON line per finished call (intake + outcome) to this file. Contains caller PII; unset disables reporting. |
 | `WORK_CALENDAR_PATH` | Local JSONL queue for pending appointment requests (the stand-in work calendar). |
 | `OWNER_DASHBOARD_TOKEN` | Shared read-only token for `GET /owner`. Unset disables the page entirely (404). |
@@ -211,6 +212,12 @@ token unset the routes return 404. The page reads the ended-call log at
 end) and the appointment queue at `WORK_CALENDAR_PATH`, so history
 survives restarts. Both files contain caller PII — protect the token and
 keep the files private.
+
+## Deploying
+
+For the Docker image, the `.env` contract, going live (tunnel, Telnyx FQDN
+connection, OpenAI webhook), cap knobs, and day-2 ops (volumes, logs, key
+rotation), follow [`RUNBOOK.md`](RUNBOOK.md).
 
 ## Testing a deployment
 
