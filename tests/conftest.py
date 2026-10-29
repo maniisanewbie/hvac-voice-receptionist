@@ -1,4 +1,6 @@
 import os
+import tempfile
+from pathlib import Path
 
 # Process env takes precedence over `.env`, and blank values resolve to defaults,
 # so tests never pick up a developer's real credentials or hit the network.
@@ -24,5 +26,10 @@ for _name in (
     "TENANTS_RELOAD_INTERVAL_SECONDS",
     "CALL_REPORT_PATH",
     "WORK_CALENDAR_PATH",
+    "OWNER_DASHBOARD_TOKEN",
 ):
     os.environ[_name] = ""
+
+# The call log defaults to a repo-relative path; point it at a throwaway file so
+# tests that end calls don't leave artifacts in the working tree.
+os.environ["CALL_LOG_PATH"] = str(Path(tempfile.gettempdir()) / "hvac-test-call-log.jsonl")
