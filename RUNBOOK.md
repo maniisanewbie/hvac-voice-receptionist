@@ -174,7 +174,9 @@ involved, it's a plain signed HTTP POST.
 - Only `https://` URLs on public hosts are allowed (loopback, private
   ranges, `localhost`/`.local`/`.internal` are refused).
   `REPORT_WEBHOOK_ALLOW_INSECURE_TARGETS=true` lifts that — for local
-  testing only.
+  testing only. Live sends resolve the host once and connect to the
+  validated IP with SNI/Host preserved (DNS pinning), so DNS rebinding
+  cannot redirect a validated host inward.
 - One attempt plus one retry on network errors and 5xx, then it gives
   up quietly — a dead endpoint never breaks a call.
 - Per-tenant `reporting` blocks in `tenants.json` take precedence over
