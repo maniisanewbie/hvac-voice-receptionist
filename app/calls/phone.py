@@ -40,6 +40,7 @@ from app.telephony.openai_sip import (
 from app.telephony.sip import called_number, caller_number
 from app.tenants.models import Tenant, openai_webhook_secret_for
 from app.tenants.registry import TenantRegistry
+from app.voice.openai_live import build_greeting
 from app.voice.session import (
     SessionEvent,
     SteerableVoiceSession,
@@ -137,6 +138,10 @@ class _RunningCall:
         # Sideband attachment replays recent events. Preserve dedupe across
         # reconnects so an already-started tool action cannot run a second time.
         self.seen_delegations: deque[str] = deque(maxlen=MAX_SEEN_DELEGATIONS)
+        # The greeting nudge fires once per call, on the first `session.started`.
+        # Sideband reattachment replays recent events, so this guard must live
+        # here (per call), not on the voice session (per attachment).
+        self.greeting_sent = False
 
 
 class PhoneCallService:
@@ -462,6 +467,19 @@ class PhoneCallService:
             # https://developers.openai.com/api/docs/guides/live-conversations
             if isinstance(event, UsageEvent):
                 billed = event.seconds
+            elif isinstance(event, SessionEvent) and event.kind == "started":
+                if not running.greeting_sent:
+                    try:
+                        await voice.send_greeting(
+                            build_greeting(deps.business),
+                            event_id=f"greeting_{running.session_id}",
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Greeting nudge failed for %s", running.session_id
+                        )
+                    else:
+                        running.greeting_sent = True
             elif isinstance(event, SessionEvent) and event.kind == "ended":
                 if event.detail == "idle_timeout":
                     idle_ended = True
