@@ -1,0 +1,170 @@
+# RUNBOOK — deploy the HVAC voice receptionist
+
+Written for the shop owner's technical friend. This guide gets the app
+running in Docker and connects a real phone number to it. No code changes
+needed; everything is environment variables and portal settings.
+
+## What you need first
+
+- **Docker** on a machine that can stay on (a small VPS or a box in the
+  office). Any recent version works.
+- **A Telnyx number** with SIP trunking enabled for the business.
+- **An OpenAI project API key** (`sk-proj-...`) with GPT-Live SIP access —
+  the key, the webhook, and the SIP trunk must all live in the *same*
+  OpenAI project or calls fail with `session_id_not_found`.
+- A **public HTTPS URL** for the app (see "Going live" — a tunnel is fine
+  for a pilot).
+
+## Get the code and configure it
+
+```bash
+git clone <repo-url> hvac && cd hvac
+cp .env.example .env
+```
+
+Open `.env` and fill in:
+
+- `REALTIME_VOICE_API_KEY` — the OpenAI project key. **Required.**
+- `OPENAI_WEBHOOK_SECRET` — created in "Going live" step 3; leave blank
+  until then and phone calls will be rejected (which is what you want
+  until the webhook exists).
+- `BUSINESS_NAME`, `BUSINESS_SERVICE_AREA`, `BUSINESS_HOURS`,
+  `BUSINESS_TIMEZONE` — what the receptionist tells callers.
+- `BUSINESS_TRANSFER_TARGET_URI` — where "let me get a human" calls go,
+  e.g. `tel:+15551234567`. Optional but recommended.
+- `OWNER_DASHBOARD_TOKEN` — any long random string
+  (`openssl rand -hex 24`). Enables the owner's `/owner` page.
+- `WEBHOOK_ONLY=true` — recommended once live; it turns off the browser
+  page and health routes so only the webhooks and `/owner` are exposed.
+
+Every setting and its default is documented in `.env.example`; blanks keep
+the defaults.
+
+## Build and run
+
+```bash
+docker build -t hvac-receptionist .
+docker run -d --name hvac --env-file .env -p 8000:8000 \
+  -v hvac-data:/app/reports hvac-receptionist
+```
+
+Check that it came up:
+
+```bash
+curl http://localhost:8000/health          # {"status":"ok"}
+docker logs hvac --tail 50
+```
+
+(`GET /health` is not registered when `WEBHOOK_ONLY=true` — check the logs
+instead, or leave it off until the phone path works.)
+
+Before going live, run the environment check inside the container — it
+prints a plain-language list of what's missing or unwritable and exits
+nonzero until it's clean:
+
+```bash
+docker run --rm --env-file .env hvac-receptionist python -m app.preflight --env
+```
+
+For a deeper check (OpenAI key auth, a billable voice probe) run the
+fuller preflight — see `README.md` ("Check readiness"):
+
+```bash
+docker run --rm --env-file .env hvac-receptionist python -m app.preflight --auth
+```
+
+## Going live
+
+1. **Public URL.** The OpenAI webhook must reach the app over HTTPS.
+   For a pilot, a tunnel is fine:
+
+   ```bash
+   cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000
+   ```
+
+   The URL changes on every tunnel restart — update the OpenAI webhook
+   each time. (A looping `Unauthorized: Tunnel not found` in the logs
+   means the quick tunnel expired; restart it.)
+
+2. **Telnyx portal** (per the Telnyx GPT-Live guide linked in `README.md`):
+
+   - Create an **FQDN SIP connection**: FQDN `sip.api.openai.com`, port
+     `5061`, DNS record type **A**, transport **TLS**, **SRTP Mandatory**,
+     codecs **Opus, PCMU, PCMA**.
+   - Assign the business number to that connection and set the number's
+     **Translated Number** to the OpenAI project id (`proj_...`).
+
+   Call audio goes straight from Telnyx to OpenAI; this server only
+   receives webhooks and steers the call.
+
+3. **OpenAI dashboard**: create a webhook endpoint subscribed to
+   `live.transport.incoming`, pointing at `https://<your-host>/webhooks/openai`.
+   Copy its signing secret into `.env` as `OPENAI_WEBHOOK_SECRET` and
+   restart the container (`docker restart hvac`).
+
+4. **Test call.** Dial the number. Expected: the assistant answers, says
+   it's a virtual assistant, asks one question at a time. Watch
+   `docker logs hvac -f`. `TEST_CALL.md` has the detailed checklist and
+   symptom table.
+
+## Knobs worth knowing
+
+- `PHONE_MAX_CALL_SECONDS` (default 1800): hard cap — the call is hung up
+  at the cap, never extended.
+- `PHONE_WRAP_UP_SECONDS` (default 45): in the last N seconds before the
+  cap the assistant gets one wrap-up instruction so it can recap and say
+  goodbye instead of being cut off mid-sentence. `0` disables.
+- `PHONE_MIN_VIABLE_CALL_SECONDS` (default 20): if you set a cap below
+  this floor, calls are rejected with SIP 486 *before* OpenAI accepts
+  them, rather than being answered and immediately cut off.
+- `PHONE_MAX_CONCURRENT_CALLS` (default 0 = unlimited): platform-wide
+  concurrent-call ceiling; extra calls get a busy rejection.
+- `OWNER_DASHBOARD_TOKEN`: enables `GET /owner`. On their phone the owner
+  opens `https://<your-host>/owner/login`, pastes the token, and gets a
+  read-only page of pending appointment requests and recent calls. The
+  token never appears in the URL; unset, the page is a 404.
+
+## Ops
+
+- **Where the data lives.** All runtime state is JSONL files under
+  `reports/` inside the container (mount `-v hvac-data:/app/reports` so it
+  survives restarts):
+  - `reports/call_log.jsonl` (`CALL_LOG_PATH`) — one line per ended call;
+    feeds the dashboard.
+  - `CALL_REPORT_PATH` / `WORK_CALENDAR_PATH` — per-call reports and the
+    pending-appointment queue; opt-in, both contain caller PII.
+- **Reading them:** `docker exec hvac tail -f reports/call_log.jsonl`, or
+  `docker cp hvac:/app/reports .` to pull them out. Each line is one JSON
+  object — pipe through `jq` if you have it.
+- **Logs:** `docker logs hvac -f`. Logs never contain keys, audio, or
+  caller PII.
+- **Restarting hangs up live calls** — restart during quiet hours.
+- **Rotating keys:** edit `.env` (new `REALTIME_VOICE_API_KEY`,
+  `OPENAI_WEBHOOK_SECRET`, or `OWNER_DASHBOARD_TOKEN`), then
+  `docker restart hvac`. Webhook secrets must match the OpenAI webhook
+  endpoint; rotate them together.
+- **Updates:** `git pull && docker build -t hvac-receptionist . &&
+  docker rm -f hvac` and re-run the `docker run` command above.
+
+## Housekeeping
+
+- The repo currently carries a stray duplicate file at
+  `app/api/routes/app/api/routes/dashboard.py`. Nothing imports it and it
+  is dead weight; deleting it is deferred by owner policy — it's safe to
+  remove in a later cleanup commit.
+
+## Known pilot limits
+
+- **Single instance only.** Webhook dedupe, concurrency caps, and the
+  sideband reattach state are in-memory; run exactly one container.
+- **Restart loses in-flight calls and unsaved state** (see Ops). The
+  dashboard and appointment queue survive because they are read back
+  from the JSONL files.
+- **Greeting audibility is verified only in the fake-transport test
+  suite**, not yet captured on a live call — listen for "the virtual
+  assistant" on your first real call.
+- **Appointments are requests, never bookings.** Staff confirm each
+  pending request with the caller out of band.
+- While a dropped sideband is being re-attached (up to ~3 s), call events
+  can arrive late; the bounded retry then falls back to transfer/hang-up
+  rather than leaving a dead call.
