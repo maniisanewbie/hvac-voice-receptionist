@@ -63,7 +63,10 @@ SIP_NOT_FOUND = 404
 SIP_TEMPORARILY_UNAVAILABLE = 480
 SIP_BUSY_HERE = 486
 
-SIDEBAND_REATTACH_ATTEMPTS = 1
+SIDEBAND_REATTACH_ATTEMPTS = 2
+# Backoff before each reattach attempt. The wait races the call's stop event,
+# so shutdown lands promptly; a remote hang-up is learned on the new socket.
+REATTACH_BACKOFF_SECONDS = (1.0, 2.0)
 REATTACH_INSTRUCTION = (
     "There was a brief connection problem on our side. If the caller was waiting "
     "for an answer, apologize briefly and ask them to repeat their last request."
@@ -138,6 +141,10 @@ class _RunningCall:
         # Sideband attachment replays recent events. Preserve dedupe across
         # reconnects so an already-started tool action cannot run a second time.
         self.seen_delegations: deque[str] = deque(maxlen=MAX_SEEN_DELEGATIONS)
+        # Delegations running when the socket dropped, id -> captured caller
+        # request. The next bridge replays them so an interrupted question is
+        # still answered instead of being deduped away.
+        self.in_flight_delegations: dict[str, str | None] = {}
         # The greeting nudge fires once per call, on the first `session.started`.
         # Sideband reattachment replays recent events, so this guard must live
         # here (per call), not on the voice session (per attachment).
@@ -297,6 +304,22 @@ class PhoneCallService:
         if not resolved.enabled:
             self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
             return True
+        max_seconds = self._settings.phone_max_call_seconds
+        min_viable = self._settings.phone_min_viable_call_seconds
+        if max_seconds and max_seconds < min_viable:
+            # Accept + attach latency can consume a cap this small before the
+            # greeting. Reject while the call is still free — no session
+            # starts and no billing accrues — rather than picking up and
+            # immediately hanging up. The configured cap is never extended.
+            logger.warning(
+                "Rejecting call %s: phone_max_call_seconds (%.1fs) is below "
+                "phone_min_viable_call_seconds (%.1fs)",
+                call.session_id,
+                max_seconds,
+                min_viable,
+            )
+            self._track(self._reject(resolved, call.session_id, SIP_BUSY_HERE))
+            return True
         cap = self._settings.phone_max_concurrent_calls
         if cap and self.active_calls() >= cap:
             self._track(self._reject(resolved, call.session_id, SIP_BUSY_HERE))
@@ -413,13 +436,25 @@ class PhoneCallService:
 
             logger.info("Phone conversation ready: tenant=%s session=%s", tenant.id, session_id)
             end_reason, billed_seconds = await self._run_bridge(running, voice, deps)
-            for _ in range(SIDEBAND_REATTACH_ATTEMPTS):
+            for attempt in range(SIDEBAND_REATTACH_ATTEMPTS):
                 if end_reason != "sideband_lost" or running.stop.is_set():
                     break
                 # The SIP call lives on at OpenAI; a dropped sideband can attach
                 # again to the running session (server-controls guide). History
                 # and intake live in `deps`, so the conversation continues.
-                logger.warning("Sideband lost for %s; re-attaching", session_id)
+                logger.warning(
+                    "Sideband lost for %s; re-attaching (attempt %s/%s)",
+                    session_id,
+                    attempt + 1,
+                    SIDEBAND_REATTACH_ATTEMPTS,
+                )
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        running.stop.wait(), REATTACH_BACKOFF_SECONDS[attempt]
+                    )
+                if running.stop.is_set():
+                    end_reason = "shutdown"
+                    break
                 with contextlib.suppress(Exception):
                     await voice.close()
                 try:
@@ -430,7 +465,7 @@ class PhoneCallService:
                     logger.error(
                         "Sideband re-attach failed for %s: %s", session_id, type(exc).__name__
                     )
-                    break
+                    continue
                 logger.info("Sideband re-attached for %s", session_id)
                 end_reason, reattached_billed = await self._run_bridge(running, voice, deps)
                 billed_seconds = max(billed_seconds, reattached_billed)
@@ -491,7 +526,11 @@ class PhoneCallService:
             deps,
             idle_timeout_seconds=self._settings.realtime_voice_idle_timeout_seconds,
             seen_delegations=running.seen_delegations,
+            in_flight_delegations=running.in_flight_delegations,
         )
+        # On a reattach this re-issues delegations whose turn was cut off by
+        # the dropped socket; on the first attachment the dict is empty.
+        bridge.replay_delegations()
         bridge_task = asyncio.create_task(bridge.run(emit))
         stop_task = asyncio.create_task(running.stop.wait())
         try:
@@ -573,7 +612,9 @@ class PhoneCallService:
                 await control.aclose()
             if (
                 not running.remote_ended
-                and end_reason not in ("not_owner", "accept_failed")
+                # _fallback already transferred or hung up on these two paths.
+                and end_reason
+                not in ("not_owner", "accept_failed", "attach_failed", "sideband_lost")
                 and control.transfer_state not in ("requested", "unknown")
             ):
                 await control.hang_up()
