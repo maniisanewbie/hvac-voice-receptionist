@@ -61,6 +61,7 @@ class VoiceAgentBridge:
         idle_timeout_seconds: float = 0.0,
         hold_after_seconds: float = HOLD_AFTER_SECONDS,
         seen_delegations: deque[str] | None = None,
+        in_flight_delegations: dict[str, str | None] | None = None,
         on_turn_complete: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._voice = voice
@@ -78,6 +79,12 @@ class VoiceAgentBridge:
         self._seen_delegations = (
             seen_delegations if seen_delegations is not None else deque(maxlen=MAX_SEEN_DELEGATIONS)
         )
+        # Delegations currently being worked, id -> captured caller request
+        # (None until the transcript snapshot is taken). Shared across
+        # reattachments like `_seen_delegations`: a bridge that dies mid-turn
+        # leaves the entry so the next bridge can replay it instead of
+        # silently dropping the caller's question.
+        self._in_flight = in_flight_delegations if in_flight_delegations is not None else {}
         self._delivery_failed = asyncio.Event()
 
     def _record_transcript(self, event: TranscriptEvent) -> None:
@@ -165,15 +172,25 @@ class VoiceAgentBridge:
         # Serialize transcript snapshots as well as model runs. Otherwise two
         # overlapping delegations race to consume the same caller fragments.
         async with self._turn_lock:
-            await self._run_turn(delegation_id)
+            try:
+                await self._run_turn(delegation_id)
+            except asyncio.CancelledError:
+                # The socket dropped mid-turn: leave the entry in `_in_flight`
+                # so the next bridge can replay it instead of deduping it away.
+                raise
+            self._in_flight.pop(delegation_id, None)
+            self._seen_delegations.append(delegation_id)
 
     async def _run_turn(self, delegation_id: str) -> None:
-        await self._wait_for_transcript_settle()
-        if not self._has_user_speech():
-            self._transcript.clear()
-            await self._respond(EMPTY_REQUEST_FALLBACK, delegation_id)
-            return
-        request = self._snapshot_transcript()
+        request = self._in_flight.get(delegation_id)
+        if request is None:
+            await self._wait_for_transcript_settle()
+            if not self._has_user_speech():
+                self._transcript.clear()
+                await self._respond(EMPTY_REQUEST_FALLBACK, delegation_id)
+                return
+            request = self._snapshot_transcript()
+            self._in_flight[delegation_id] = request
         started = time.monotonic()
         sending = asyncio.Event()
         hold = asyncio.create_task(self._send_hold(delegation_id, sending))
@@ -210,11 +227,14 @@ class VoiceAgentBridge:
             if isinstance(event, TranscriptEvent):
                 self._record_transcript(event)
             elif isinstance(event, DelegationRequestEvent):
-                if event.delegation_id in self._seen_delegations:
+                if (
+                    event.delegation_id in self._seen_delegations
+                    or event.delegation_id in self._in_flight
+                ):
                     continue
                 if len(self._tasks) >= MAX_PENDING_DELEGATIONS:
                     raise VoiceSessionError("Too many pending voice requests.")
-                self._seen_delegations.append(event.delegation_id)
+                self._in_flight[event.delegation_id] = None
                 self._last_activity_at = time.monotonic()
                 task = asyncio.create_task(self._handle_delegation(event.delegation_id))
                 self._tasks.add(task)
@@ -235,6 +255,20 @@ class VoiceAgentBridge:
                 self._last_activity_at = time.monotonic()
             elif time.monotonic() - self._last_activity_at >= self._idle_timeout_seconds:
                 return
+
+    def replay_delegations(self) -> None:
+        """Re-run delegations left in flight by a previous bridge.
+
+        Used after a sideband reattach: the replayed `delegation.created`
+        events are deduped (the ids are in `_in_flight`), so the stored
+        caller request is re-issued to the agent on the new attachment.
+        """
+        for delegation_id in list(self._in_flight):
+            if len(self._tasks) >= MAX_PENDING_DELEGATIONS:
+                break
+            task = asyncio.create_task(self._handle_delegation(delegation_id))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
 
     async def run(self, emit: Callable[[VoiceEvent], Awaitable[None]]) -> None:
         """Process voice events until the session ends or goes idle.
