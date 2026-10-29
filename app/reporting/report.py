@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel
 
-from app.agent.intake import CallIntake
+from app.agent.intake import CallIntake, IntakeField
 from app.core.jsonl import append_jsonl
 from app.telephony.call import CallChannel
 from app.tenants.models import ReportingConfig, Tenant
@@ -42,6 +42,10 @@ class CallReport(BaseModel):
     billed_seconds: float | None
     ended_at: datetime
     intake: CallIntake
+    # Required-for-booking fields still empty at call end; [] means complete.
+    missing_for_booking: list[IntakeField]
+    # Work-calendar reference of the submitted appointment request, if any.
+    appointment_calendar_ref: str | None
 
 
 class CallReporter(Protocol):
@@ -97,6 +101,7 @@ async def report_call(
 ) -> None:
     """Dispatch the finished call's report; sink failures are logged, never raised."""
     call = deps.call
+    appointment = deps.intake.appointment
     report = CallReport(
         call_id=call.call_id,
         channel=call.channel,
@@ -108,6 +113,8 @@ async def report_call(
         billed_seconds=billed_seconds,
         ended_at=datetime.now(UTC),
         intake=deps.intake,
+        missing_for_booking=deps.intake.missing_for_booking(),
+        appointment_calendar_ref=appointment.calendar_ref if appointment else None,
     )
     try:
         await deps.reporter.report(report)
