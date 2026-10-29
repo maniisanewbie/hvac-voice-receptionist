@@ -116,6 +116,15 @@ async def report_call(
         missing_for_booking=deps.intake.missing_for_booking(),
         appointment_calendar_ref=appointment.calendar_ref if appointment else None,
     )
+    # The call log is the dashboard's always-on history; it is independent of
+    # the opt-in report sinks and survives restarts like they do.
+    if deps.settings.call_log_path is not None:
+        try:
+            await asyncio.to_thread(
+                append_jsonl, deps.settings.call_log_path, report.model_dump_json()
+            )
+        except Exception as exc:
+            logger.warning("Call log append failed (%s)", type(exc).__name__)
     try:
         await deps.reporter.report(report)
     except Exception as exc:
