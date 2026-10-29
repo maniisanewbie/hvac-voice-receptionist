@@ -35,6 +35,7 @@ class FakeVoice:
         self.queue: asyncio.Queue[VoiceEvent | None] = asyncio.Queue()
         self.responses: list[tuple[str, str]] = []
         self.instructions: list[str] = []
+        self.greetings: list[tuple[str, str]] = []
         self.closed = False
         self.started = False
         self.start_error: Exception | None = None
@@ -49,6 +50,9 @@ class FakeVoice:
 
     async def send_instruction(self, text: str) -> None:
         self.instructions.append(text)
+
+    async def send_greeting(self, text: str, *, event_id: str) -> None:
+        self.greetings.append((text, event_id))
 
     async def events(self):
         while True:
@@ -240,6 +244,31 @@ async def test_happy_path_remote_end() -> None:
     joined = "\n".join(instructions)
     assert "default HVAC" in joined
     assert "Caller ID (unverified): +15555550123" in joined
+
+
+async def test_greeting_nudge_sent_once_after_session_started() -> None:
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    body = incoming_payload("live_greet")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_greet"]
+    assert voice.started
+
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+    # Sideband reattachment replays recent events: the greeting must not repeat.
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert len(voice.greetings) == 1
+    text, event_id = voice.greetings[0]
+    assert event_id == "greeting_live_greet"
+    assert "thank you for calling default HVAC" in text
+
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_greet")
 
 
 async def test_duplicate_webhook_sequential_and_concurrent() -> None:
