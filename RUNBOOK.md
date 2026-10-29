@@ -132,7 +132,17 @@ docker run --rm --env-file .env hvac-receptionist python -m app.preflight --auth
   - `reports/call_log.jsonl` (`CALL_LOG_PATH`) — one line per ended call;
     feeds the dashboard.
   - `CALL_REPORT_PATH` / `WORK_CALENDAR_PATH` — per-call reports and the
-    pending-appointment queue; opt-in, both contain caller PII.
+    pending-appointment queue; opt-in, both contain caller PII. If you
+    enable them, these two paths **MUST be set under `/app/reports`**
+    (e.g. `CALL_REPORT_PATH=/app/reports/call_reports.jsonl`,
+    `WORK_CALENDAR_PATH=/app/reports/work_calendar.jsonl`) so the files
+    land in the `hvac-data` volume. Any other path is container-local and
+    the data is lost on `docker rm` / recreation.
+- **Tenants file in Docker.** `tenants.json` is dockerignored — it does
+  not get baked into the image. To use multi-tenant mode, bind-mount it
+  and point `TENANTS_FILE` at the mount, e.g. add
+  `-v $PWD/tenants.json:/app/tenants.json:ro` to `docker run` and set
+  `TENANTS_FILE=/app/tenants.json` in `.env`.
 - **Reading them:** `docker exec hvac tail -f reports/call_log.jsonl`, or
   `docker cp hvac:/app/reports .` to pull them out. Each line is one JSON
   object — pipe through `jq` if you have it.
@@ -145,6 +155,30 @@ docker run --rm --env-file .env hvac-receptionist python -m app.preflight --auth
   endpoint; rotate them together.
 - **Updates:** `git pull && docker build -t hvac-receptionist . &&
   docker rm -f hvac` and re-run the `docker run` command above.
+
+### Sending call reports to your own endpoint
+
+Besides (or instead of) the JSONL report file, the app can POST each
+finished call report as JSON to an HTTPS endpoint you run — no vendor is
+involved, it's a plain signed HTTP POST.
+
+- Set `REPORT_WEBHOOK_URL` to your endpoint. **Dry-run is on by
+  default** (`REPORT_WEBHOOK_DRY_RUN=true`): the app logs the would-be
+  POST (target, size, whether a signature is attached) and sends nothing.
+  Use this to check the wiring first.
+- To go live, set `REPORT_WEBHOOK_DRY_RUN=false` **and**
+  `REPORT_WEBHOOK_SECRET` — live sends are refused without a secret.
+  Every request carries `X-Report-Signature: sha256=<hex>`, an
+  HMAC-SHA256 of the raw request body; verify it on your side with the
+  same secret before trusting the payload.
+- Only `https://` URLs on public hosts are allowed (loopback, private
+  ranges, `localhost`/`.local`/`.internal` are refused).
+  `REPORT_WEBHOOK_ALLOW_INSECURE_TARGETS=true` lifts that — for local
+  testing only.
+- One attempt plus one retry on network errors and 5xx, then it gives
+  up quietly — a dead endpoint never breaks a call.
+- Per-tenant `reporting` blocks in `tenants.json` take precedence over
+  this platform setting.
 
 ## Housekeeping
 
