@@ -38,7 +38,9 @@ class Settings(BaseSettings):
     end after `phone_max_call_seconds` (0 disables). A configured cap below
     `phone_min_viable_call_seconds` cannot survive accept+attach latency, so
     such calls are rejected with SIP 486 at admission instead of being picked
-    up and immediately cut off; the cap itself is never extended.
+    up and immediately cut off; the cap itself is never extended. In the last
+    `phone_wrap_up_seconds` before that cap the call gets one wrap-up
+    instruction so the assistant can recap and say goodbye (0 disables).
 
     `business_*` fields describe the HVAC company the receptionist answers for
     in single-tenant mode. `tenants_file` switches to multi-tenant mode.
@@ -70,6 +72,7 @@ class Settings(BaseSettings):
     phone_max_call_seconds: float = Field(default=1800.0, ge=0, allow_inf_nan=False)
     phone_min_viable_call_seconds: float = Field(default=20.0, ge=0, allow_inf_nan=False)
     phone_max_concurrent_calls: int = Field(default=0, ge=0)
+    phone_wrap_up_seconds: float = Field(default=45.0, ge=0, allow_inf_nan=False)
 
     business_name: str = DEFAULT_BUSINESS_NAME
     business_assistant_name: str = DEFAULT_ASSISTANT_NAME
