@@ -30,3 +30,4 @@ select = ["E", "F", "I", "UP", "B", "RUF"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+pythonpath = ["."]
