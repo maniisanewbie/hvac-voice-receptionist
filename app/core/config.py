@@ -35,7 +35,10 @@ class Settings(BaseSettings):
     GPT-Live bills for the whole session duration, not just speech, so voice
     sessions end after `realtime_voice_idle_timeout_seconds` without
     conversation activity (0 disables the timeout); phone calls additionally
-    end after `phone_max_call_seconds` (0 disables).
+    end after `phone_max_call_seconds` (0 disables). A configured cap below
+    `phone_min_viable_call_seconds` cannot survive accept+attach latency, so
+    such calls are rejected with SIP 486 at admission instead of being picked
+    up and immediately cut off; the cap itself is never extended.
 
     `business_*` fields describe the HVAC company the receptionist answers for
     in single-tenant mode. `tenants_file` switches to multi-tenant mode.
@@ -65,6 +68,7 @@ class Settings(BaseSettings):
     webhook_only: bool = False
     business_transfer_target_uri: str | None = None
     phone_max_call_seconds: float = Field(default=1800.0, ge=0, allow_inf_nan=False)
+    phone_min_viable_call_seconds: float = Field(default=20.0, ge=0, allow_inf_nan=False)
     phone_max_concurrent_calls: int = Field(default=0, ge=0)
 
     business_name: str = DEFAULT_BUSINESS_NAME
