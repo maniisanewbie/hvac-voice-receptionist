@@ -3,7 +3,12 @@ import json
 import logging
 
 from openai import APIStatusError
-from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.messages import (
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from app.agent.agent import create_agent
@@ -14,6 +19,7 @@ from app.calls.phone import (
     SIP_NOT_FOUND,
     SIP_TEMPORARILY_UNAVAILABLE,
     TRANSFER_FAILED_INSTRUCTION,
+    WRAP_UP_INSTRUCTION,
     PhoneCallService,
 )
 from app.core.config import Settings
@@ -1042,4 +1048,201 @@ async def test_cap_above_floor_enforced_exactly_at_cap() -> None:
     control = provider.controls["live_floorcap"]
     assert control.hang_ups == 1
     assert control.transfer_calls == 0
+    await service.aclose()
+
+
+async def test_wrap_up_instruction_fires_once_before_cap() -> None:
+    """The wrap-up nudge lands inside the window; the cap still ends the call."""
+    cap = 0.4
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=cap,
+        phone_min_viable_call_seconds=0.0,
+        phone_wrap_up_seconds=0.1,
+    )
+    started = asyncio.get_running_loop().time()
+    body = incoming_payload("live_wrap")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_wrap"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.05)
+    assert voice.instructions == []  # the window has not opened yet
+
+    deadline = started + cap
+    while not voice.instructions:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+    assert voice.instructions == [WRAP_UP_INSTRUCTION]
+
+    await wait_call(service, "live_wrap")
+    elapsed = asyncio.get_running_loop().time() - started
+    assert elapsed >= cap  # the hard cap still wins; wrap-up never extends it
+    assert provider.controls["live_wrap"].hang_ups == 1
+    assert voice.instructions == [WRAP_UP_INSTRUCTION]  # still exactly once
+    await service.aclose()
+
+
+async def test_wrap_up_instruction_after_greeting_when_window_exceeds_cap() -> None:
+    """A window larger than the budget fires right after the greeting."""
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=0.3,
+        phone_min_viable_call_seconds=0.0,
+        phone_wrap_up_seconds=60.0,
+    )
+    body = incoming_payload("live_wide")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_wide"]
+    assert voice.instructions == []  # waiting on the greeting
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.05)
+    assert voice.instructions == [WRAP_UP_INSTRUCTION]
+    assert len(voice.greetings) == 1
+    await wait_call(service, "live_wide")
+    await service.aclose()
+
+
+async def test_wrap_up_disabled_when_zero() -> None:
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=0.1,
+        phone_min_viable_call_seconds=0.0,
+        phone_wrap_up_seconds=0,
+    )
+    body = incoming_payload("live_nowrap")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.03)
+    provider.voices["live_nowrap"].queue.put_nowait(SessionEvent(kind="started"))
+    await wait_call(service, "live_nowrap")
+
+    assert provider.voices["live_nowrap"].instructions == []
+    assert provider.controls["live_nowrap"].hang_ups == 1
+    await service.aclose()
+
+
+def _count_tool_returns(messages: list) -> int:
+    return sum(
+        isinstance(part, ToolReturnPart) for message in messages for part in message.parts
+    )
+
+
+async def test_full_call_reports_complete_intake_and_calendar_ref(tmp_path) -> None:
+    """A scripted booking call ends with a complete intake and a calendar ref."""
+    calendar_path = tmp_path / "calendar.jsonl"
+    report_path = tmp_path / "reports.jsonl"
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        work_calendar_path=calendar_path,
+        call_report_path=report_path,
+    )
+
+    def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        tool_returns = _count_tool_returns(messages)
+        if tool_returns == 0:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="update_call_intake",
+                        tool_call_id="t1",
+                        args={
+                            "caller_name": "Dana",
+                            "callback_phone": "555 0100",
+                            "service_address": "1 Main St",
+                            "issue_summary": "AC not cooling",
+                        },
+                    )
+                ]
+            )
+        if tool_returns == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="request_appointment",
+                        tool_call_id="t2",
+                        args={"preferred_window": "tomorrow morning"},
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="All set, goodbye.")])
+
+    service._agent.model = FunctionModel(model_fn)
+    body = incoming_payload("live_full")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_full"]
+    await voice.queue.put(TranscriptEvent(role="user", text="AC out, Dana, 1 Main St."))
+    await voice.queue.put(DelegationRequestEvent(delegation_id="d1"))
+    await asyncio.sleep(1.2)  # settle + three model turns (two of them tool calls)
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_full")
+
+    (request,) = [json.loads(line) for line in calendar_path.read_text().splitlines()]
+    assert request["caller_name"] == "Dana"
+    assert request["preferred_window"] == "tomorrow morning"
+    (report,) = [json.loads(line) for line in report_path.read_text().splitlines()]
+    assert report["end_reason"] == "remote"
+    assert report["missing_for_booking"] == []
+    assert report["appointment_calendar_ref"] == request["request_id"]
+    assert report["intake"]["appointment"]["status"] == "pending_confirmation"
+    await service.aclose()
+
+
+async def test_incomplete_intake_report_lists_missing_fields_and_message(tmp_path) -> None:
+    """A message-taking call reports the fields still missing for booking."""
+    report_path = tmp_path / "reports.jsonl"
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        call_report_path=report_path,
+    )
+
+    def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        tool_returns = _count_tool_returns(messages)
+        if tool_returns == 0:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="update_call_intake",
+                        tool_call_id="t1",
+                        args={"caller_name": "Dana"},
+                    )
+                ]
+            )
+        if tool_returns == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="leave_message_for_staff",
+                        tool_call_id="t2",
+                        args={"message": "Please call Dana back about the quote."},
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Goodbye.")])
+
+    service._agent.model = FunctionModel(model_fn)
+    body = incoming_payload("live_incomplete")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_incomplete"]
+    await voice.queue.put(TranscriptEvent(role="user", text="Dana here, take a message."))
+    await voice.queue.put(DelegationRequestEvent(delegation_id="d1"))
+    await asyncio.sleep(1.2)
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_incomplete")
+
+    (report,) = [json.loads(line) for line in report_path.read_text().splitlines()]
+    assert report["missing_for_booking"] == [
+        "callback_phone",
+        "service_address",
+        "issue_summary",
+    ]
+    assert report["appointment_calendar_ref"] is None
+    assert report["intake"]["message_for_staff"] == "Please call Dana back about the quote."
     await service.aclose()
