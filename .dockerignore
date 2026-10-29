@@ -1,0 +1,19 @@
+.git
+.venv
+__pycache__/
+*.py[oc]
+.pytest_cache/
+.ruff_cache/
+
+# Tests and dev-only files stay out of the image.
+tests/
+Dockerfile
+.dockerignore
+
+# Local secrets and tenant config never ship.
+.env
+tenants.json
+
+# Runtime JSONL state (call log, reports, appointment queue) is data, not code.
+reports/
+*.jsonl
