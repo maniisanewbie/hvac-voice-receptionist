@@ -34,6 +34,16 @@ def test_new_settings_defaults() -> None:
     assert settings.phone_min_viable_call_seconds == 20.0
 
 
+def test_dashboard_settings_defaults() -> None:
+    from pathlib import Path
+
+    settings = Settings()
+    assert settings.owner_dashboard_token is None
+    # conftest points CALL_LOG_PATH at a temp file; a blank explicit value
+    # still resolves to the field default.
+    assert Settings(call_log_path="").call_log_path == Path("reports/call_log.jsonl")
+
+
 def test_blank_new_settings_fall_back() -> None:
     import os
 
