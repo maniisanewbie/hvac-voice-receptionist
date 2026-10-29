@@ -3,8 +3,9 @@
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -42,12 +43,26 @@ def make_report() -> CallReport:
     )
 
 
+def resolver_returning(*addrs: str):
+    """Fake resolver returning the given IPs; records how often it ran."""
+    calls = 0
+
+    async def resolve(host: str) -> Sequence[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+        nonlocal calls
+        calls += 1
+        return [ipaddress.ip_address(a) for a in addrs]
+
+    resolve.calls = lambda: calls  # type: ignore[attr-defined]
+    return resolve
+
+
 def make_reporter(
     handler: Callable[[httpx.Request], httpx.Response],
     **kwargs: object,
 ) -> WebhookCallReporter:
     kwargs.setdefault("secret", SECRET)
     kwargs.setdefault("dry_run", False)
+    kwargs.setdefault("resolver", resolver_returning("93.184.216.34"))
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     return WebhookCallReporter(URL, client=client, **kwargs)
 
@@ -225,3 +240,137 @@ def test_reporter_for_composes_jsonl_and_webhook(tmp_path: Path) -> None:
     assert isinstance(reporter, CompositeCallReporter)
     kinds = {type(r) for r in reporter._reporters}
     assert kinds == {JsonlCallReporter, WebhookCallReporter}
+
+
+async def test_pinned_connect_uses_validated_ip() -> None:
+    requests: list[httpx.Request] = []
+    resolver = resolver_returning("93.184.216.34")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    reporter = make_reporter(handler, resolver=resolver)
+    reporter._url = "https://example.com/hook"
+    await reporter.report(make_report())
+
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.url.host == "93.184.216.34"
+    assert request.headers["Host"] == "example.com"
+    assert request.extensions["sni_hostname"] == "example.com"
+    assert resolver.calls() == 1
+
+
+async def test_dns_rebinding_cannot_redirect_pinned_connect() -> None:
+    requests: list[httpx.Request] = []
+    calls = 0
+
+    async def rebinding_resolver(host: str):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return [ipaddress.ip_address("93.184.216.34")]
+        # Any second resolution maps the name inward — it must never run,
+        # and even if it did the dialed address is already pinned.
+        return [ipaddress.ip_address("10.0.0.1")]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    reporter = make_reporter(handler, resolver=rebinding_resolver)
+    await reporter.report(make_report())
+
+    assert calls == 1
+    assert len(requests) == 1
+    assert requests[0].url.host == "93.184.216.34"
+
+
+async def test_mixed_resolution_is_refused(caplog) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    reporter = make_reporter(
+        handler, resolver=resolver_returning("93.184.216.34", "10.0.0.1")
+    )
+    with caplog.at_level(logging.WARNING):
+        await reporter.report(make_report())
+
+    assert requests == []
+    assert "refused" in caplog.text
+
+
+async def test_ipv6_resolution_uses_bracketed_literal() -> None:
+    requests: list[httpx.Request] = []
+    v6 = "2606:2800:220:1:248:1893:25c8:1946"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    reporter = make_reporter(handler, resolver=resolver_returning(v6))
+    reporter._url = "https://example.com/hook"
+    await reporter.report(make_report())
+
+    assert len(requests) == 1
+    request = requests[0]
+    assert f"[{v6}]" in str(request.url)
+    assert request.url.host == v6
+    assert request.headers["Host"] == "example.com"
+    assert request.extensions["sni_hostname"] == "example.com"
+
+
+async def test_non_default_port_preserved_in_url_and_host_header() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    reporter = make_reporter(handler, resolver=resolver_returning("93.184.216.34"))
+    reporter._url = "https://example.com:8443/hook?token=hidden"
+    await reporter.report(make_report())
+
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.url.host == "93.184.216.34"
+    assert request.url.port == 8443
+    assert request.headers["Host"] == "example.com:8443"
+    assert request.extensions["sni_hostname"] == "example.com"
+
+
+async def test_failure_logs_never_leak_secret_signature_or_query(caplog) -> None:
+    """Refused/4xx/5xx/redirect/timeout logs must contain no secrets."""
+    body = make_report().model_dump_json().encode()
+    sig_hex = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+
+    scenarios = []
+
+    def refused_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no request expected")
+
+    scenarios.append(("refused", refused_handler, "https://127.0.0.1/hook?token=hidden"))
+    scenarios.append(("4xx", lambda r: httpx.Response(403), None))
+    scenarios.append(("5xx", lambda r: httpx.Response(500), None))
+    scenarios.append(("redirect", lambda r: httpx.Response(302), None))
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    scenarios.append(("timeout", timeout_handler, None))
+
+    with caplog.at_level(logging.DEBUG):
+        for _name, handler, url_override in scenarios:
+            reporter = make_reporter(handler)
+            if url_override is not None:
+                reporter._url = url_override
+            await reporter.report(make_report())
+
+    text = caplog.text
+    assert SECRET not in text
+    assert sig_hex not in text
+    assert "token=hidden" not in text
