@@ -85,6 +85,20 @@ class Settings(BaseSettings):
     call_report_path: Path | None = None
     work_calendar_path: Path | None = None
 
+    # Optional webhook delivery of finished call reports to an operator-owned
+    # endpoint. Off when `report_webhook_url` is unset. `report_webhook_dry_run`
+    # defaults on so configuring a URL alone never sends traffic; disable it to
+    # go live (which then requires `report_webhook_secret` for the HMAC
+    # signature). Targets are restricted to https on non-private hosts unless
+    # `report_webhook_allow_insecure_targets` is set.
+    report_webhook_url: str | None = None
+    report_webhook_secret: SecretStr | None = None
+    report_webhook_dry_run: bool = True
+    report_webhook_timeout_seconds: float = Field(
+        default=5.0, ge=0.5, le=30.0, allow_inf_nan=False
+    )
+    report_webhook_allow_insecure_targets: bool = False
+
     # Owner dashboard: `GET /owner` is served only when a token is configured.
     # `call_log_path` is the always-on JSONL log of ended calls the page reads;
     # it contains caller PII like the call report.
