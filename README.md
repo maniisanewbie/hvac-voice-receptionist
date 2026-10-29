@@ -103,6 +103,8 @@ certify those external parts.
 | `PHONE_MAX_CONCURRENT_CALLS` | Platform-wide cap on concurrent phone calls across all tenants (default 0 = unlimited). |
 | `CALL_REPORT_PATH` | Append one JSON line per finished call (intake + outcome) to this file. Contains caller PII; unset disables reporting. |
 | `WORK_CALENDAR_PATH` | Local JSONL queue for pending appointment requests (the stand-in work calendar). |
+| `OWNER_DASHBOARD_TOKEN` | Shared read-only token for `GET /owner`. Unset disables the page entirely (404). |
+| `CALL_LOG_PATH` | JSONL log of ended calls the owner dashboard reads (default `reports/call_log.jsonl`). Contains caller PII. |
 | `BUSINESS_NAME` / `BUSINESS_ASSISTANT_NAME` / `BUSINESS_SERVICE_AREA` / `BUSINESS_HOURS` / `BUSINESS_TIMEZONE` | Single-tenant business profile. |
 
 ## Tenancy
@@ -189,6 +191,26 @@ the stand-in until a real provider (e.g. Google Calendar: free/busy lookup +
 pending events) is wired behind the same `WorkCalendar` boundary. Requests
 also appear in the call report, and `intake.appointment.calendar_ref` links
 the two.
+
+## Owner dashboard
+
+`GET /owner` is a minimal read-only page for the business owner: per
+tenant, pending appointment requests and recent calls (time, caller,
+duration, end reason, intake summary, fields still missing for booking).
+It renders on a phone and exposes no actions — staff confirm appointments
+out of band.
+
+Set `OWNER_DASHBOARD_TOKEN` to any long random string, then open
+`https://<host>/owner/login` and paste the token into the form. On success
+the server sets an HttpOnly + Secure + SameSite=Strict `owner_token`
+cookie and redirects to `GET /owner`; the token never appears in the URL.
+Non-browser clients can send `Authorization: Bearer <token>` instead.
+Failed logins and unauthenticated requests get a generic 403; with the
+token unset the routes return 404. The page reads the ended-call log at
+`CALL_LOG_PATH` (default `reports/call_log.jsonl`, written on every call
+end) and the appointment queue at `WORK_CALENDAR_PATH`, so history
+survives restarts. Both files contain caller PII — protect the token and
+keep the files private.
 
 ## Testing a deployment
 
