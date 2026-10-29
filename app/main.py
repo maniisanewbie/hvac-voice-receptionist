@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 
 from app.agent.agent import check_reasoning_model, create_agent
+from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
 from app.api.routes.webhooks import router as webhooks_router
 from app.api.websocket.voice import router as voice_router
@@ -102,6 +103,9 @@ def create_app() -> FastAPI:
         openapi_url=None if webhook_only else "/openapi.json",
     )
     app.include_router(webhooks_router)
+    # Token-gated read-only owner dashboard; the route itself 404s until
+    # OWNER_DASHBOARD_TOKEN is configured, so it is safe to mount everywhere.
+    app.include_router(dashboard_router)
     if webhook_only:
         logger.info("WEBHOOK_ONLY is set: only OpenAI webhooks are exposed.")
     else:
