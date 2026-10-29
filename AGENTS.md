@@ -380,7 +380,14 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   `with_options` copies, verify/accept/reject/attach/call_control).
 
 - **`app/preflight.py`** — `uv run python -m app.preflight` checks local phone
-  configuration without printing secrets. Warnings (never blockers) flag
+  configuration without printing secrets. `--env` runs the deployment
+  env-contract check (`check_environment` -> `EnvContractReport`): required
+  vars (`REALTIME_VOICE_API_KEY`, `OPENAI_WEBHOOK_SECRET`), dashboard
+  enabled/disabled state (token unset is a note, not a failure),
+  writability of the JSONL paths (`CALL_LOG_PATH`, `CALL_REPORT_PATH`,
+  `WORK_CALENDAR_PATH`), and `TENANTS_FILE` existence, printed as a
+  plain-language FIX/note report — the container's optional preflight
+  command. Warnings (never blockers) flag
   risky tenant setups: own OpenAI key without own webhook secret (and vice
   versa), tenants on their own OpenAI project needing
   `/webhooks/openai/<id>`, unknown `voice` values (checked against the SDK's
@@ -453,6 +460,21 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   billed-seconds display, and a live "call intake" panel (urgency pill,
   safety banner, appointment status).
 
+- **Deployment handoff (S4)** — `Dockerfile` (python:3.12-slim, uv deps
+  from `uv.lock --no-dev --no-install-project`, non-root `appuser`,
+  `EXPOSE 8000`, `python -m uvicorn app.main:app`; JSONL state under
+  `/app/reports` for volume-mounting) + `.dockerignore` (excludes `.venv`,
+  `tests/`, `.git`, `reports/`, `*.jsonl`, `.env`, `tenants.json`).
+  `.env.example` is the audited env contract: every `Settings` field
+  listed with a comment and a blank placeholder (blanks keep defaults per
+  `_blank_means_default`). `RUNBOOK.md` is the operator guide (Docker
+  build/run, tunnel + Telnyx FQDN + OpenAI webhook setup, cap knobs,
+  `/owner`, JSONL ops, key rotation) written for the owner's technical
+  friend; it also documents the known stray file
+  `app/api/routes/app/api/routes/dashboard.py` (deletion deferred by
+  owner policy). `python -m app.preflight --env` is the container's
+  optional preflight command.
+
 ### `/ws/voice` wire protocol
 
 - Client -> server: binary frames of mono PCM16 @ 24 kHz (server re-aligns to
@@ -485,7 +507,9 @@ the report's `missing_for_booking` and `appointment_calendar_ref`),
 (token gate: disabled 404, missing/query-token 403, cookie + Bearer 200,
 login redirect/cookie/wrong-token, tenant scoping, XSS escaping, corrupt
 lines, GET-only `/owner`), `test_preflight`
-(configuration checks and live-probe audio pumping), `test_reporting`
+(configuration checks, env-contract checks — missing required vars named,
+dashboard disabled/enabled notes, unwritable/missing paths — and
+live-probe audio pumping), `test_reporting`
 (JSONL call report contents, opt-in no-op, sink-failure logging, tenant
 resolution), `test_scheduling` (local work-calendar queue,
 `request_appointment` dispatch, tenant resolution), `test_phone_integration`
