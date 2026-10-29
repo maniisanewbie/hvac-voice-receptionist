@@ -77,14 +77,51 @@ class JsonlCallReporter:
         await asyncio.to_thread(append_jsonl, self._path, report.model_dump_json())
 
 
+class CompositeCallReporter:
+    """Fans each report out to several sinks; one sink's failure doesn't stop the rest."""
+
+    def __init__(self, reporters: list[CallReporter]) -> None:
+        self._reporters = reporters
+
+    async def report(self, report: CallReport) -> None:
+        for reporter in self._reporters:
+            try:
+                await reporter.report(report)
+            except Exception as exc:
+                logger.warning("Call report sink failed (%s)", type(exc).__name__)
+
+
 def reporter_for(tenant: Tenant | None, settings: Settings) -> CallReporter:
-    """Resolve the tenant's reporter, falling back to the platform setting."""
+    """Resolve the tenant's reporter, falling back to the platform settings.
+
+    A tenant `reporting` block wins outright. Otherwise every configured
+    platform sink is active: `REPORT_WEBHOOK_URL` adds webhook delivery and
+    `CALL_REPORT_PATH` adds the JSONL file — both fire when both are set.
+    """
     config = tenant.reporting if tenant is not None else None
     if config is not None:
         return _reporter_from_config(config)
+    reporters: list[CallReporter] = []
+    if settings.report_webhook_url is not None:
+        from app.reporting.webhook import WebhookCallReporter
+
+        secret = settings.report_webhook_secret
+        reporters.append(
+            WebhookCallReporter(
+                settings.report_webhook_url,
+                secret=secret.get_secret_value() if secret is not None else None,
+                dry_run=settings.report_webhook_dry_run,
+                timeout_seconds=settings.report_webhook_timeout_seconds,
+                allow_insecure_targets=settings.report_webhook_allow_insecure_targets,
+            )
+        )
     if settings.call_report_path is not None:
-        return JsonlCallReporter(settings.call_report_path)
-    return NoCallReporter()
+        reporters.append(JsonlCallReporter(settings.call_report_path))
+    if not reporters:
+        return NoCallReporter()
+    if len(reporters) == 1:
+        return reporters[0]
+    return CompositeCallReporter(reporters)
 
 
 def _reporter_from_config(config: ReportingConfig) -> CallReporter:
