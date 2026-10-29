@@ -85,6 +85,12 @@ class Settings(BaseSettings):
     call_report_path: Path | None = None
     work_calendar_path: Path | None = None
 
+    # Owner dashboard: `GET /owner` is served only when a token is configured.
+    # `call_log_path` is the always-on JSONL log of ended calls the page reads;
+    # it contains caller PII like the call report.
+    owner_dashboard_token: SecretStr | None = None
+    call_log_path: Path | None = Path("reports/call_log.jsonl")
+
     @field_validator("*", mode="before")
     @classmethod
     def _blank_means_default(cls, value: object, info: ValidationInfo) -> object:
