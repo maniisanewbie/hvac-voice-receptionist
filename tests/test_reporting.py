@@ -75,10 +75,31 @@ async def test_report_call_writes_jsonl_line(tmp_path: Path) -> None:
 
 
 async def test_report_call_is_inert_without_configuration(tmp_path: Path) -> None:
-    deps = make_deps(Settings(realtime_voice_api_key="test"))
+    deps = make_deps(Settings(realtime_voice_api_key="test", call_log_path=None))
     assert isinstance(deps.reporter, NoCallReporter)
     await report_call(deps, end_reason="idle_timeout")
     assert not (tmp_path / "calls.jsonl").exists()
+
+
+async def test_report_call_appends_to_call_log(tmp_path: Path) -> None:
+    settings = Settings(
+        realtime_voice_api_key="test",
+        call_report_path=None,
+        call_log_path=tmp_path / "log" / "calls.jsonl",
+    )
+    deps = make_deps(settings)
+    deps.intake.caller_name = "Jordan"
+
+    await report_call(deps, end_reason="remote", billed_seconds=8.0)
+
+    lines = settings.call_log_path.read_text().splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record["call_id"] == deps.call.call_id
+    assert record["end_reason"] == "remote"
+    assert record["intake"]["caller_name"] == "Jordan"
+    # The log fires even without an opt-in report sink.
+    assert isinstance(deps.reporter, NoCallReporter)
 
 
 async def test_report_sink_failure_is_logged_not_raised(caplog) -> None:
