@@ -448,7 +448,10 @@ async def test_attach_failure_without_target_hangs_up() -> None:
     await service.aclose()
 
 
-async def test_sideband_lost_falls_back() -> None:
+async def test_sideband_lost_falls_back(monkeypatch) -> None:
+    import app.calls.phone as phone_mod
+
+    monkeypatch.setattr(phone_mod, "REATTACH_BACKOFF_SECONDS", (0.01, 0.01))
     tenant = make_tenant("default", transfer_target_uri="tel:+15555550199")
     service, provider = make_service([tenant], default_tenant_id="default")
     body = incoming_payload("live_lost")
@@ -461,12 +464,15 @@ async def test_sideband_lost_falls_back() -> None:
     assert control.transfer_calls == 1
     assert control.transfer_state == "requested"
     assert control.hang_ups == 0
-    # One re-attach was attempted (without a second greeting) before falling back.
-    assert provider.attaches == ["live_lost", "live_lost"]
+    # Both re-attach attempts were made before falling back.
+    assert provider.attaches == ["live_lost"] * 3
     await service.aclose()
 
 
-async def test_lost_sideband_reattaches_and_the_call_continues() -> None:
+async def test_lost_sideband_reattaches_and_the_call_continues(monkeypatch) -> None:
+    import app.calls.phone as phone_mod
+
+    monkeypatch.setattr(phone_mod, "REATTACH_BACKOFF_SECONDS", (0.01, 0.01))
     service, provider = make_service([make_tenant("default")], default_tenant_id="default")
     provider.reattach_error = None
     body = incoming_payload("live_reattach")
@@ -520,6 +526,7 @@ async def test_max_duration_hangs_up() -> None:
         [make_tenant("default")],
         default_tenant_id="default",
         phone_max_call_seconds=0.05,
+        phone_min_viable_call_seconds=0.0,
     )
     body = incoming_payload("live_max")
     await service.receive_webhook(body, sign(body))
@@ -546,7 +553,10 @@ async def test_aclose_hangs_up_active_calls() -> None:
     assert result.status == "shutting_down"
 
 
-async def test_transfer_failure_instruction_reaches_voice() -> None:
+async def test_transfer_failure_instruction_reaches_voice(monkeypatch) -> None:
+    import app.calls.phone as phone_mod
+
+    monkeypatch.setattr(phone_mod, "REATTACH_BACKOFF_SECONDS", (0.01, 0.01))
     tenant = make_tenant("default", transfer_target_uri="tel:+15555550199")
     service, provider = make_service([tenant], default_tenant_id="default")
     body = incoming_payload("live_tfail")
@@ -859,11 +869,15 @@ async def test_active_call_survives_tenant_removal_via_reload(tmp_path) -> None:
     await service.aclose()
 
 
-async def test_reconnecting_does_not_restart_call_duration_limit() -> None:
+async def test_reconnecting_does_not_restart_call_duration_limit(monkeypatch) -> None:
+    import app.calls.phone as phone_mod
+
+    monkeypatch.setattr(phone_mod, "REATTACH_BACKOFF_SECONDS", (0.01, 0.01))
     service, provider = make_service(
         [make_tenant("default")],
         default_tenant_id="default",
         phone_max_call_seconds=10,
+        phone_min_viable_call_seconds=0.0,
     )
     provider.reattach_error = None
     session_id = "live_deadline"
@@ -880,3 +894,152 @@ async def test_reconnecting_does_not_restart_call_duration_limit() -> None:
         assert provider.voices[session_id].closed
     finally:
         await service.aclose()
+
+
+async def test_reattach_replays_in_flight_delegation(monkeypatch) -> None:
+    """A delegation cut off by a dropped socket is re-run on the new bridge."""
+    import app.calls.phone as phone_mod
+
+    monkeypatch.setattr(phone_mod, "REATTACH_BACKOFF_SECONDS", (0.01, 0.01))
+    release = asyncio.Event()
+    prompts: list[str] = []
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    provider.reattach_error = None
+
+    async def slow_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        prompts.append(str(messages[-1].parts[-1].content))
+        await release.wait()
+        return ModelResponse(parts=[TextPart(content="late answer")])
+
+    service._agent.model = FunctionModel(slow_fn)
+    body = incoming_payload("live_inflight")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    first = provider.voices["live_inflight"]
+    await first.queue.put(TranscriptEvent(role="user", text="My furnace is out."))
+    await first.queue.put(DelegationRequestEvent(delegation_id="d1"))
+    await asyncio.sleep(0.5)  # settle -> request snapshot stored; agent blocked
+    first.queue.put_nowait(None)  # socket drops mid-turn
+    await asyncio.sleep(0.15)
+
+    second = provider.voices["live_inflight"]
+    assert second is not first and second.started
+    release.set()
+    await asyncio.sleep(0.3)
+
+    # The interrupted turn ran again on the new bridge with the stored request.
+    assert second.responses == [("late answer", "d1")]
+    assert len(prompts) == 2
+    assert "My furnace is out." in prompts[-1]
+    await second.queue.put(SessionEvent(kind="ended", detail="remote_hangup"))
+    await wait_call(service, "live_inflight")
+    await service.aclose()
+
+
+async def test_reattach_succeeds_on_second_attempt(monkeypatch) -> None:
+    """One failed attach is retried before falling back."""
+    import app.calls.phone as phone_mod
+
+    monkeypatch.setattr(phone_mod, "REATTACH_BACKOFF_SECONDS", (0.01, 0.01))
+    tenant = make_tenant("default", transfer_target_uri="tel:+15555550199")
+    service, provider = make_service([tenant], default_tenant_id="default")
+
+    attach_calls = {"n": 0}
+    voices: list[FakeVoice] = []
+
+    def flaky_attach(t, session_id):
+        attach_calls["n"] += 1
+        voice = FakeVoice()
+        voices.append(voice)
+        provider.voices[session_id] = voice
+        if attach_calls["n"] == 2:  # first reattach fails
+            voice.start_error = OSError("attach failed")
+        return voice
+
+    provider.attach = flaky_attach
+    body = incoming_payload("live_retry")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voices[0].queue.put_nowait(None)  # sideband lost
+    await asyncio.sleep(0.2)
+
+    assert attach_calls["n"] == 3  # initial + 2 reattach attempts
+    third = voices[2]
+    assert third.started
+    assert REATTACH_INSTRUCTION in third.instructions
+    assert service.active_calls() == 1
+
+    await third.queue.put(SessionEvent(kind="ended", detail="remote_hangup"))
+    await wait_call(service, "live_retry")
+    control = provider.controls["live_retry"]
+    assert (control.hang_ups, control.transfer_calls) == (0, 0)
+    await service.aclose()
+
+
+async def test_reattach_attempts_exhausted_hangs_up_without_target(monkeypatch) -> None:
+    """Both attach attempts fail and there is no transfer target -> hang up."""
+    import app.calls.phone as phone_mod
+
+    monkeypatch.setattr(phone_mod, "REATTACH_BACKOFF_SECONDS", (0.01, 0.01))
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    body = incoming_payload("live_noretry")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    provider.voices["live_noretry"].queue.put_nowait(None)
+    await wait_call(service, "live_noretry")
+
+    control = provider.controls["live_noretry"]
+    assert provider.attaches == ["live_noretry"] * 3
+    assert control.transfer_calls == 0
+    assert control.hang_ups == 1
+    await service.aclose()
+
+
+async def test_below_min_viable_cap_rejected_486_before_accept(caplog) -> None:
+    """A cap under the viable floor rejects with SIP 486; no session starts."""
+    import logging
+
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=5.0,
+    )
+    body = incoming_payload("live_shortcap")
+    with caplog.at_level(logging.WARNING):
+        result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"  # the reject runs in a background task
+    await asyncio.sleep(0.05)
+
+    assert provider.accepted == []
+    assert provider.voices == {}
+    assert ("default", "live_shortcap", SIP_BUSY_HERE) in provider.rejected
+    assert "min_viable" in caplog.text
+    assert service.active_calls() == 0
+    await service.aclose()
+
+
+async def test_cap_above_floor_enforced_exactly_at_cap() -> None:
+    """A cap above the viable floor admits the call; cutoff hits at the cap."""
+    cap = 0.3
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=cap,
+        phone_min_viable_call_seconds=0.1,
+    )
+    started = asyncio.get_running_loop().time()
+    body = incoming_payload("live_floorcap")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == [("default", "live_floorcap")]
+    assert provider.voices["live_floorcap"].started
+    assert service.active_calls() == 1
+
+    await wait_call(service, "live_floorcap")
+    elapsed = asyncio.get_running_loop().time() - started
+    assert elapsed >= cap
+    control = provider.controls["live_floorcap"]
+    assert control.hang_ups == 1
+    assert control.transfer_calls == 0
+    await service.aclose()
