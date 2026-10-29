@@ -7,10 +7,13 @@ default. The guard resolves the host (A and AAAA) and refuses if ANY
 resolved address is non-global — loopback, RFC1918 private, link-local
 (including 169.254.0.0/16 cloud-metadata space), multicast, reserved, or
 otherwise not globally routable — so DNS names that resolve inward are
-blocked, not just literal-IP URLs. URLs with credentials are refused
-outright, redirects are never followed (a redirect response is a
-delivery failure), and at most a small bounded prefix of the response
-body is read since only the status matters.
+blocked, not just literal-IP URLs. The connection is then pinned to a
+validated address: the request URL is rewritten to the literal IP while
+the Host header and TLS SNI keep the original hostname, so DNS rebinding
+between validation and connect cannot redirect the send. URLs with
+credentials are refused outright, redirects are never followed (a
+redirect response is a delivery failure), and at most a small bounded
+prefix of the response body is read since only the status matters.
 
 Dry-run (the default) logs the would-be delivery instead of touching the
 network, so setting a URL alone never sends. Every failure is logged and
@@ -36,9 +39,11 @@ from app.reporting.report import CallReport
 
 logger = logging.getLogger(__name__)
 
-# httpx logs every request line (full URL incl. query string) at INFO.
-# Report URLs may carry secret query tokens, so keep httpx at WARNING.
+# httpx logs every request line (full URL incl. query string) at INFO, and
+# httpcore can surface URLs in its own records. Report URLs may carry secret
+# query tokens, so keep both at WARNING.
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 SIGNATURE_HEADER = "X-Report-Signature"
 _MAX_ATTEMPTS = 2  # one attempt plus one retry
@@ -124,29 +129,33 @@ class WebhookCallReporter:
         # netloc is safe here: userinfo was rejected above.
         return f"{scheme}://{parts.netloc}{parts.path or '/'}", host
 
-    async def _target_resolves_public(self, host: str) -> bool:
-        """True when the host is (or resolves to) only global addresses.
+    async def _pin_target(
+        self, host: str
+    ) -> tuple[str, dict[str, str], dict[str, str]] | None:
+        """Resolve once, validate, and pin the connection to a checked IP.
 
-        Literal IPs are checked directly; hostnames are resolved (A and
-        AAAA) and every resolved address must be globally routable. This
-        catches names that resolve to loopback/private/link-local/metadata
-        space even though the hostname string looks public.
+        Returns (connect_url, extra_headers, request_extensions). The
+        connect URL targets a literal validated IP so the TCP connection
+        can never be re-resolved to a different (e.g. rebinding) address;
+        the Host header and TLS SNI keep the original hostname so the
+        endpoint and certificate verification see the real name. The
+        resolver is called at most once — the returned address is the only
+        one ever dialed.
         """
+        parts = urlsplit(self._url)
         try:
             literal_ip = ipaddress.ip_address(host)
         except ValueError:
             literal_ip = None
         if literal_ip is not None:
+            # Literal-IP URL: connect directly; no SNI extension, so
+            # certificate verification applies to the IP itself.
             if literal_ip.is_global:
-                return True
+                return self._url, {}, {}
             logger.warning(
                 "Report webhook refused: literal target IP is not global"
             )
-            return False
-        if self._client is not None:
-            # An injected client owns the transport (tests, custom stacks):
-            # DNS resolution is its concern, not ours.
-            return True
+            return None
         try:
             addresses = await self._resolver(host)
         except Exception as exc:
@@ -154,19 +163,37 @@ class WebhookCallReporter:
                 "Report webhook refused: DNS resolution failed (%s)",
                 type(exc).__name__,
             )
-            return False
+            return None
         if not addresses:
             logger.warning("Report webhook refused: host resolved to no addresses")
-            return False
-        if all(addr.is_global for addr in addresses):
-            return True
-        logger.warning(
-            "Report webhook refused: host resolves to a non-global address "
-            "(%d of %d addresses)",
-            sum(1 for addr in addresses if not addr.is_global),
-            len(addresses),
+            return None
+        if not all(addr.is_global for addr in addresses):
+            logger.warning(
+                "Report webhook refused: host resolves to a non-global address "
+                "(%d of %d addresses)",
+                sum(1 for addr in addresses if not addr.is_global),
+                len(addresses),
+            )
+            return None
+        pinned = addresses[0]
+        ip_literal = f"[{pinned}]" if pinned.version == 6 else str(pinned)
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        default_port = 443 if parts.scheme == "https" else 80
+        connect_netloc = (
+            ip_literal if port in (None, default_port) else f"{ip_literal}:{port}"
         )
-        return False
+        connect_url = f"{parts.scheme}://{connect_netloc}{parts.path or '/'}"
+        if parts.query:
+            connect_url += f"?{parts.query}"
+        host_header = host if port in (None, default_port) else f"{host}:{port}"
+        return (
+            connect_url,
+            {"Host": host_header},
+            {"sni_hostname": host},
+        )
 
     async def report(self, report: CallReport) -> None:
         checked = self._safe_target()
@@ -191,11 +218,24 @@ class WebhookCallReporter:
                 "dry-run is off; failing closed"
             )
             return
-        if not self._allow_insecure and not await self._target_resolves_public(host):
-            return
-        await self._deliver(target, body, headers)
+        send_url = self._url
+        extensions: dict[str, str] = {}
+        if not self._allow_insecure:
+            pinned = await self._pin_target(host)
+            if pinned is None:
+                return
+            send_url, pin_headers, extensions = pinned
+            headers.update(pin_headers)
+        await self._deliver(target, send_url, body, headers, extensions)
 
-    async def _deliver(self, target: str, body: bytes, headers: dict[str, str]) -> None:
+    async def _deliver(
+        self,
+        target: str,
+        send_url: str,
+        body: bytes,
+        headers: dict[str, str],
+        extensions: dict[str, str],
+    ) -> None:
         timeout = httpx.Timeout(self._timeout, connect=self._timeout)
         client = self._client
         owns_client = client is None
@@ -209,11 +249,12 @@ class WebhookCallReporter:
                     # malicious body must not be buffered.
                     async with client.stream(
                         "POST",
-                        self._url,
+                        send_url,
                         content=body,
                         headers=headers,
                         timeout=timeout,
                         follow_redirects=False,
+                        extensions=extensions,
                     ) as response:
                         read = 0
                         async for chunk in response.aiter_bytes(
