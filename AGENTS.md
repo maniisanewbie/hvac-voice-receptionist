@@ -138,7 +138,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   (default `5.0`, `0` disables hot reload), `DEFAULT_TENANT_ID`,
   `WEBHOOK_ONLY` (default off; exposes only OpenAI webhook routes),
   `BUSINESS_TRANSFER_TARGET_URI`, `PHONE_MAX_CALL_SECONDS` (default `1800`,
-  `0` disables), `PHONE_MAX_CONCURRENT_CALLS` (default `0` = unlimited
+  `0` disables), `PHONE_MIN_VIABLE_CALL_SECONDS` (default `20`; a nonzero
+  call cap below this floor is rejected SIP 486 at admission, before accept —
+  the configured cap is never extended),
+  `PHONE_MAX_CONCURRENT_CALLS` (default `0` = unlimited
   platform-wide phone-call cap), `BUSINESS_NAME`, `BUSINESS_ASSISTANT_NAME`,
   `BUSINESS_SERVICE_AREA`, `BUSINESS_HOURS`, `BUSINESS_TIMEZONE`,
   `CALL_REPORT_PATH` (JSONL call-report sink; platform fallback for
@@ -219,9 +222,15 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   sent for the same delegation so the caller never sits in silence; a hold
   already being sent always lands before the reply/fallback (never cancelled
   mid-send), and an unsent one is cancelled. Fallbacks
-  for empty input, timeout, and agent failure. A per-call lock serializes transcript capture and reasoning; the
-  last 256 delegation ids are deduped (phone calls share this set across
-  sideband reconnects) and pending delegations are capped at 8.
+  for empty input, timeout, and agent failure. A per-call lock serializes transcript capture and reasoning;
+  delegations are tracked in two shared per-call structures: `in_flight`
+  (id -> captured caller request, `None` until the transcript snapshot) and
+  `seen` (last 256 completed ids — the dedupe set, shared across sideband
+  reconnects). A delegation enters `in_flight` on receipt and graduates to
+  `seen` only when its turn completes; cancellation (a dropped socket)
+  leaves it in flight, and `replay_delegations()` re-issues the stored
+  request on the next bridge so the caller's question is still answered.
+  Pending delegations are capped at 8.
   Response delivery and turn hooks have 5-second deadlines; failed delivery
   stops the bridge so phone fallback can run. Agent errors log exception types
   without provider payloads. Idle watchdog ends the session after
@@ -261,7 +270,10 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   own webhook secret is rejected 404 with the platform client; admission
   rejects 404/480/486 as tracked best-effort tasks; platform-wide
   `phone_max_concurrent_calls` cap checked before per-tenant
-  `max_concurrent_calls`). Active calls hold a frozen `Tenant`, so
+  `max_concurrent_calls`; a configured `phone_max_call_seconds` below
+  `phone_min_viable_call_seconds` is rejected SIP 486 before accept — no
+  session starts and no billing accrues — because accept+attach latency
+  could consume such a cap before the greeting). Active calls hold a frozen `Tenant`, so
   `TENANTS_FILE` reloads (including tenant removal) affect only new calls;
   per-tenant concurrency counting by tenant id works across reloads. `_run_call`: accept -> attach sideband -> bridge
   raced against a per-call stop event and `phone_max_call_seconds`; end
@@ -277,11 +289,15 @@ over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
   OpenAI managing-sessions guide they can be a rejected command or a moderation
   cut of one utterance; the session ends via `session.closed` or socket loss.
   A lost sideband (socket drop or delivery failure, `sideband_lost`) is
-  re-attached once (`SIDEBAND_REATTACH_ATTEMPTS`) to the still-running SIP
+  re-attached up to twice (`SIDEBAND_REATTACH_ATTEMPTS = 2`, backoff
+  `REATTACH_BACKOFF_SECONDS` = 1 s then 2 s, each wait racing the call's
+  stop event) to the still-running SIP
   session via `attach(...)` plus `REATTACH_INSTRUCTION`; history
-  and intake survive in `deps`, and delegation dedupe survives in `_RunningCall`.
+  and intake survive in `deps`, delegation dedupe survives in `_RunningCall`,
+  and delegations cut off mid-turn are replayed from
+  `in_flight_delegations` on the new bridge.
   The duration limit uses the original admission time across reattachments.
-  Rejected app commentary/instructions also trigger this recovery. If re-attach fails, the transfer-then-hangup
+  Rejected app commentary/instructions also trigger this recovery. If all re-attach attempts fail, the transfer-then-hangup
   fallback runs. Shielded teardown tasks are tracked
   separately and awaited up to `TEARDOWN_TIMEOUT_SECONDS` on shutdown so
   provider clients are never closed under an in-flight hang-up; teardown
@@ -422,7 +438,8 @@ lifecycle), `test_tenants` (legacy + file modes, validation errors, secret
 safety, credential fallbacks), `test_sip` (URI/header parsing),
 `test_openai_sip` (webhook parse, real signature verification, call control
 states), `test_phone_calls` (PhoneCallService end-to-end with fakes: routing,
-dedupe, admission, end reasons, transfer fallback, shutdown),
+dedupe, admission, end reasons, transfer fallback, shutdown, bounded
+reattach retry, in-flight delegation replay, min-viable-cap rejection),
 `test_webhooks_route` (HTTP surface, streaming 413 limit), `test_preflight`
 (configuration checks and live-probe audio pumping), `test_reporting`
 (JSONL call report contents, opt-in no-op, sink-failure logging, tenant
