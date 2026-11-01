@@ -5,12 +5,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import FileResponse, RedirectResponse
 
 from app.agent.agent import check_reasoning_model, create_agent
+from app.api.routes import voice_gate
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
+from app.api.routes.voice_gate import router as voice_gate_router
 from app.api.routes.webhooks import router as webhooks_router
 from app.api.websocket.voice import router as voice_router
 from app.calls.phone import PhoneCallService
@@ -106,6 +108,9 @@ def create_app() -> FastAPI:
     # Token-gated read-only owner dashboard; the route itself 404s until
     # OWNER_DASHBOARD_TOKEN is configured, so it is safe to mount everywhere.
     app.include_router(dashboard_router)
+    # Optional token gate for the browser voice channel; the login routes
+    # 404 unless BROWSER_CHANNEL_TOKEN is set.
+    app.include_router(voice_gate_router)
     if webhook_only:
         logger.info("WEBHOOK_ONLY is set: only OpenAI webhooks are exposed.")
     else:
@@ -114,7 +119,11 @@ def create_app() -> FastAPI:
             app.include_router(voice_router)
 
             @app.get("/", include_in_schema=False)
-            async def index() -> FileResponse:
+            async def index(request: Request) -> Response:
+                if voice_gate.expected_token(
+                    request
+                ) is not None and not voice_gate.is_authenticated(request):
+                    return RedirectResponse(url="/voice/login", status_code=303)
                 return FileResponse(STATIC_DIR / "index.html")
         else:
             logger.info(

@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, WebSocke
 from starlette.websockets import WebSocketState
 
 from app.agent.dependencies import AgentDependencies
+from app.api.routes import voice_gate
 from app.calls.bridge import VoiceAgentBridge
 from app.calls.summary import log_call_summary
 from app.reporting.report import report_call, reporter_for
@@ -95,8 +96,20 @@ async def voice_ws(
     deps: AgentDeps,
     session_factory: SessionFactory,
 ) -> None:
-    await websocket.accept()
     settings = websocket.app.state.settings
+    expected = settings.browser_channel_token
+    if expected is not None and not voice_gate.tokens_match(
+        voice_gate.provided_token(websocket.cookies, websocket.headers),
+        expected.get_secret_value(),
+    ):
+        await websocket.close(code=1008)
+        return
+    limit = settings.browser_max_concurrent_sessions
+    active = getattr(websocket.app.state, "browser_active_sessions", 0)
+    if limit > 0 and active >= limit:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
     if deps is None:
         await _send_error(
             websocket,
@@ -111,6 +124,9 @@ async def voice_ws(
         await websocket.close(code=1011)
         return
 
+    websocket.app.state.browser_active_sessions = (
+        getattr(websocket.app.state, "browser_active_sessions", 0) + 1
+    )
     voice = session_factory(settings, tenant)
 
     async def send_intake() -> None:
@@ -120,6 +136,7 @@ async def voice_ws(
         voice,
         deps,
         idle_timeout_seconds=settings.realtime_voice_idle_timeout_seconds,
+        max_session_seconds=settings.browser_max_session_seconds,
         on_turn_complete=send_intake,
     )
 
@@ -174,6 +191,7 @@ async def voice_ws(
         logger.exception("Voice session failed")
         await _send_error(websocket, GENERIC_FAILURE)
     finally:
+        websocket.app.state.browser_active_sessions -= 1
         # Shielded so teardown completes even if this handler is cancelled:
         # an unclosed GPT-Live session keeps billing until it times out.
         await asyncio.shield(asyncio.create_task(_teardown(tasks, voice, websocket, deps)))
