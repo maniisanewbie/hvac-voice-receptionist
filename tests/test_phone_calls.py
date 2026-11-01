@@ -1126,9 +1126,7 @@ async def test_wrap_up_disabled_when_zero() -> None:
 
 
 def _count_tool_returns(messages: list) -> int:
-    return sum(
-        isinstance(part, ToolReturnPart) for message in messages for part in message.parts
-    )
+    return sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
 
 
 async def test_full_call_reports_complete_intake_and_calendar_ref(tmp_path) -> None:
@@ -1246,3 +1244,117 @@ async def test_incomplete_intake_report_lists_missing_fields_and_message(tmp_pat
     assert report["appointment_calendar_ref"] is None
     assert report["intake"]["message_for_staff"] == "Please call Dana back about the quote."
     await service.aclose()
+
+
+async def test_no_session_start_watchdog_hangs_up(caplog) -> None:
+    import logging
+
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_no_session_start_seconds=0.2,
+    )
+    with caplog.at_level(logging.INFO):
+        body = incoming_payload("live_stall")
+        result = await service.receive_webhook(body, sign(body))
+        assert result.status == "accepted"
+        await wait_call(service, "live_stall")
+
+    control = provider.controls["live_stall"]
+    voice = provider.voices["live_stall"]
+    assert control.hang_ups == 1  # stalled session is hung up by us
+    assert voice.closed
+    assert voice.greetings == []  # no session.started, no greeting nudge
+    assert "reason=no_session_start" in caplog.text
+    assert "No session.started within" in caplog.text
+
+
+async def test_session_start_before_deadline_keeps_call_alive() -> None:
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_no_session_start_seconds=0.5,
+    )
+    body = incoming_payload("live_ontime")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_ontime"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.7)  # past the watchdog deadline
+    assert service.active_calls() == 1  # healthy start: call must still run
+
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_ontime")
+    assert provider.controls["live_ontime"].hang_ups == 0  # remote-ended
+
+
+async def test_no_session_start_watchdog_disabled() -> None:
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_no_session_start_seconds=0.0,
+    )
+    body = incoming_payload("live_nowd")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+
+    await asyncio.sleep(0.3)  # no started event; watchdog off
+    assert service.active_calls() == 1
+
+    voice = provider.voices["live_nowd"]
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_nowd")
+    assert provider.controls["live_nowd"].hang_ups == 0
+
+
+async def test_stalled_progress_logs_once_but_call_continues(caplog) -> None:
+    import logging
+
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_stalled_log_seconds=0.2,
+    )
+    with caplog.at_level(logging.WARNING):
+        body = incoming_payload("live_quiet")
+        result = await service.receive_webhook(body, sign(body))
+        assert result.status == "accepted"
+
+        await asyncio.sleep(0.05)
+        voice = provider.voices["live_quiet"]
+        await voice.queue.put(SessionEvent(kind="started"))
+        await asyncio.sleep(0.5)
+        assert service.active_calls() == 1  # log-only: call must NOT be ended
+
+        await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+        await wait_call(service, "live_quiet")
+
+    assert provider.controls["live_quiet"].hang_ups == 0
+    assert sum("No voice progress" in r.message for r in caplog.records) == 1
+
+
+async def test_stalled_progress_silent_when_progress_arrives(caplog) -> None:
+    import logging
+
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_stalled_log_seconds=0.3,
+    )
+    with caplog.at_level(logging.WARNING):
+        body = incoming_payload("live_lively")
+        result = await service.receive_webhook(body, sign(body))
+        assert result.status == "accepted"
+
+        await asyncio.sleep(0.05)
+        voice = provider.voices["live_lively"]
+        await voice.queue.put(SessionEvent(kind="started"))
+        await voice.queue.put(TranscriptEvent(role="user", text="hello"))
+        await asyncio.sleep(0.6)
+
+        await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+        await wait_call(service, "live_lively")
+
+    assert not any("No voice progress" in r.message for r in caplog.records)
