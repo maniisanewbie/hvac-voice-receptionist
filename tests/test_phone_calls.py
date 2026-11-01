@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 
@@ -42,6 +43,8 @@ class FakeVoice:
         self.responses: list[tuple[str, str]] = []
         self.instructions: list[str] = []
         self.greetings: list[tuple[str, str]] = []
+        self.fixture_plays: list[tuple[str, str]] = []
+        self.fail_fixture = False
         self.closed = False
         self.started = False
         self.start_error: Exception | None = None
@@ -59,6 +62,11 @@ class FakeVoice:
 
     async def send_greeting(self, text: str, *, event_id: str) -> None:
         self.greetings.append((text, event_id))
+
+    async def send_greeting_fixture(self, audio_b64: str, *, event_id: str) -> None:
+        if self.fail_fixture:
+            raise VoiceSessionError("fixture play failed")
+        self.fixture_plays.append((audio_b64, event_id))
 
     async def events(self):
         while True:
@@ -275,6 +283,134 @@ async def test_greeting_nudge_sent_once_after_session_started() -> None:
 
     await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
     await wait_call(service, "live_greet")
+
+
+async def test_greeting_fixture_played_on_session_started(tmp_path) -> None:
+    clip = tmp_path / "greeting.pcm"
+    clip.write_bytes(b"\x01\x02" * 2400)  # 0.1 s of PCM16
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(clip),
+    )
+    body = incoming_payload("live_fixture")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_fixture"]
+
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert voice.greetings == []  # the fixture replaces the commentary nudge
+    assert len(voice.fixture_plays) == 1
+    audio_b64, event_id = voice.fixture_plays[0]
+    assert event_id == "greeting_live_fixture"
+    assert base64.b64decode(audio_b64) == clip.read_bytes()
+
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_fixture")
+
+
+async def test_greeting_fixture_completion_gates_the_watchdog(tmp_path) -> None:
+    """greeting_delivered opens on `fixture.played`, not on send."""
+    clip = tmp_path / "greeting.pcm"
+    clip.write_bytes(b"\x00\x00" * 480)
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(clip),
+        phone_no_session_start_seconds=0.3,
+    )
+    body = incoming_payload("live_fixgate")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_fixgate"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+    assert len(voice.fixture_plays) == 1
+    control = provider.controls["live_fixgate"]
+    assert control.hang_ups == 0  # fixture sent, waiting on completion
+
+    await asyncio.sleep(0.5)  # no fixture.played: the watchdog ends the call
+    await wait_call(service, "live_fixgate")
+    assert control.hang_ups == 1
+
+
+async def test_greeting_fixture_falls_back_to_nudge_on_play_error(tmp_path) -> None:
+    clip = tmp_path / "greeting.pcm"
+    clip.write_bytes(b"\x01\x02" * 480)
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(clip),
+    )
+    body = incoming_payload("live_fixfail")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_fixfail"]
+    voice.fail_fixture = True
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert voice.fixture_plays == []
+    assert len(voice.greetings) == 1  # commentary nudge fallback
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_fixfail")
+
+
+async def test_greeting_fixture_missing_file_uses_nudge() -> None:
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file="/nonexistent/greeting.pcm",
+    )
+    body = incoming_payload("live_fixmissing")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_fixmissing"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert voice.fixture_plays == []
+    assert len(voice.greetings) == 1
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_fixmissing")
+
+
+async def test_tenant_greeting_fixture_overrides_platform(tmp_path) -> None:
+    platform_clip = tmp_path / "platform.pcm"
+    platform_clip.write_bytes(b"\x00\x00" * 480)
+    tenant_clip = tmp_path / "tenant.pcm"
+    tenant_clip.write_bytes(b"\x09\x09" * 480)
+    tenant = make_tenant("default", greeting_fixture_file=str(tenant_clip))
+    service, provider = make_service(
+        [tenant],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(platform_clip),
+    )
+    body = incoming_payload("live_fixtenant")
+    result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_fixtenant"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert len(voice.fixture_plays) == 1
+    audio_b64, _ = voice.fixture_plays[0]
+    assert base64.b64decode(audio_b64) == tenant_clip.read_bytes()
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_fixtenant")
 
 
 async def test_duplicate_webhook_sequential_and_concurrent() -> None:

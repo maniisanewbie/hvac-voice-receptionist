@@ -21,6 +21,7 @@ import contextlib
 import logging
 from collections import deque
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Literal, cast
 from uuid import uuid4
 
@@ -33,6 +34,8 @@ from openai.types.live import (
     ErrorEvent,
     InputTranscriptDeltaEvent,
     OutputAudioDeltaEvent,
+    OutputAudioFixturePlayedEvent,
+    OutputAudioFixturePlayingEvent,
     OutputTranscriptDeltaEvent,
     ServerEvent,
     SessionClosedEvent,
@@ -124,18 +127,76 @@ def build_greeting(business: BusinessProfile) -> str:
     )
 
 
-def build_initial_input(business: BusinessProfile) -> list[InitialItemParam]:
+def build_greeting_played_notice(business: BusinessProfile) -> str:
+    """Startup note used when the greeting is delivered as a pre-rendered fixture.
+
+    Prevents a duplicate greeting: the model is told the caller already heard
+    the recording and should wait for the caller instead of greeting again.
+    """
+    return (
+        "A recorded greeting has already played to the caller: thank you for calling "
+        f"{business.name}, this is {business.assistant_name}, the virtual assistant. "
+        "Do not repeat the greeting; wait for the caller to speak, then respond."
+    )
+
+
+def build_initial_input(
+    business: BusinessProfile, *, greeting_played_externally: bool = False
+) -> list[InitialItemParam]:
     """Make the greeting available at startup, before sideband attachment.
 
     https://developers.openai.com/api/docs/guides/live-conversations#greet-before-the-caller-speaks
     """
+    text = (
+        build_greeting_played_notice(business)
+        if greeting_played_externally
+        else build_greeting(business)
+    )
     return [
         {
             "type": "message",
             "role": "developer",
-            "content": [{"type": "input_text", "text": build_greeting(business)}],
+            "content": [{"type": "input_text", "text": text}],
         }
     ]
+
+
+FIXTURE_AUDIO_MAX_BYTES = 1_440_000  # 30 s * 24 kHz * 2 bytes (PCM16 mono)
+
+
+def resolve_greeting_fixture(settings: Settings, tenant: Tenant) -> str | None:
+    """Return the base64 greeting clip for this call, or None when disabled.
+
+    The tenant's `greeting_fixture_file` wins over the platform
+    `phone_greeting_fixture_file`. The clip must be raw mono PCM16
+    little-endian at 24 kHz, at most 30 seconds, no container header — the
+    Live `session.output_audio.fixture.play` contract. A configured clip
+    that is unreadable or invalid disables the fixture (with a warning) so
+    the model-greeting fallback stays intact instead of leaving the caller
+    in silence.
+    """
+    path = tenant.greeting_fixture_file or settings.phone_greeting_fixture_file
+    if not path:
+        return None
+    try:
+        data = Path(path).read_bytes()
+    except OSError as exc:
+        logger.warning(
+            "Greeting fixture %s unreadable (%s); falling back to the model greeting",
+            path,
+            exc,
+        )
+        return None
+    if not data or len(data) % 2 or len(data) > FIXTURE_AUDIO_MAX_BYTES:
+        logger.warning(
+            "Greeting fixture %s has invalid size %d (need an even byte count, "
+            ">0, <= %d bytes of PCM16 at 24 kHz); falling back to the model greeting",
+            path,
+            len(data),
+            FIXTURE_AUDIO_MAX_BYTES,
+        )
+        return None
+    return base64.b64encode(data).decode("ascii")
 
 
 def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigParam:
@@ -162,7 +223,10 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
         "type": "live",
         "model": settings.realtime_voice_model,
         "instructions": build_live_instructions(tenant.business),
-        "input": build_initial_input(tenant.business),
+        "input": build_initial_input(
+            tenant.business,
+            greeting_played_externally=resolve_greeting_fixture(settings, tenant) is not None,
+        ),
         "audio": {"output": {"voice": tenant.voice or settings.realtime_voice_voice}},
         "delegation": {"type": "client"},
     }
@@ -210,6 +274,10 @@ def map_server_event(
             return [TranscriptEvent(role="assistant", text=fragmenter.feed("assistant", delta))]
         case OutputAudioDeltaEvent(type="session.output_audio.delta", delta=delta):
             return [AudioOutputEvent(data=base64.b64decode(delta))]
+        case OutputAudioFixturePlayingEvent(type="session.output_audio.fixture.playing"):
+            return [SessionEvent(kind="fixture_playing")]
+        case OutputAudioFixturePlayedEvent(type="session.output_audio.fixture.played"):
+            return [SessionEvent(kind="fixture_played")]
         case DelegationCreatedEvent(type="session.delegation.created", delegation=delegation) if (
             delegation.target == "client"
         ):
@@ -295,6 +363,18 @@ class _LiveSessionBase:
         """Append session instructions outside a delegation (e.g. a transfer alert)."""
         await self._connection().session.instructions.append(
             content=text, delegation_id=None, event_id=self._update_id()
+        )
+
+    async def send_greeting_fixture(self, audio_b64: str, *, event_id: str) -> None:
+        """Play a pre-rendered greeting clip through the session output.
+
+        `audio_b64` is raw mono PCM16 little-endian at 24 kHz, base64-encoded
+        (the Live `session.output_audio.fixture.play` contract). The server
+        acknowledges with `fixture.playing` and reports playback completion
+        with `fixture.played`.
+        """
+        await self._connection().session.output_audio.fixture.play(
+            audio=audio_b64, event_id=event_id
         )
 
     async def send_greeting(self, text: str, *, event_id: str) -> None:

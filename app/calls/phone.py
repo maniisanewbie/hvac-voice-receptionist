@@ -40,7 +40,7 @@ from app.telephony.openai_sip import (
 from app.telephony.sip import called_number, caller_number
 from app.tenants.models import Tenant, openai_webhook_secret_for
 from app.tenants.registry import TenantRegistry
-from app.voice.openai_live import build_greeting
+from app.voice.openai_live import build_greeting, resolve_greeting_fixture
 from app.voice.session import (
     DelegationRequestEvent,
     SessionEvent,
@@ -522,16 +522,42 @@ class PhoneCallService:
                 billed = event.seconds
             elif isinstance(event, SessionEvent) and event.kind == "started":
                 if not running.greeting_sent:
-                    try:
-                        await voice.send_greeting(
-                            build_greeting(deps.business),
-                            event_id=f"greeting_{running.session_id}",
-                        )
-                    except Exception:
-                        logger.warning("Greeting nudge failed for %s", running.session_id)
-                    else:
-                        running.greeting_sent = True
-                        logger.info("Greeting nudge sent for %s", running.session_id)
+                    # A configured fixture gives the greeting deterministic
+                    # wording and timing; `greeting_delivered` then waits for
+                    # the server's `fixture.played` completion event instead of
+                    # opening on send. Falls back to the commentary nudge when
+                    # no fixture resolves or the play command fails.
+                    fixture_b64 = resolve_greeting_fixture(self._settings, running.tenant)
+                    if fixture_b64 is not None:
+                        try:
+                            await voice.send_greeting_fixture(
+                                fixture_b64,
+                                event_id=f"greeting_{running.session_id}",
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Greeting fixture play failed for %s; falling back "
+                                "to the model greeting",
+                                running.session_id,
+                            )
+                        else:
+                            running.greeting_sent = True
+                            logger.info("Greeting fixture playing for %s", running.session_id)
+                    if not running.greeting_sent:
+                        try:
+                            await voice.send_greeting(
+                                build_greeting(deps.business),
+                                event_id=f"greeting_{running.session_id}",
+                            )
+                        except Exception:
+                            logger.warning("Greeting nudge failed for %s", running.session_id)
+                        else:
+                            running.greeting_sent = True
+                            logger.info("Greeting nudge sent for %s", running.session_id)
+                        running.greeting_delivered.set()
+            elif isinstance(event, SessionEvent) and event.kind == "fixture_played":
+                if not running.greeting_delivered.is_set():
+                    logger.info("Greeting fixture finished playing for %s", running.session_id)
                     running.greeting_delivered.set()
             elif isinstance(event, SessionEvent) and event.kind == "ended":
                 if event.detail == "idle_timeout":
@@ -615,7 +641,9 @@ class PhoneCallService:
         carrier's media path is dead, leaving a one-way line), so the bridge
         ends the call with reason `no_session_start` and teardown hangs up
         instead of holding until the duration cap. A quiet caller cannot trip
-        this: the event is session lifecycle, not caller audio.
+        this: the event is session lifecycle, not caller audio, per the Live
+        guide — but provider behavior is only partially observed, so the
+        timeout stays well above the healthy attach latency.
         """
         limit = self._settings.phone_no_session_start_seconds
         if not limit:

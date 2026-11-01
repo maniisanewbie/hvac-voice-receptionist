@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     phone_wrap_up_seconds: float = Field(default=45.0, ge=0, allow_inf_nan=False)
     phone_no_session_start_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
     phone_stalled_log_seconds: float = Field(default=15.0, ge=0, allow_inf_nan=False)
+    phone_greeting_fixture_file: str = ""
 
     # Browser voice channel safeguards. Unset/zero keeps local development
     # open; set them before exposing a keyed deployment publicly. The token
