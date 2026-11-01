@@ -13,6 +13,7 @@ never header values, phone numbers, transcripts, keys, or payloads.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import logging
 import time
@@ -160,6 +161,14 @@ class _RunningCall:
         # Set once the greeting nudge was attempted; the wrap-up instruction
         # waits on it so it never lands before the hello.
         self.greeting_delivered = asyncio.Event()
+        # Set when the first `session.started` event arrives; the no-start
+        # watchdog waits on this directly so its reason matches its name.
+        self.session_started = asyncio.Event()
+        # Set once a greeting fixture play command was accepted; the clip
+        # length lets the fixture watcher bound the greeting gate when the
+        # server's `fixture.played` never arrives.
+        self.fixture_sent = asyncio.Event()
+        self.greeting_fixture_seconds = 0.0
         # Same per-call reasoning as greeting_sent: the wrap-up instruction
         # must fire exactly once, even across a reattach.
         self.wrap_up_sent = False
@@ -521,6 +530,7 @@ class PhoneCallService:
             if isinstance(event, UsageEvent):
                 billed = event.seconds
             elif isinstance(event, SessionEvent) and event.kind == "started":
+                running.session_started.set()
                 if not running.greeting_sent:
                     # A configured fixture gives the greeting deterministic
                     # wording and timing; `greeting_delivered` then waits for
@@ -542,6 +552,11 @@ class PhoneCallService:
                             )
                         else:
                             running.greeting_sent = True
+                            # Raw mono PCM16 at 24 kHz: 48000 bytes per second.
+                            running.greeting_fixture_seconds = (
+                                len(base64.b64decode(fixture_b64)) / 48000.0
+                            )
+                            running.fixture_sent.set()
                             logger.info("Greeting fixture playing for %s", running.session_id)
                     if not running.greeting_sent:
                         try:
@@ -580,6 +595,7 @@ class PhoneCallService:
         wrap_task = asyncio.create_task(self._wrap_up_when_due(running, voice))
         no_start_task = asyncio.create_task(self._watch_no_session_start(running, stalled))
         progress_task = asyncio.create_task(self._watch_stalled_progress(running, progress))
+        fixture_task = asyncio.create_task(self._watch_greeting_fixture(running))
         stalled_task = asyncio.create_task(stalled.wait())
         try:
             max_seconds = self._settings.phone_max_call_seconds
@@ -617,6 +633,7 @@ class PhoneCallService:
                 wrap_task,
                 no_start_task,
                 progress_task,
+                fixture_task,
                 stalled_task,
             ):
                 task.cancel()
@@ -627,6 +644,7 @@ class PhoneCallService:
                     wrap_task,
                     no_start_task,
                     progress_task,
+                    fixture_task,
                     stalled_task,
                     return_exceptions=True,
                 )
@@ -643,13 +661,15 @@ class PhoneCallService:
         instead of holding until the duration cap. A quiet caller cannot trip
         this: the event is session lifecycle, not caller audio, per the Live
         guide — but provider behavior is only partially observed, so the
-        timeout stays well above the healthy attach latency.
+        timeout stays well above the healthy attach latency. It waits on
+        the started event itself, not on the greeting gate: a started session
+        whose greeting is still playing is healthy and must never trip this.
         """
         limit = self._settings.phone_no_session_start_seconds
         if not limit:
             return
         try:
-            await asyncio.wait_for(running.greeting_delivered.wait(), limit)
+            await asyncio.wait_for(running.session_started.wait(), limit)
         except TimeoutError:
             logger.error(
                 "No session.started within %.1fs for %s; ending the call (stalled session)",
@@ -657,6 +677,36 @@ class PhoneCallService:
                 running.session_id,
             )
             stalled.set()
+
+    async def _watch_greeting_fixture(self, running: _RunningCall) -> None:
+        """Bound the greeting gate when a fixture was sent.
+
+        In fixture mode `greeting_delivered` opens on the server's
+        `fixture.played` completion event, so a fixture that is accepted but
+        never confirmed would otherwise hold the gate until the duration cap
+        (and, when the gate also fed the no-start watchdog, could kill a
+        healthy long greeting mid-playback under a mismatched reason). The
+        bound is the clip length plus a margin; when it passes without
+        `fixture.played`, the gate opens and the call continues with the
+        greeting unconfirmed. It never re-nudges: the fixture may actually
+        have played while only the event was lost, and a second greeting
+        would then be a duplicate. The error log keeps the miss visible.
+        """
+        await running.fixture_sent.wait()
+        margin = self._settings.phone_stalled_log_seconds or 15.0
+        limit = running.greeting_fixture_seconds + margin
+        try:
+            await asyncio.wait_for(running.greeting_delivered.wait(), limit)
+        except TimeoutError:
+            logger.error(
+                "No fixture.played within %.1fs (clip %.1fs + %.1fs margin) for %s; "
+                "opening the greeting gate with the fixture unconfirmed",
+                limit,
+                running.greeting_fixture_seconds,
+                margin,
+                running.session_id,
+            )
+            running.greeting_delivered.set()
 
     async def _watch_stalled_progress(self, running: _RunningCall, progress: asyncio.Event) -> None:
         """Warn once when a started session shows no voice progress.
