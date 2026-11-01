@@ -314,8 +314,14 @@ async def test_greeting_fixture_played_on_session_started(tmp_path) -> None:
     await wait_call(service, "live_fixture")
 
 
-async def test_greeting_fixture_completion_gates_the_watchdog(tmp_path) -> None:
-    """greeting_delivered opens on `fixture.played`, not on send."""
+async def test_greeting_fixture_completion_is_bounded(tmp_path) -> None:
+    """A missing `fixture.played` opens the greeting gate on a bounded timeout.
+
+    The no-start watchdog waits on the started event itself, so a started
+    call is never killed while the greeting fixture is still inside its own
+    clip-plus-margin window; the gate then opens so the call continues with
+    the greeting unconfirmed instead of stalling until the duration cap.
+    """
     clip = tmp_path / "greeting.pcm"
     clip.write_bytes(b"\x00\x00" * 480)
     service, provider = make_service(
@@ -323,6 +329,7 @@ async def test_greeting_fixture_completion_gates_the_watchdog(tmp_path) -> None:
         default_tenant_id="default",
         phone_greeting_fixture_file=str(clip),
         phone_no_session_start_seconds=0.3,
+        phone_stalled_log_seconds=0.4,
     )
     body = incoming_payload("live_fixgate")
     result = await service.receive_webhook(body, sign(body))
@@ -334,11 +341,16 @@ async def test_greeting_fixture_completion_gates_the_watchdog(tmp_path) -> None:
     await asyncio.sleep(0.1)
     assert len(voice.fixture_plays) == 1
     control = provider.controls["live_fixgate"]
-    assert control.hang_ups == 0  # fixture sent, waiting on completion
 
-    await asyncio.sleep(0.5)  # no fixture.played: the watchdog ends the call
+    # Past the no-start limit but inside the fixture window (clip + margin):
+    # a started call must not be ended by the no-start watchdog here.
+    await asyncio.sleep(0.5)
+    assert control.hang_ups == 0
+
+    await asyncio.sleep(0.4)  # fixture window closes; the gate opens, no hangup
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
     await wait_call(service, "live_fixgate")
-    assert control.hang_ups == 1
+    assert control.hang_ups == 0
 
 
 async def test_greeting_fixture_falls_back_to_nudge_on_play_error(tmp_path) -> None:
