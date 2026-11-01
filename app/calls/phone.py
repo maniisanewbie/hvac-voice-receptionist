@@ -42,8 +42,10 @@ from app.tenants.models import Tenant, openai_webhook_secret_for
 from app.tenants.registry import TenantRegistry
 from app.voice.openai_live import build_greeting
 from app.voice.session import (
+    DelegationRequestEvent,
     SessionEvent,
     SteerableVoiceSession,
+    TranscriptEvent,
     UsageEvent,
     VoiceEvent,
 )
@@ -126,6 +128,7 @@ EndReason = Literal[
     "remote",
     "idle_timeout",
     "max_duration",
+    "no_session_start",
     "shutdown",
     "sideband_lost",
     "accept_failed",
@@ -460,9 +463,7 @@ class PhoneCallService:
                     SIDEBAND_REATTACH_ATTEMPTS,
                 )
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        running.stop.wait(), REATTACH_BACKOFF_SECONDS[attempt]
-                    )
+                    await asyncio.wait_for(running.stop.wait(), REATTACH_BACKOFF_SECONDS[attempt])
                 if running.stop.is_set():
                     end_reason = "shutdown"
                     break
@@ -504,9 +505,15 @@ class PhoneCallService:
         billed = 0.0
         remote_ended = False
         idle_ended = False
+        progress = asyncio.Event()
+        stalled = asyncio.Event()
 
         async def emit(event: VoiceEvent) -> None:
             nonlocal billed, remote_ended, idle_ended
+            if isinstance(event, (TranscriptEvent, DelegationRequestEvent, UsageEvent)):
+                # Caller/agent speech, tool work, or usage: proof the session
+                # is alive. Lifecycle/error events alone are not.
+                progress.set()
             # Live `error` events are not fatal by themselves (a rejected command,
             # or moderation cutting one utterance); a session that really ends
             # sends `session.closed` or drops the socket, which ends the bridge.
@@ -521,11 +528,10 @@ class PhoneCallService:
                             event_id=f"greeting_{running.session_id}",
                         )
                     except Exception:
-                        logger.warning(
-                            "Greeting nudge failed for %s", running.session_id
-                        )
+                        logger.warning("Greeting nudge failed for %s", running.session_id)
                     else:
                         running.greeting_sent = True
+                        logger.info("Greeting nudge sent for %s", running.session_id)
                     running.greeting_delivered.set()
             elif isinstance(event, SessionEvent) and event.kind == "ended":
                 if event.detail == "idle_timeout":
@@ -546,6 +552,9 @@ class PhoneCallService:
         bridge_task = asyncio.create_task(bridge.run(emit))
         stop_task = asyncio.create_task(running.stop.wait())
         wrap_task = asyncio.create_task(self._wrap_up_when_due(running, voice))
+        no_start_task = asyncio.create_task(self._watch_no_session_start(running, stalled))
+        progress_task = asyncio.create_task(self._watch_stalled_progress(running, progress))
+        stalled_task = asyncio.create_task(stalled.wait())
         try:
             max_seconds = self._settings.phone_max_call_seconds
             timeout = (
@@ -554,12 +563,16 @@ class PhoneCallService:
                 else None
             )
             done, _ = await asyncio.wait(
-                {bridge_task, stop_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                {bridge_task, stop_task, stalled_task},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
             )
             if running.stop.is_set():
                 return "shutdown", billed
             if not done:
                 return "max_duration", billed
+            if stalled_task in done:
+                return "no_session_start", billed
             if bridge_task in done:
                 if idle_ended:
                     return "idle_timeout", billed
@@ -572,17 +585,74 @@ class PhoneCallService:
                 return "sideband_lost", billed
             return "shutdown", billed
         finally:
-            bridge_task.cancel()
-            stop_task.cancel()
-            wrap_task.cancel()
+            for task in (
+                bridge_task,
+                stop_task,
+                wrap_task,
+                no_start_task,
+                progress_task,
+                stalled_task,
+            ):
+                task.cancel()
             with contextlib.suppress(Exception):
                 await asyncio.gather(
-                    bridge_task, stop_task, wrap_task, return_exceptions=True
+                    bridge_task,
+                    stop_task,
+                    wrap_task,
+                    no_start_task,
+                    progress_task,
+                    stalled_task,
+                    return_exceptions=True,
                 )
 
-    async def _wrap_up_when_due(
-        self, running: _RunningCall, voice: SteerableVoiceSession
-    ) -> None:
+    async def _watch_no_session_start(self, running: _RunningCall, stalled: asyncio.Event) -> None:
+        """Flag the call when no `session.started` arrives after attachment.
+
+        A healthy sideband attachment replays the started event immediately,
+        and the greeting nudge gates on it; the Live guide treats
+        `session.started` as the point the session becomes operational. Its
+        absence means the session never came up (accept can succeed while the
+        carrier's media path is dead, leaving a one-way line), so the bridge
+        ends the call with reason `no_session_start` and teardown hangs up
+        instead of holding until the duration cap. A quiet caller cannot trip
+        this: the event is session lifecycle, not caller audio.
+        """
+        limit = self._settings.phone_no_session_start_seconds
+        if not limit:
+            return
+        try:
+            await asyncio.wait_for(running.greeting_delivered.wait(), limit)
+        except TimeoutError:
+            logger.error(
+                "No session.started within %.1fs for %s; ending the call (stalled session)",
+                limit,
+                running.session_id,
+            )
+            stalled.set()
+
+    async def _watch_stalled_progress(self, running: _RunningCall, progress: asyncio.Event) -> None:
+        """Warn once when a started session shows no voice progress.
+
+        Log-only by design: the Live guide explicitly allows the model to
+        stay silent and a quiet caller is legitimate, so missing progress
+        must never end a call on its own. The warning exists so a dead media
+        path is visible in logs within seconds instead of after the cap.
+        """
+        limit = self._settings.phone_stalled_log_seconds
+        if not limit:
+            return
+        await running.greeting_delivered.wait()
+        try:
+            await asyncio.wait_for(progress.wait(), limit)
+        except TimeoutError:
+            logger.warning(
+                "No voice progress (transcripts/delegations/usage) within %.1fs of "
+                "session start for %s; possible dead media path or a silent model",
+                limit,
+                running.session_id,
+            )
+
+    async def _wrap_up_when_due(self, running: _RunningCall, voice: SteerableVoiceSession) -> None:
         """Send the once-per-call wrap-up nudge when the cap's last window opens.
 
         The duration cap is never extended: this only gives the assistant a
