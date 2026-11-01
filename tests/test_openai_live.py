@@ -7,6 +7,8 @@ from openai.types.live import (
     InfoEvent,
     InputTranscriptDeltaEvent,
     OutputAudioDeltaEvent,
+    OutputAudioFixturePlayedEvent,
+    OutputAudioFixturePlayingEvent,
     OutputTranscriptDeltaEvent,
     SessionClosedEvent,
     SessionStartedEvent,
@@ -26,10 +28,12 @@ from app.voice.openai_live import (
     TranscriptFragmenter,
     _connect_error,
     build_greeting,
+    build_greeting_played_notice,
     build_live_instructions,
     build_session_config,
     build_sip_accept_session,
     map_server_event,
+    resolve_greeting_fixture,
     truncate_for_speech,
 )
 from app.voice.session import (
@@ -272,6 +276,68 @@ def test_build_sip_accept_session() -> None:
     assert session["audio"]["output"]["voice"] == "cedar"
     assert "format" not in session["audio"]
     assert session["delegation"] == {"type": "client"}
+
+
+def test_map_fixture_events() -> None:
+    fragmenter = TranscriptFragmenter()
+    assert map_server_event(
+        OutputAudioFixturePlayingEvent(type="session.output_audio.fixture.playing", event_id="e1"),
+        fragmenter,
+    ) == [SessionEvent(kind="fixture_playing")]
+    assert map_server_event(
+        OutputAudioFixturePlayedEvent(type="session.output_audio.fixture.played", event_id="e1"),
+        fragmenter,
+    ) == [SessionEvent(kind="fixture_played")]
+
+
+def test_build_sip_accept_session_with_fixture(tmp_path) -> None:
+    clip = tmp_path / "greeting.pcm"
+    clip.write_bytes(b"\x01\x02" * 480)
+    settings = make_settings()
+    tenant = make_tenant(settings, greeting_fixture_file=str(clip))
+    session = build_sip_accept_session(settings, tenant)
+
+    text = session["input"][0]["content"][0]["text"]
+    assert text == build_greeting_played_notice(tenant.business)
+    assert "already played" in text
+
+
+def test_build_sip_accept_session_fixture_missing_keeps_model_greeting() -> None:
+    settings = make_settings()
+    tenant = make_tenant(settings, greeting_fixture_file="/nonexistent/greeting.pcm")
+    session = build_sip_accept_session(settings, tenant)
+
+    text = session["input"][0]["content"][0]["text"]
+    assert text == build_greeting(tenant.business)
+
+
+def test_resolve_greeting_fixture_validation(tmp_path) -> None:
+    settings = make_settings()
+    assert resolve_greeting_fixture(settings, make_tenant(settings)) is None
+
+    odd = tmp_path / "odd.pcm"
+    odd.write_bytes(b"\x01\x02\x03")
+    assert (
+        resolve_greeting_fixture(settings, make_tenant(settings, greeting_fixture_file=str(odd)))
+        is None
+    )
+
+    oversize = tmp_path / "big.pcm"
+    oversize.write_bytes(b"\x00\x00" * 720001)
+    assert (
+        resolve_greeting_fixture(
+            settings, make_tenant(settings, greeting_fixture_file=str(oversize))
+        )
+        is None
+    )
+
+    ok = tmp_path / "ok.pcm"
+    ok.write_bytes(b"\x01\x02" * 480)
+    encoded = resolve_greeting_fixture(
+        settings, make_tenant(settings, greeting_fixture_file=str(ok))
+    )
+    assert encoded is not None
+    assert base64.b64decode(encoded) == ok.read_bytes()
 
 
 def test_greeting_discloses_virtual_assistant() -> None:
