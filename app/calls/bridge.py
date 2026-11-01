@@ -59,6 +59,7 @@ class VoiceAgentBridge:
         settle_seconds: float = 0.3,
         max_settle_seconds: float = 1.5,
         idle_timeout_seconds: float = 0.0,
+        max_session_seconds: float = 0.0,
         hold_after_seconds: float = HOLD_AFTER_SECONDS,
         seen_delegations: deque[str] | None = None,
         in_flight_delegations: dict[str, str | None] | None = None,
@@ -71,6 +72,7 @@ class VoiceAgentBridge:
         self._settle_seconds = settle_seconds
         self._max_settle_seconds = max_settle_seconds
         self._idle_timeout_seconds = idle_timeout_seconds
+        self._max_session_seconds = max_session_seconds
         self._transcript: list[tuple[Role, str]] = []
         self._last_user_fragment_at: float | None = None
         self._last_activity_at = time.monotonic()
@@ -243,6 +245,10 @@ class VoiceAgentBridge:
             if isinstance(event, SessionEvent) and event.kind == "ended":
                 return
 
+    async def _session_cap(self) -> None:
+        """Return once the hard browser-session budget is spent."""
+        await asyncio.sleep(self._max_session_seconds)
+
     async def _idle_watchdog(self) -> None:
         """Return once nothing has been said for `idle_timeout_seconds`.
 
@@ -282,22 +288,30 @@ class VoiceAgentBridge:
         watchdog = (
             asyncio.create_task(self._idle_watchdog()) if self._idle_timeout_seconds > 0 else None
         )
+        cap = (
+            asyncio.create_task(self._session_cap()) if self._max_session_seconds > 0 else None
+        )
         try:
             await asyncio.wait(
-                [t for t in (consumer, watchdog, delivery_failed) if t is not None],
+                [t for t in (consumer, watchdog, cap, delivery_failed) if t is not None],
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if consumer.done():
                 consumer.result()
             elif delivery_failed.done():
                 raise VoiceSessionError("Could not deliver the voice response.")
+            elif cap is not None and cap.done():
+                logger.info(
+                    "Ending voice session at %.0fs session cap", self._max_session_seconds
+                )
+                await emit(SessionEvent(kind="ended", detail="session_cap"))
             else:
                 logger.info("Ending voice session after %.0fs idle", self._idle_timeout_seconds)
                 await emit(SessionEvent(kind="ended", detail="idle_timeout"))
         finally:
-            tasks = [consumer, delivery_failed, *self._tasks] + (
-                [watchdog] if watchdog is not None else []
-            )
+            tasks = [consumer, delivery_failed, *self._tasks] + [
+                t for t in (watchdog, cap) if t is not None
+            ]
             for task in tasks:
                 task.cancel()
             with contextlib.suppress(Exception):
