@@ -61,7 +61,9 @@ class Tenant(BaseModel):
 
     `phone_numbers` are dialed numbers (E.164) that route calls to this tenant.
     `openai_api_key` / `openai_webhook_secret` override the platform-level
-    credentials so a tenant can use its own OpenAI project. `calendar` and
+    credentials so a tenant can use its own OpenAI project.
+    `greeting_fixture_file` overrides the platform greeting clip for this
+    tenant. `calendar` and
     `reporting` override the platform work calendar / call-report destination;
     unset means the env-level settings apply (and no reporting fires at all
     when nothing is configured anywhere).
@@ -74,6 +76,7 @@ class Tenant(BaseModel):
     enabled: bool = True
     phone_numbers: tuple[str, ...] = ()
     voice: str | None = None
+    greeting_fixture_file: str | None = None
     transfer_target_uri: str | None = None
     max_concurrent_calls: int | None = Field(default=None, ge=1)
     openai_api_key: SecretStr | None = None
@@ -110,7 +113,7 @@ class Tenant(BaseModel):
             return value
         raise ValueError("Transfer target URI must be tel:+E164 or a non-empty sip:/sips: URI.")
 
-    @field_validator("voice", "transfer_target_uri", mode="before")
+    @field_validator("voice", "transfer_target_uri", "greeting_fixture_file", mode="before")
     @classmethod
     def _blank_str_to_none(cls, value: object) -> object:
         return _blank_to_none(value)
