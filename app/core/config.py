@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     phone_min_viable_call_seconds: float = Field(default=20.0, ge=0, allow_inf_nan=False)
     phone_max_concurrent_calls: int = Field(default=0, ge=0)
     phone_wrap_up_seconds: float = Field(default=45.0, ge=0, allow_inf_nan=False)
+    phone_no_session_start_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
+    phone_stalled_log_seconds: float = Field(default=15.0, ge=0, allow_inf_nan=False)
 
     # Browser voice channel safeguards. Unset/zero keeps local development
     # open; set them before exposing a keyed deployment publicly. The token
@@ -102,9 +104,7 @@ class Settings(BaseSettings):
     report_webhook_url: str | None = None
     report_webhook_secret: SecretStr | None = None
     report_webhook_dry_run: bool = True
-    report_webhook_timeout_seconds: float = Field(
-        default=5.0, ge=0.5, le=30.0, allow_inf_nan=False
-    )
+    report_webhook_timeout_seconds: float = Field(default=5.0, ge=0.5, le=30.0, allow_inf_nan=False)
     report_webhook_allow_insecure_targets: bool = False
 
     # Owner dashboard: `GET /owner` is served only when a token is configured.
