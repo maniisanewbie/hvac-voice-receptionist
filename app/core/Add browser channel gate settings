@@ -74,6 +74,14 @@ class Settings(BaseSettings):
     phone_max_concurrent_calls: int = Field(default=0, ge=0)
     phone_wrap_up_seconds: float = Field(default=45.0, ge=0, allow_inf_nan=False)
 
+    # Browser voice channel safeguards. Unset/zero keeps local development
+    # open; set them before exposing a keyed deployment publicly. The token
+    # is checked from an HttpOnly cookie or Authorization header and never
+    # appears in URLs or logs.
+    browser_channel_token: SecretStr | None = None
+    browser_max_session_seconds: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    browser_max_concurrent_sessions: int = Field(default=0, ge=0)
+
     business_name: str = DEFAULT_BUSINESS_NAME
     business_assistant_name: str = DEFAULT_ASSISTANT_NAME
     business_service_area: str = ""
