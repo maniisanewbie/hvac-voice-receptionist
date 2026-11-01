@@ -35,7 +35,7 @@ class DelegationRequestEvent:
 class SessionEvent:
     """A lifecycle/control event emitted by the realtime voice provider."""
 
-    kind: Literal["started", "ended", "error"]
+    kind: Literal["started", "ended", "error", "fixture_playing", "fixture_played"]
     detail: str | None = None
 
 
@@ -106,6 +106,10 @@ class SteerableVoiceSession(VoiceSession, Protocol):
 
     async def send_greeting(self, text: str, *, event_id: str) -> None:
         """Nudge the provider to speak the greeting, outside any delegation."""
+        ...
+
+    async def send_greeting_fixture(self, audio_b64: str, *, event_id: str) -> None:
+        """Play a pre-rendered greeting clip through the provider's output."""
         ...
 
 
