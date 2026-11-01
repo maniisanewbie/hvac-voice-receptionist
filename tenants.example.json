@@ -11,6 +11,7 @@
       },
       "phone_numbers": ["+15555550101"],
       "voice": "marin",
+      "greeting_fixture_file": "assets/examples/greeting-acme-en.pcm",
       "transfer_target_uri": "tel:+15555550199",
       "max_concurrent_calls": 5,
       "openai_api_key": "",
