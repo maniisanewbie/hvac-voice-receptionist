@@ -392,3 +392,4 @@ async def test_reasoning_probe_requires_real_intake_updates_and_correction(monke
     result = await probe_providers(settings, tenant)
     assert result == {"reasoning": "passed", "voice_greeting": "missing_key"}
     assert turns == 2
+

@@ -86,3 +86,32 @@ async def test_chunked_webhook_stops_reading_at_size_limit() -> None:
     assert result.status_code == 413
     assert reads == 2
     assert not service.calls
+
+
+
+def test_telnyx_webhook_acknowledges_without_logging_payload(caplog) -> None:
+    import logging
+
+    with TestClient(app) as client:
+        with caplog.at_level(logging.INFO):
+            response = client.post(
+                "/webhooks/telnyx",
+                json={
+                    "data": {
+                        "event_type": "call.initiated",
+                        "payload": {"to": "+13175587752", "from": "+13175587752"},
+                    }
+                },
+            )
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "call.initiated" in messages
+    assert "3175587752" not in messages
+
+
+def test_telnyx_webhook_tolerates_malformed_body() -> None:
+    with TestClient(app) as client:
+        response = client.post("/webhooks/telnyx", content=b"not json")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}

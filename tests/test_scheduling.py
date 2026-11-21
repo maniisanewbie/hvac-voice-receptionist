@@ -141,3 +141,4 @@ def test_tenant_calendar_config_validation() -> None:
             business=BusinessProfile(name="Acme HVAC"),
             calendar={"type": "local"},
         )
+

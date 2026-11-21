@@ -21,3 +21,4 @@ def normalize_e164(raw: str, *, allow_missing_plus: bool = False) -> str | None:
     if allow_missing_plus and candidate.isdigit() and 11 <= len(candidate) <= 15:
         return "+" + candidate
     return None
+

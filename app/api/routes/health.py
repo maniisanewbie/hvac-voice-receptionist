@@ -31,3 +31,4 @@ async def ready(request: Request) -> JSONResponse:
         },
         status_code=200 if configured else 503,
     )
+

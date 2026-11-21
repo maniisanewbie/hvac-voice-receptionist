@@ -364,3 +364,4 @@ async def test_watch_survives_errors_and_is_cancellable(tmp_path, monkeypatch) -
 async def test_reloading_registry_requires_tenants_file() -> None:
     with pytest.raises(TenantConfigError):
         ReloadingTenantRegistry(Settings())
+

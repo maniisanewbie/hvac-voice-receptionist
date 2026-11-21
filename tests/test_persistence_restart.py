@@ -112,3 +112,4 @@ def test_interleaved_writers_keep_every_line(tmp_path: Path) -> None:
     assert sum(r["writer"] == "b" for r in records) == 10
     assert sorted(r["n"] for r in records if r["writer"] == "a") == list(range(10))
     assert sorted(r["n"] for r in records if r["writer"] == "b") == list(range(10))
+

@@ -252,3 +252,4 @@ async def test_signed_phone_call_over_real_sdk_websocket(
     assert record["business_name"] == "Acme HVAC"
     assert record["intake"]["caller_name"] == "Taylor"
     assert record["intake"]["issue_summary"] == "AC not cooling"
+

@@ -3,15 +3,16 @@
 Booking is always a *request*, never a confirmed slot: the agent hands a
 `PendingAppointmentRequest` to the tenant's work calendar and staff confirm
 the exact time with the caller. `LocalWorkCalendar` appends requests to a
-JSONL queue — it exercises the whole flow without an external account. A
-Google Calendar adapter (free/busy lookup plus real pending events) plugs
-into the same `WorkCalendar` protocol later without touching the agent or
-call layers.
+JSONL queue — it exercises the whole flow without an external account.
+`GoogleWorkCalendar` (app/scheduling/google_calendar.py) plugs into the same
+`WorkCalendar` protocol and creates tentative pending events on the
+contractor's own Google Calendar; neither touches the agent or call layers.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -25,6 +26,8 @@ from app.tenants.models import CalendarConfig, Tenant
 
 if TYPE_CHECKING:
     from app.core.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class PendingAppointmentRequest(BaseModel):
@@ -76,16 +79,69 @@ class LocalWorkCalendar:
 
 
 def calendar_for(tenant: Tenant | None, settings: Settings) -> WorkCalendar:
-    """Resolve the tenant's work calendar, falling back to the platform setting."""
+    """Resolve the tenant's work calendar, falling back to the platform setting.
+
+    A broken Google credential logs and falls back instead of raising: calls
+    must keep answering, and the intake + call report still capture every
+    appointment request. `app.preflight --env` is the loud surface that flags
+    the misconfiguration before deployment.
+    """
     config = tenant.calendar if tenant is not None else None
-    if config is not None:
-        return _calendar_from_config(config)
+    if config is not None and tenant is not None:
+        calendar = _calendar_from_config(config, tenant)
+        if calendar is not None:
+            return calendar
+    google = _google_calendar_from_settings(settings)
+    if google is not None:
+        return google
     if settings.work_calendar_path is not None:
         return LocalWorkCalendar(settings.work_calendar_path)
     return NoWorkCalendar()
 
 
-def _calendar_from_config(config: CalendarConfig) -> WorkCalendar:
+def _calendar_from_config(config: CalendarConfig, tenant: Tenant) -> WorkCalendar | None:
     if config.type == "local":
         return LocalWorkCalendar(config.path)
+    if config.type == "google":
+        from app.scheduling.google_calendar import google_work_calendar
+
+        try:
+            return google_work_calendar(
+                calendar_id=config.calendar_id,
+                timezone=tenant.business.timezone,
+                service_account_json=(
+                    config.service_account_json.get_secret_value()
+                    if config.service_account_json is not None
+                    else None
+                ),
+                service_account_file=config.service_account_file,
+            )
+        except ValueError:
+            logger.exception(
+                "Tenant %s Google calendar is misconfigured; falling back", tenant.id
+            )
+            return None
     raise ValueError(f"Unsupported calendar type: {config.type}")
+
+
+def _google_calendar_from_settings(settings: Settings) -> WorkCalendar | None:
+    """Platform-level Google Calendar; None when unconfigured or misconfigured."""
+    if settings.google_calendar_id is None:
+        return None
+    from app.scheduling.google_calendar import google_work_calendar
+
+    try:
+        return google_work_calendar(
+            calendar_id=settings.google_calendar_id,
+            timezone=settings.business_timezone,
+            service_account_json=(
+                settings.google_service_account_json.get_secret_value()
+                if settings.google_service_account_json is not None
+                else None
+            ),
+            service_account_file=settings.google_service_account_file,
+        )
+    except ValueError:
+        logger.exception("Platform Google calendar is misconfigured; falling back")
+        return None
+

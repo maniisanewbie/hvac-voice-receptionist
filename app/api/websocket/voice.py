@@ -215,3 +215,4 @@ async def _teardown(
     if websocket.client_state is WebSocketState.CONNECTED:
         with contextlib.suppress(Exception):
             await websocket.close()
+

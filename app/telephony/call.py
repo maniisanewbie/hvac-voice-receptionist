@@ -71,3 +71,4 @@ class NoCallControl:
 
     async def hang_up(self) -> None:
         return None
+

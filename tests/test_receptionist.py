@@ -239,3 +239,4 @@ def test_trim_history_never_orphans_tool_returns() -> None:
 def test_invalid_business_timezone_is_rejected() -> None:
     with pytest.raises(ValidationError, match="Unknown IANA timezone"):
         Settings(business_timezone="Mars/Olympus")
+

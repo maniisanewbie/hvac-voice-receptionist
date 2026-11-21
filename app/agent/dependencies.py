@@ -44,3 +44,4 @@ class AgentDependencies:
     reporter: CallReporter = field(default_factory=NoCallReporter)
     conversation: ConversationState = field(default_factory=ConversationState)
     intake: CallIntake = field(default_factory=CallIntake)
+

@@ -345,3 +345,4 @@ async def test_cancelled_inflight_refer_has_unknown_outcome() -> None:
     assert control.transfer_state == "unknown"
     await control.transfer_now()
     assert client.live.sessions.refer.call_count == 1
+

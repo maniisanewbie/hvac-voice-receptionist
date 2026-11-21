@@ -33,3 +33,4 @@ for _name in (
 # The call log defaults to a repo-relative path; point it at a throwaway file so
 # tests that end calls don't leave artifacts in the working tree.
 os.environ["CALL_LOG_PATH"] = str(Path(tempfile.gettempdir()) / "hvac-test-call-log.jsonl")
+

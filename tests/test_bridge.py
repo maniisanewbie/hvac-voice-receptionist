@@ -437,3 +437,4 @@ async def test_agent_exception_does_not_log_caller_data(caplog) -> None:
         )
     assert "PRIVATE_CALLER_DETAILS" not in caplog.text
     assert voice.responses == [(AGENT_ERROR_FALLBACK, "error")]
+

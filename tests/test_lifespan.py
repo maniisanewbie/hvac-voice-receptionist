@@ -179,3 +179,4 @@ def test_single_tenant_mode_still_serves_browser_channel(monkeypatch) -> None:
         # The WS route exists: it connects and reports the missing agent.
         with client.websocket_connect("/ws/voice") as ws:
             assert ws.receive_json()["type"] == "error"
+

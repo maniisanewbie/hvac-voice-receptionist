@@ -91,3 +91,4 @@ each row maps a symptom to the exact fix.
 - Set `BUSINESS_TRANSFER_TARGET_URI=tel:+1...` to test human transfer.
 - Move to `TENANTS_FILE` when onboarding a second HVAC company; note the
   browser channel turns off in that mode.
+

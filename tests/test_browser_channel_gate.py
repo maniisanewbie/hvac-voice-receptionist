@@ -196,3 +196,4 @@ def test_session_slot_released_when_provider_start_fails() -> None:
             assert app.state.browser_active_sessions == 0
         finally:
             _uninstall()
+

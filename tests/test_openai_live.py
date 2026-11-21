@@ -681,3 +681,4 @@ async def test_unrelated_live_error_does_not_break_delivery() -> None:
     events = [event async for event in session.events()]
     assert len(events) == 1 and events[0].kind == "error"
     await session.close()
+

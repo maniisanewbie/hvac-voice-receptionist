@@ -316,3 +316,4 @@ class VoiceAgentBridge:
                 task.cancel()
             with contextlib.suppress(Exception):
                 await asyncio.gather(*tasks, return_exceptions=True)
+

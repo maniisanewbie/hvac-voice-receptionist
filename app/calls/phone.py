@@ -854,3 +854,4 @@ class PhoneCallService:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+

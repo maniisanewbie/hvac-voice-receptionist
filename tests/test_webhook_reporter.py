@@ -374,3 +374,4 @@ async def test_failure_logs_never_leak_secret_signature_or_query(caplog) -> None
     assert SECRET not in text
     assert sig_hex not in text
     assert "token=hidden" not in text
+

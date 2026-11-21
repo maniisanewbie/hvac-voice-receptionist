@@ -92,3 +92,4 @@ Risks:
 - `billed_seconds` is kept with `max()` across reattaches, assuming cumulative
   per-connection usage; if OpenAI ever reports per-attachment usage instead,
   the report would undercount.
+

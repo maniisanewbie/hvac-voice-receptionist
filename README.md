@@ -104,6 +104,8 @@ certify those external parts.
 | `PHONE_MIN_VIABLE_CALL_SECONDS` | A configured call cap below this floor is rejected SIP 486 before accept (default 20). |
 | `CALL_REPORT_PATH` | Append one JSON line per finished call (intake + outcome) to this file. Contains caller PII; unset disables reporting. |
 | `WORK_CALENDAR_PATH` | Local JSONL queue for pending appointment requests (the stand-in work calendar). |
+| `GOOGLE_CALENDAR_ID` | Platform-level Google Calendar for pending appointment requests (per-tenant `calendar` blocks override). |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` / `GOOGLE_SERVICE_ACCOUNT_FILE` | Service-account key, as pasted JSON or a file path. Exactly one is required with `GOOGLE_CALENDAR_ID`. |
 | `OWNER_DASHBOARD_TOKEN` | Shared read-only token for `GET /owner`. Unset disables the page entirely (404). |
 | `CALL_LOG_PATH` | JSONL log of ended calls the owner dashboard reads (default `reports/call_log.jsonl`). Contains caller PII. |
 | `BUSINESS_NAME` / `BUSINESS_ASSISTANT_NAME` / `BUSINESS_SERVICE_AREA` / `BUSINESS_HOURS` / `BUSINESS_TIMEZONE` | Single-tenant business profile. |
@@ -176,10 +178,13 @@ The browser client picks the tenant from the page URL: `/?tenant=<id>`
 
 When a call ends (phone or browser), the finished intake — caller details,
 issue, urgency, appointment request, transfer/message — is dispatched as a
-`CallReport` to the tenant's reporting sink. Today the only sink is a local
+`CallReport` to the tenant's reporting sink. Sinks: a local
 JSONL file (`CALL_REPORT_PATH`, or a per-tenant `reporting` block:
-`{"type": "jsonl", "path": "..."}`); paths are relative to the server
-working directory. **Reporting is opt-in**: with nothing configured, no
+`{"type": "jsonl", "path": "..."}`), email to the shop
+(`REPORT_EMAIL_TO` + `SMTP_*`, or per-tenant `{"type": "email", "to": [...]}`;
+the recipient can be a carrier email-to-SMS gateway address so the owner
+gets a text), and an operator-owned webhook (`REPORT_WEBHOOK_URL`). JSONL
+paths are relative to the server working directory. **Reporting is opt-in**: with nothing configured, no
 report is produced — test calls are safe before you wire it. Report files
 contain caller PII; `reports/` and `*.jsonl` are gitignored.
 
@@ -187,11 +192,24 @@ contain caller PII; `reports/` and `*.jsonl` are gitignored.
 work calendar (`WORK_CALENDAR_PATH`, or per-tenant `calendar`:
 `{"type": "local", "path": "..."}`). Booking is always a *request* marked
 `pending_confirmation` — the agent never promises a time; staff confirm the
-slot with the caller. The `local` calendar appends JSONL queue entries and is
-the stand-in until a real provider (e.g. Google Calendar: free/busy lookup +
-pending events) is wired behind the same `WorkCalendar` boundary. Requests
-also appear in the call report, and `intake.appointment.calendar_ref` links
-the two.
+slot with the caller. The `local` calendar appends JSONL queue entries and
+needs no external account. The `google` calendar (per-tenant
+`{"type": "google", "calendar_id": "...", "service_account_file": "..."}`, or
+the platform-level `GOOGLE_CALENDAR_ID` + service-account env vars) creates a
+**tentative** event titled `PENDING:` on the contractor's own Google
+Calendar, with the full intake in the description and the request/call ids in
+private extended properties. Free-text windows like "tomorrow morning" map to
+a timed block in the tenant's timezone; a window with no day becomes an
+all-day `PENDING (UNSCHEDULED TIME):` entry today so staff see it and set the
+real time. Requests also appear in the call report, and
+`intake.appointment.calendar_ref` links the two (the Google event id when the
+Google calendar handled it).
+
+Google setup (free, no OAuth consent screen): create a Google Cloud service
+account, enable the Calendar API, download its JSON key, and have the
+contractor share their calendar with the service-account email using "Make
+changes to events". A failed insert raises, so the request still lands in the
+intake and end-of-call report instead of disappearing.
 
 ## Owner dashboard
 
@@ -248,10 +266,11 @@ Telnyx, the call itself, and symptom-based troubleshooting).
 
 - Appointments are pending requests for staff to confirm — there is no real
   availability checking or confirmed booking yet. The work calendar is a
-  local JSONL queue; a real calendar provider (e.g. Google Calendar) is
-  pluggable behind `WorkCalendar` but not wired yet.
-- Call reports are delivered only to a local JSONL file (opt-in); no
-  CRM/email/Slack sinks yet. Report files contain caller PII.
+  local JSONL queue or the contractor's Google Calendar (tentative `PENDING:`
+  events); free/busy checking and confirmed booking remain open.
+- Call reports go to a local JSONL file, email (SMTP; dry-run until
+  credentials and REPORT_EMAIL_DRY_RUN=false), or an operator webhook (all
+  opt-in). No CRM/Slack sinks yet. Report files and emails contain caller PII.
 - Restarting the server (including `--reload`) hangs up active phone calls.
 - Webhook dedupe, `max_concurrent_calls`, and `phone_max_concurrent_calls`
   are tracked per process — run a single worker for now.
@@ -313,3 +332,4 @@ shutdown cleanup. Provider replies and the reasoning model are scripted; this
 test does not call OpenAI or Telnyx.
 
 See `AGENTS.md` for the architecture spec and project rules.
+

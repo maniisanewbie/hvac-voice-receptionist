@@ -137,3 +137,4 @@ async def test_first_call_flows_end_to_end(tmp_path) -> None:
     assert report["end_reason"] == "remote"
 
     await service.aclose()
+

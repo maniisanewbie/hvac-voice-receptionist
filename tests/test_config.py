@@ -70,3 +70,4 @@ def test_timeouts_reject_negative_and_nonfinite_values() -> None:
             with pytest.raises(ValidationError):
                 Settings(**{field: value})
         assert getattr(Settings(**{field: 0}), field) == 0
+

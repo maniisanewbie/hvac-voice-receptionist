@@ -23,3 +23,4 @@ class AudioFrame:
 
 AudioStream = AsyncIterator[AudioFrame]
 """Stream of audio frames; realtime transport is defined by the voice layer."""
+

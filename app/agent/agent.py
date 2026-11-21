@@ -138,3 +138,4 @@ async def check_reasoning_model(settings: Settings) -> None:
             "OPENAI_REASONING_MODEL %r is not available for the configured API key",
             model_name,
         )
+

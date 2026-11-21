@@ -204,3 +204,4 @@ involved, it's a plain signed HTTP POST.
 - While a dropped sideband is being re-attached (up to ~3 s), call events
   can arrive late; the bounded retry then falls back to transfer/hang-up
   rather than leaving a dead call.
+

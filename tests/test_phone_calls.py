@@ -1506,3 +1506,4 @@ async def test_stalled_progress_silent_when_progress_arrives(caplog) -> None:
         await wait_call(service, "live_lively")
 
     assert not any("No voice progress" in r.message for r in caplog.records)
+

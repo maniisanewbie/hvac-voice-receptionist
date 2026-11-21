@@ -221,6 +221,7 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
     """
     return {
         "type": "live",
+        "store": True,
         "model": settings.realtime_voice_model,
         "instructions": build_live_instructions(tenant.business),
         "input": build_initial_input(
@@ -568,3 +569,4 @@ class OpenAILiveSidebandSession(_LiveSessionBase):
         self._closed = True
         async with asyncio.timeout(CLOSE_TIMEOUT_SECONDS):
             await self._exit_stack.aclose()
+

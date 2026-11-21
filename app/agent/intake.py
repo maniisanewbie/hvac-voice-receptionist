@@ -81,3 +81,4 @@ class CallIntake(BaseModel):
         missing = ", ".join(self.missing_for_booking()) or "none"
         lines.append(f"- still needed before booking: {missing}")
         return "\n".join(lines)
+

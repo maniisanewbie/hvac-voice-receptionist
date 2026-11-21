@@ -251,3 +251,4 @@ def load_tenant_registry(settings: Settings) -> TenantRegistry:
         return InMemoryTenantRegistry([tenant], default_tenant_id=tenant.id)
 
     return ReloadingTenantRegistry(settings)
+

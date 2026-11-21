@@ -46,3 +46,4 @@ def test_ready_checks_enabled_tenants_and_shutdown() -> None:
         assert "PRIVATE" not in response.text
         app.state.phone_calls.closing = True
         assert client.get("/ready").status_code == 503
+

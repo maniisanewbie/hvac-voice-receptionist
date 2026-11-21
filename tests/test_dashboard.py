@@ -233,3 +233,4 @@ def test_dashboard_is_get_only(tmp_path: Path) -> None:
         for method in (client.post, client.put, client.delete):
             response = method("/owner", headers=AUTH_COOKIE)
             assert response.status_code == 405
+

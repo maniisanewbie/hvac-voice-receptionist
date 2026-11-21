@@ -614,3 +614,4 @@ uvx pyright@1.1.408 --pythonpath .venv/bin/python app   # expect 0 errors
   quick tunnel expired, so restart it and update the OpenAI webhook URL.
 - Before a phone test, make sure no stale `uvicorn` with old code is still
   listening (`lsof -nP -iTCP -sTCP:LISTEN`).
+

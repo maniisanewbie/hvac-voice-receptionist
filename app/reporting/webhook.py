@@ -301,3 +301,4 @@ class WebhookCallReporter:
         finally:
             if owns_client:
                 await client.aclose()
+

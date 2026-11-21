@@ -96,6 +96,25 @@ class Settings(BaseSettings):
     call_report_path: Path | None = None
     work_calendar_path: Path | None = None
 
+    # Platform-level Google Calendar for pending appointment requests
+    # (per-tenant "calendar" blocks override). A broken credential logs and
+    # falls back so calls keep answering; preflight --env flags it.
+    google_calendar_id: str | None = None
+    google_service_account_json: SecretStr | None = None
+    google_service_account_file: Path | None = None
+
+    # Optional email delivery of finished call reports to the shop (owner's
+    # mailbox or a carrier email-to-SMS gateway address). Off when
+    # `report_email_to` is unset. Dry-run defaults on; live sends require
+    # SMTP_USERNAME + SMTP_PASSWORD (a Gmail app password works).
+    report_email_to: str | None = None
+    report_email_from: str | None = None
+    report_email_dry_run: bool = True
+    smtp_host: str | None = None
+    smtp_port: int = 465
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+
     # Optional webhook delivery of finished call reports to an operator-owned
     # endpoint. Off when `report_webhook_url` is unset. `report_webhook_dry_run`
     # defaults on so configuring a URL alone never sends traffic; disable it to
@@ -130,3 +149,4 @@ class Settings(BaseSettings):
 
 def get_settings() -> Settings:
     return Settings()
+

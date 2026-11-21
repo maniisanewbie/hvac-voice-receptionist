@@ -79,3 +79,4 @@ def called_number(headers: tuple[SipHeader, ...] | list[SipHeader]) -> str | Non
 def sip_call_id(headers: tuple[SipHeader, ...] | list[SipHeader]) -> str | None:
     values = header_values(headers, "Call-ID")
     return values[0] if values else None
+

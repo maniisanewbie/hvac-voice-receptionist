@@ -139,3 +139,4 @@ def test_tenant_reporting_config_validation(tmp_path: Path) -> None:
         make_tenant(reporting={"type": "carrier-pigeon", "path": "x.jsonl"})
     with pytest.raises(ValidationError):
         make_tenant(reporting={"type": "jsonl", "path": "x.jsonl", "surprise": 1})
+

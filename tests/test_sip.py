@@ -82,3 +82,4 @@ def test_normalize_e164_strict_vs_lenient() -> None:
     assert normalize_e164("15555550101", allow_missing_plus=True) == "+15555550101"
     assert normalize_e164("abc") is None
     assert normalize_e164("+0123456789") is None
+

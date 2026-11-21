@@ -10,3 +10,4 @@ def configure_logging(level: int | str = logging.INFO) -> None:
     sensitive conversation content.
     """
     logging.basicConfig(level=level, format=LOG_FORMAT)
+

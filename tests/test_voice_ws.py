@@ -210,3 +210,4 @@ def test_default_tenant_query_param_works() -> None:
         with client.websocket_connect("/ws/voice?tenant=default") as ws:
             message = ws.receive_json()
     assert message["type"] == "error"
+

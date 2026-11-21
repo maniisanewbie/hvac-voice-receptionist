@@ -41,3 +41,4 @@ class BusinessProfile(BaseModel):
 
     def local_now(self) -> datetime:
         return datetime.now(ZoneInfo(self.timezone))
+

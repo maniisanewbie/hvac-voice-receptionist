@@ -9,15 +9,44 @@
         "hours": "Monday to Friday, 8 AM to 6 PM",
         "timezone": "America/Chicago"
       },
-      "phone_numbers": ["+15555550101"],
+      "phone_numbers": [
+        "+15555550101"
+      ],
       "voice": "marin",
       "greeting_fixture_file": "assets/examples/greeting-acme-en.pcm",
       "transfer_target_uri": "tel:+15555550199",
       "max_concurrent_calls": 5,
       "openai_api_key": "",
       "openai_webhook_secret": "",
-      "reporting": {"type": "jsonl", "path": "reports/acme-calls.jsonl"},
-      "calendar": {"type": "local", "path": "reports/acme-appointments.jsonl"}
+      "reporting": {
+        "type": "email",
+        "to": [
+          "owner@acmeheating.example",
+          "15555550199@txt.att.net"
+        ]
+      },
+      "calendar": {
+        "type": "local",
+        "path": "reports/acme-appointments.jsonl"
+      }
+    },
+    {
+      "id": "lakeside-heating",
+      "business": {
+        "name": "Lakeside Heating & Cooling",
+        "assistant_name": "Riley",
+        "service_area": "Lakeside county",
+        "hours": "Monday to Saturday, 7 AM to 7 PM",
+        "timezone": "America/Chicago"
+      },
+      "phone_numbers": [
+        "+15555550103"
+      ],
+      "calendar": {
+        "type": "google",
+        "calendar_id": "lakeside.heating@gmail.com",
+        "service_account_file": "secrets/lakeside-service-account.json"
+      }
     },
     {
       "id": "cool-breeze",
@@ -28,7 +57,9 @@
         "hours": "24/7",
         "timezone": "America/Denver"
       },
-      "phone_numbers": ["+15555550102"],
+      "phone_numbers": [
+        "+15555550102"
+      ],
       "transfer_target_uri": "sip:oncall@pbx.example.com"
     }
   ]

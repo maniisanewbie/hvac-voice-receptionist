@@ -100,8 +100,14 @@ def reporter_for(tenant: Tenant | None, settings: Settings) -> CallReporter:
     """
     config = tenant.reporting if tenant is not None else None
     if config is not None:
-        return _reporter_from_config(config)
+        return _reporter_from_config(config, settings)
     reporters: list[CallReporter] = []
+    if settings.report_email_to is not None:
+        from app.reporting.email import email_reporter_from_settings
+
+        email_reporter = email_reporter_from_settings(settings)
+        if email_reporter is not None:
+            reporters.append(email_reporter)
     if settings.report_webhook_url is not None:
         from app.reporting.webhook import WebhookCallReporter
 
@@ -124,9 +130,32 @@ def reporter_for(tenant: Tenant | None, settings: Settings) -> CallReporter:
     return CompositeCallReporter(reporters)
 
 
-def _reporter_from_config(config: ReportingConfig) -> CallReporter:
+def _reporter_from_config(config: ReportingConfig, settings: Settings) -> CallReporter:
     if config.type == "jsonl":
         return JsonlCallReporter(config.path)
+    if config.type == "email":
+        from app.reporting.email import EmailCallReporter
+
+        password = (
+            settings.smtp_password.get_secret_value()
+            if settings.smtp_password is not None
+            else None
+        )
+        dry_run = settings.report_email_dry_run
+        if not dry_run and not (settings.smtp_username and password):
+            raise ValueError(
+                "Tenant email reporting with REPORT_EMAIL_DRY_RUN=false requires "
+                "SMTP_USERNAME and SMTP_PASSWORD"
+            )
+        return EmailCallReporter(
+            to=list(config.to),
+            username=settings.smtp_username or "",
+            password=password,
+            sender=settings.report_email_from,
+            host=settings.smtp_host or "smtp.gmail.com",
+            port=settings.smtp_port,
+            dry_run=dry_run,
+        )
     raise ValueError(f"Unsupported reporting type: {config.type}")
 
 
@@ -166,3 +195,4 @@ async def report_call(
         await deps.reporter.report(report)
     except Exception as exc:
         logger.warning("Call report delivery failed (%s)", type(exc).__name__)
+

@@ -52,3 +52,28 @@ async def openai_tenant_webhook(
     request: Request, tenant_id: Annotated[str, Path()]
 ) -> JSONResponse:
     return await _receive(request, tenant_id=tenant_id)
+
+
+@router.post("/webhooks/telnyx")
+async def telnyx_webhook(request: Request) -> JSONResponse:
+    """Telnyx Call Control event sink for outbound test-call legs.
+
+    Acknowledges events with a 200 and no commands so the outbound leg stays
+    up while the real call flows through OpenAI; the leg itself is managed
+    via the Call Control API (hangup). Logs only the event type, never phone
+    numbers or payloads.
+    """
+    event_type = "unknown"
+    try:
+        payload = await request.json()
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            if isinstance(data, dict):
+                record = data.get("event_type")
+                if isinstance(record, str) and record:
+                    event_type = record
+    except Exception:
+        pass
+    logger.info("Telnyx call-control event: %s", event_type)
+    return JSONResponse({"status": "ok"}, status_code=200)
+

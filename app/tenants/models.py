@@ -13,6 +13,7 @@ from pydantic import (
     SecretStr,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 
 from app.business.profile import BusinessProfile
@@ -30,8 +31,8 @@ def _blank_to_none(value: object) -> object:
     return value
 
 
-class ReportingConfig(BaseModel):
-    """Where a tenant's finished-call reports go; `jsonl` appends to `path`.
+class JsonlReportingConfig(BaseModel):
+    """Append each finished-call report as one JSON line to `path`.
 
     Relative paths resolve against the server working directory. Report lines
     contain caller PII — keep the file out of version control.
@@ -39,21 +40,74 @@ class ReportingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["jsonl"] = "jsonl"
+    type: Literal["jsonl"]
     path: Path
 
 
-class CalendarConfig(BaseModel):
-    """The tenant's work calendar for appointment requests.
+class EmailReportingConfig(BaseModel):
+    """Email each finished-call report to the shop (e.g. the owner's mailbox,
+    or a carrier email-to-SMS gateway address like 3175550100@txt.att.net).
 
-    `local` appends pending requests as JSON lines to `path` — the stand-in
-    until a real calendar provider (e.g. `google`) joins this union.
+    Uses the platform SMTP_* credentials; delivery stays dry-run until
+    REPORT_EMAIL_DRY_RUN=false with SMTP_USERNAME and SMTP_PASSWORD set.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["local"] = "local"
+    type: Literal["email"]
+    to: list[str] = Field(min_length=1)
+
+
+ReportingConfig = Annotated[
+    JsonlReportingConfig | EmailReportingConfig, Field(discriminator="type")
+]
+"""Where a tenant's finished-call reports go: `jsonl` file or `email`."""
+
+
+class LocalCalendarConfig(BaseModel):
+    """A JSONL queue of pending appointment requests — the offline stand-in."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["local"]
     path: Path
+
+
+class GoogleCalendarConfig(BaseModel):
+    """The contractor's own Google Calendar, reached through a service account.
+
+    Exactly one credential source is required: `service_account_json` (the key
+    file's contents) or `service_account_file` (a path to it, resolved against
+    the server working directory). The contractor shares their calendar with
+    the service-account email with "Make changes to events".
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["google"]
+    calendar_id: str = Field(min_length=1)
+    service_account_json: SecretStr | None = None
+    service_account_file: Path | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one_credential(self) -> GoogleCalendarConfig:
+        if (self.service_account_json is None) == (self.service_account_file is None):
+            raise ValueError(
+                "Google calendar needs exactly one of service_account_json or "
+                "service_account_file"
+            )
+        return self
+
+    @field_validator("service_account_json", mode="before")
+    @classmethod
+    def _blank_secret_to_none(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+
+CalendarConfig = Annotated[
+    LocalCalendarConfig | GoogleCalendarConfig, Field(discriminator="type")
+]
+"""The tenant's work calendar for appointment requests: `local` or `google`."""
 
 
 class Tenant(BaseModel):
@@ -149,3 +203,4 @@ def openai_webhook_secret_for(tenant: Tenant | None, settings: Settings) -> Secr
     if tenant is not None and tenant.openai_webhook_secret is not None:
         return tenant.openai_webhook_secret
     return settings.openai_webhook_secret
+

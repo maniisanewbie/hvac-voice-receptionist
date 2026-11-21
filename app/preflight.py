@@ -61,7 +61,12 @@ def check_phone_configuration(
             warnings.append(
                 f"{tenant.id}: no work calendar; appointment requests are not dispatched to staff"
             )
-        if tenant.reporting is None and settings.call_report_path is None:
+        if (
+            tenant.reporting is None
+            and settings.call_report_path is None
+            and settings.report_email_to is None
+            and settings.report_webhook_url is None
+        ):
             warnings.append(
                 f"{tenant.id}: no call-report destination; call intakes are not delivered anywhere"
             )
@@ -155,11 +160,64 @@ def check_environment(settings: Settings) -> EnvContractReport:
             problems.append(problem)
         else:
             notes.append(f"{name} writes to {path}")
+    if settings.report_email_to is not None:
+        if settings.report_email_dry_run:
+            notes.append("call-report email delivery is dry-run only (nothing is sent)")
+        elif not (settings.smtp_username and settings.smtp_password):
+            problems.append(
+                "REPORT_EMAIL_DRY_RUN=false needs SMTP_USERNAME and SMTP_PASSWORD"
+            )
+        else:
+            notes.append(
+                f"call-report email delivery live via "
+                f"{settings.smtp_host or 'smtp.gmail.com'} to {settings.report_email_to}"
+            )
+    if settings.google_calendar_id is not None:
+        _check_google_calendar_env(settings, problems, notes)
     if settings.tenants_file is not None and not settings.tenants_file.exists():
         problems.append(f"TENANTS_FILE {settings.tenants_file} does not exist")
     if settings.webhook_only:
         notes.append("WEBHOOK_ONLY is on — only the webhook routes are exposed")
     return EnvContractReport(not problems, problems, notes)
+
+
+def _check_google_calendar_env(
+    settings: Settings, problems: list[str], notes: list[str]
+) -> None:
+    """Local-only sanity checks for the Google work calendar; no network, no secrets out."""
+    has_json = settings.google_service_account_json is not None
+    has_file = settings.google_service_account_file is not None
+    if has_json == has_file:
+        problems.append(
+            "GOOGLE_CALENDAR_ID needs exactly one of GOOGLE_SERVICE_ACCOUNT_JSON or "
+            "GOOGLE_SERVICE_ACCOUNT_FILE"
+        )
+        return
+    if has_file and settings.google_service_account_file is not None:
+        path = settings.google_service_account_file
+        if not path.is_file():
+            problems.append(f"GOOGLE_SERVICE_ACCOUNT_FILE {path} does not exist")
+            return
+        raw: str | None = path.read_text(encoding="utf-8")
+    elif has_json and settings.google_service_account_json is not None:
+        raw = settings.google_service_account_json.get_secret_value()
+    else:
+        raw = None
+    try:
+        parsed = json.loads(raw or "")
+    except json.JSONDecodeError:
+        problems.append("Google service-account credential is not valid JSON")
+        return
+    for field_name in ("client_email", "private_key", "token_uri"):
+        if not isinstance(parsed, dict) or not parsed.get(field_name):
+            problems.append(
+                f"Google service-account credential is missing {field_name!r}"
+            )
+            return
+    notes.append(
+        "Google Calendar work calendar enabled — pending appointment requests land "
+        "as tentative events on the shared calendar"
+    )
 
 
 def print_env_report(report: EnvContractReport) -> None:
@@ -391,3 +449,4 @@ if __name__ == "__main__":
     raise SystemExit(
         asyncio.run(run(live=args.live, tenant_id=args.tenant, auth=args.auth, env=args.env))
     )
+

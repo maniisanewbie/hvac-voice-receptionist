@@ -24,3 +24,4 @@ def log_call_summary(deps: AgentDependencies) -> None:
         intake.transfer_requested,
         ",".join(intake.missing_for_booking()) or "none",
     )
+

@@ -135,3 +135,4 @@ async def test_model_check_reports_rejected_key_loudly(monkeypatch, caplog) -> N
     assert record.levelname == "ERROR"
     assert "REALTIME_VOICE_API_KEY was rejected" in record.getMessage()
     assert "PRIVATE" not in record.getMessage()
+
