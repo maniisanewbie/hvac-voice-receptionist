@@ -196,7 +196,8 @@ async def list_appointment_slots(
     if not getattr(calendar, "booking_enabled", False):
         return "Real slot booking is disabled. Offer a pending staff-confirmed request instead."
     try:
-        intake.offered_slots = await calendar.available_slots(start, end)
+        with ctx.deps.conversation.timings.measure("calendar_availability"):
+            intake.offered_slots = await calendar.available_slots(start, end)
     except Exception as exc:
         logger.warning("Calendar availability failed (%s)", type(exc).__name__)
         return "Availability could not be verified. Do not offer or promise any slots."
@@ -231,7 +232,8 @@ async def book_appointment_slot(
     window = f"{start.isoformat()} to {end.isoformat()}"
     intake.appointment = AppointmentRequest(preferred_window=window, slot=slot, status="unknown")
     try:
-        reference = await calendar.book_slot(_appointment_payload(ctx, window), slot)
+        with ctx.deps.conversation.timings.measure("calendar_reservation"):
+            reference = await calendar.book_slot(_appointment_payload(ctx, window), slot)
     except Exception as exc:
         logger.warning("Slot booking not confirmed (%s)", type(exc).__name__)
         return (

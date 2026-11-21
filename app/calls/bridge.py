@@ -142,10 +142,12 @@ class VoiceAgentBridge:
         self._transcript.clear()
         return "\n".join(lines)
 
-    async def _respond(self, text: str, delegation_id: str) -> None:
+    async def _respond(self, text: str, delegation_id: str) -> bool:
         try:
-            async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
-                await self._voice.send_response(text, delegation_id=delegation_id)
+            with self._deps.conversation.timings.measure("commentary_command"):
+                async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                    await self._voice.send_response(text, delegation_id=delegation_id)
+            return True
         except Exception as exc:
             logger.warning(
                 "Could not deliver response for delegation %s (%s)",
@@ -153,6 +155,7 @@ class VoiceAgentBridge:
                 type(exc).__name__,
             )
             self._delivery_failed.set()
+            return False
 
     async def _send_hold(self, delegation_id: str, sending: asyncio.Event) -> None:
         await asyncio.sleep(self._hold_after_seconds)
@@ -186,7 +189,8 @@ class VoiceAgentBridge:
     async def _run_turn(self, delegation_id: str) -> None:
         request = self._in_flight.get(delegation_id)
         if request is None:
-            await self._wait_for_transcript_settle()
+            with self._deps.conversation.timings.measure("transcript_settle"):
+                await self._wait_for_transcript_settle()
             if not self._has_user_speech():
                 self._transcript.clear()
                 await self._respond(EMPTY_REQUEST_FALLBACK, delegation_id)
@@ -216,7 +220,11 @@ class VoiceAgentBridge:
             answered = True
         finally:
             await self._finish_hold(hold, sending)
-        await self._respond(reply, delegation_id)
+        delivered = await self._respond(reply, delegation_id)
+        # Server-local delegation processing, NOT speech-end to first audio.
+        self._deps.conversation.timings.record(
+            "backend_to_commentary_command", started, "ok" if answered and delivered else "error"
+        )
         if answered and self._on_turn_complete is not None:
             try:
                 async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
@@ -288,9 +296,7 @@ class VoiceAgentBridge:
         watchdog = (
             asyncio.create_task(self._idle_watchdog()) if self._idle_timeout_seconds > 0 else None
         )
-        cap = (
-            asyncio.create_task(self._session_cap()) if self._max_session_seconds > 0 else None
-        )
+        cap = asyncio.create_task(self._session_cap()) if self._max_session_seconds > 0 else None
         try:
             await asyncio.wait(
                 [t for t in (consumer, watchdog, cap, delivery_failed) if t is not None],
@@ -301,9 +307,7 @@ class VoiceAgentBridge:
             elif delivery_failed.done():
                 raise VoiceSessionError("Could not deliver the voice response.")
             elif cap is not None and cap.done():
-                logger.info(
-                    "Ending voice session at %.0fs session cap", self._max_session_seconds
-                )
+                logger.info("Ending voice session at %.0fs session cap", self._max_session_seconds)
                 await emit(SessionEvent(kind="ended", detail="session_cap"))
             else:
                 logger.info("Ending voice session after %.0fs idle", self._idle_timeout_seconds)
@@ -316,4 +320,3 @@ class VoiceAgentBridge:
                 task.cancel()
             with contextlib.suppress(Exception):
                 await asyncio.gather(*tasks, return_exceptions=True)
-

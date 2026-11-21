@@ -49,6 +49,7 @@ class CallReport(BaseModel):
     summary: str | None = None
     summary_status: str = "not_generated"
     state_source: str = "ephemeral"
+    timing_samples: list[dict[str, str | float]] = Field(default_factory=list)
     delivery_status: dict[str, str] = Field(default_factory=dict)
 
 
@@ -221,6 +222,7 @@ async def report_call(
         summary=summary,
         summary_status=summary_status,
         state_source=state_source,
+        timing_samples=list(deps.conversation.timings.samples),
         missing_for_booking=intake.missing_for_booking(),
         appointment_calendar_ref=appointment.calendar_ref if appointment else None,
     )

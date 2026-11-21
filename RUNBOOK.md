@@ -298,3 +298,31 @@ container image/Compose deployment must be built and smoke-tested before moving
 traffic. Live platform startup settings have NOT been changed. When approved,
 remove the Render Docker command override only as part of the verified rollout,
 not by resuming the old patched container.
+
+## Server timing diagnostics (not voice latency)
+
+Structured `call_timing` logs and each report's bounded `timing_samples` record
+monotonic durations in milliseconds, with no transcript or caller identifiers.
+Phases: transcript settle, state restore, backend reasoning/tools, state save,
+calendar availability/reservation, commentary command and backend-to-commentary
+command. The last phase starts AFTER transcript settling and includes durable
+state work. It is not a sum of the other samples. Samples can overlap. A
+commentary command is the command's completion, NOT first audio or proof that
+the caller heard it. Hold commands share the commentary phase. Error samples
+remain in aggregates and include timeouts/cancellation. Reattached interrupted
+requests are separate attempts; never treat them as unique successful turns.
+Only the latest 256 samples are kept per call; logs are needed for longer calls.
+
+Offline inspection: `python -m app.latency_report /path/to/server.log` outputs
+count, error count, p50 and nearest-rank p95 per phase. Small samples are not
+performance evidence. Local fake-model tests verify clocks and phase wiring;
+they do not establish production latency. No tuning of the 4-second hold,
+watchdogs or caps is included here. State saving can add up to its configured
+2.5-second bound to a turn and should be measured before rollout.
+
+Future paid voice test gate: approved capped call only. Measure caller speech
+end to first useful assistant audio using separate channels or synchronized
+provider audio timestamps, plus these server phases. Include interrupted and
+reconnected attempts and state/model/calendar failures. A mixed mono recording
+or a quiet interval alone cannot establish turn latency. Tune one cause at a
+time after a representative baseline, and retain truthful booking/error paths.

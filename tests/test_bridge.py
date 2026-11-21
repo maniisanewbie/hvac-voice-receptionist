@@ -438,3 +438,43 @@ async def test_agent_exception_does_not_log_caller_data(caplog) -> None:
     assert "PRIVATE_CALLER_DETAILS" not in caplog.text
     assert voice.responses == [(AGENT_ERROR_FALLBACK, "error")]
 
+
+async def test_server_phase_metrics_with_fake_voice_and_model() -> None:
+    def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="Test reply")])
+
+    deps, model = make_deps(model_fn)
+    voice = FakeVoiceSession()
+    bridge = VoiceAgentBridge(voice, deps, settle_seconds=0)
+    with deps.agent.override(model=model):
+        await bridge._handle_delegation("empty")
+        bridge._record_transcript(TranscriptEvent(role="user", text="Test request"))
+        await bridge._handle_delegation("test-turn")
+    samples = deps.conversation.timings.samples
+    assert {s["phase"] for s in samples} >= {
+        "transcript_settle",
+        "backend_reasoning_and_tools",
+        "commentary_command",
+        "backend_to_commentary_command",
+    }
+    assert all(s["elapsed_ms"] >= 0 and s["outcome"] == "ok" for s in samples)
+    assert all("Test request" not in str(s) for s in samples)
+
+
+async def test_failed_command_is_not_successful_turn_metric() -> None:
+    class FailingVoice(FakeVoiceSession):
+        async def send_response(self, text: str, *, delegation_id: str) -> None:
+            raise ConnectionError("fake disconnect")
+
+    def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="Test reply")])
+
+    deps, model = make_deps(model_fn)
+    bridge = VoiceAgentBridge(FailingVoice(), deps, settle_seconds=0)
+    bridge._record_transcript(TranscriptEvent(role="user", text="Test request"))
+    with deps.agent.override(model=model):
+        await bridge._handle_delegation("failure")
+    samples = deps.conversation.timings.samples
+    assert next(s for s in samples if s["phase"] == "commentary_command")["outcome"] == "error"
+    assert samples[-1]["phase"] == "backend_to_commentary_command"
+    assert samples[-1]["outcome"] == "error"

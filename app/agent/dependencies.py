@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from app.agent.intake import CallIntake
+from app.core.timing import TimingRecorder
 from app.reporting.report import CallReporter, NoCallReporter
 from app.scheduling.calendar import NoWorkCalendar, WorkCalendar
 from app.telephony.call import CallContext, CallControl, NoCallControl
@@ -25,6 +26,7 @@ class ConversationState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     state_loaded: bool = False
     state_persisted: bool = False
+    timings: TimingRecorder = field(default_factory=TimingRecorder)
 
 
 @dataclass
@@ -46,4 +48,3 @@ class AgentDependencies:
     reporter: CallReporter = field(default_factory=NoCallReporter)
     conversation: ConversationState = field(default_factory=ConversationState)
     intake: CallIntake = field(default_factory=CallIntake)
-
