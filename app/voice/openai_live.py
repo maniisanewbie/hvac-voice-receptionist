@@ -111,6 +111,9 @@ policies; the backend provides every answer.
 Delegate before giving an answer that depends on backend work.
 Do not guess the result while waiting.
 When the backend result arrives, say it in your own natural words without adding facts.
+Do not ask again for details already recorded. If the caller says later, does not know, \
+or declines a detail, delegate that preference so the backend remembers it. Do not \
+restart intake or repeat the same question after an interruption or correction.
 """
 
 

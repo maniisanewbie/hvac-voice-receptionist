@@ -31,6 +31,17 @@ STATIC_DIR = Path(__file__).parent / "static"
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     app.state.settings = settings
+    if settings.call_state_database_url is not None:
+        from app.agent.state import PostgresCallStateStore
+
+        store = PostgresCallStateStore(settings.call_state_database_url.get_secret_value())
+        try:
+            async with asyncio.timeout(settings.call_state_timeout_seconds):
+                await store.initialize()
+        except Exception as exc:
+            # Never claim persistence is active when startup could not initialize it.
+            logger.error("Postgres call state unavailable (%s)", type(exc).__name__)
+
     app.state.tenants = load_tenant_registry(settings)
     async with contextlib.AsyncExitStack() as resources:
         if (

@@ -205,3 +205,24 @@ involved, it's a plain signed HTTP POST.
   can arrive late; the bounded retry then falls back to transfer/hang-up
   rather than leaving a dead call.
 
+
+## Per-call memory
+
+Set secret `CALL_STATE_DATABASE_URL` to a restricted Postgres connection string.
+Startup creates the call_state table; every backend turn upserts structured
+intake, including partial updates when a model fails. Database access is bounded
+by CALL_STATE_TIMEOUT_SECONDS. Failures log a PII-free warning and leave the
+active call's in-memory state intact, but persistence must not be claimed.
+Without a DSN the app is explicitly ephemeral. No SQLite fallback is used.
+
+Restore requires the same tenant and opaque provider session (or browser call
+ID). Caller ID is not identity, and never joins records across calls. This is
+structured call memory, not Mem0/pgvector or returning-customer recognition.
+The process still needs a live voice session to continue a call. Model history
+is not persisted. Set the retention policy before customer use; the store has
+an explicit delete_older_than(days) operation, not an unapproved deletion timer.
+Keep database backups restricted as caller PII.
+
+Unknown, deferred and declined details are separate states. Deferred values
+remain missing for booking but must not be repeatedly requested unless the
+caller reopens them. Model compliance still needs an authorized voice test.

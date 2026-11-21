@@ -90,14 +90,39 @@ async def process_user_message(message: str, dependencies: AgentDependencies) ->
     """
     conversation = dependencies.conversation
     async with conversation.lock:
-        async with asyncio.timeout(AGENT_TIMEOUT_SECONDS):
-            result = await dependencies.agent.run(
-                build_turn_prompt(message, dependencies),
-                deps=dependencies,
-                message_history=list(conversation.messages),
-            )
-        conversation.messages.extend(result.new_messages())
-        trim_history(conversation.messages)
+        from app.agent.state import PostgresCallStateStore, state_key
+
+        dsn = dependencies.settings.call_state_database_url
+        store = PostgresCallStateStore(dsn.get_secret_value()) if dsn else None
+        call = dependencies.call
+        timeout = dependencies.settings.call_state_timeout_seconds
+        if store is not None and not conversation.state_loaded:
+            try:
+                async with asyncio.timeout(timeout):
+                    restored = await store.load(call.tenant_id, state_key(call))
+                if restored is not None and dependencies.intake == type(restored)():
+                    dependencies.intake = restored
+            except Exception as exc:
+                logger.warning("Call state restore failed (%s)", type(exc).__name__)
+            conversation.state_loaded = True
+        try:
+            async with asyncio.timeout(AGENT_TIMEOUT_SECONDS):
+                result = await dependencies.agent.run(
+                    build_turn_prompt(message, dependencies),
+                    deps=dependencies,
+                    message_history=list(conversation.messages),
+                )
+            conversation.messages.extend(result.new_messages())
+            trim_history(conversation.messages)
+        finally:
+            conversation.state_persisted = False
+            if store is not None:
+                try:
+                    async with asyncio.timeout(timeout):
+                        await store.save(call.tenant_id, state_key(call), dependencies.intake)
+                    conversation.state_persisted = True
+                except Exception as exc:
+                    logger.warning("Call state save failed (%s)", type(exc).__name__)
     return result.output.strip()
 
 

@@ -58,6 +58,11 @@ class CallIntake(BaseModel):
     appointment: AppointmentRequest | None = None
     transfer_requested: bool = False
     message_for_staff: str | None = None
+    # A missing value is different from a caller who cannot or will not give it.
+    deferred_fields: dict[IntakeField, Literal["later", "declined"]] = Field(default_factory=dict)
+
+    def next_fields(self) -> list[IntakeField]:
+        return [name for name in self.missing_for_booking() if name not in self.deferred_fields]
 
     def missing_for_booking(self) -> list[IntakeField]:
         return [name for name in REQUIRED_FOR_BOOKING if not getattr(self, name)]
@@ -78,6 +83,11 @@ class CallIntake(BaseModel):
         lines = [f"- {label}: {value}" for label, value in known.items() if value]
         if self.transfer_requested:
             lines.append("- caller asked for a person")
+        for name, status in self.deferred_fields.items():
+            if not getattr(self, name):
+                lines.append(f"- {name}: {status}; do not ask again unless caller reopens it")
+        next_fields = ", ".join(self.next_fields()) or "none; offer staff follow-up"
+        lines.append(f"- next eligible fields to ask: {next_fields}")
         missing = ", ".join(self.missing_for_booking()) or "none"
         lines.append(f"- still needed before booking: {missing}")
         return "\n".join(lines)

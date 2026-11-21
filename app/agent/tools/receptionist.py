@@ -9,11 +9,12 @@ transfer that did not occur.
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 from pydantic_ai import RunContext, Tool
 
 from app.agent.dependencies import AgentDependencies
-from app.agent.intake import AppointmentRequest, SafetyHazard, Urgency
+from app.agent.intake import AppointmentRequest, IntakeField, SafetyHazard, Urgency
 from app.scheduling.calendar import PendingAppointmentRequest
 
 logger = logging.getLogger(__name__)
@@ -54,8 +55,29 @@ async def update_call_intake(
     for name, value in updates.items():
         if (cleaned := _clean(value)) is not None:
             setattr(intake, name, cleaned)
+            intake.deferred_fields.pop(name, None)
     missing = intake.missing_for_booking()
     return f"Recorded. Still needed before booking: {', '.join(missing) or 'nothing'}."
+
+
+async def defer_call_intake_fields(
+    ctx: RunContext[AgentDependencies],
+    fields: list[IntakeField],
+    status: Literal["later", "declined"],
+) -> str:
+    """Record an explicit refusal or request to give a detail later.
+
+    Only use when the caller said they cannot give a field now or declined it.
+    Never erase an existing value. Do not repeatedly ask a deferred question;
+    move to another field or offer staff follow-up. The value remains required
+    for booking, and this action does not confirm any appointment.
+    """
+    intake = ctx.deps.intake
+    for name in fields:
+        if not getattr(intake, name):
+            intake.deferred_fields[name] = status
+    eligible = ", ".join(intake.next_fields()) or "none; offer staff follow-up"
+    return f"Caller preference recorded. Do not ask deferred fields again. Next: {eligible}."
 
 
 async def set_urgency(ctx: RunContext[AgentDependencies], urgency: Urgency, reason: str) -> str:
@@ -162,6 +184,7 @@ async def leave_message_for_staff(ctx: RunContext[AgentDependencies], message: s
 
 RECEPTIONIST_TOOLS: list[Tool[AgentDependencies]] = [
     Tool(update_call_intake),
+    Tool(defer_call_intake_fields),
     Tool(set_urgency),
     Tool(flag_safety_emergency),
     Tool(request_appointment),

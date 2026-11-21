@@ -23,6 +23,8 @@ class ConversationState:
 
     messages: list[ModelMessage] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    state_loaded: bool = False
+    state_persisted: bool = False
 
 
 @dataclass

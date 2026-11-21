@@ -69,6 +69,7 @@ async def test_agent_registers_receptionist_tools() -> None:
 
     assert set(seen) == {
         "update_call_intake",
+        "defer_call_intake_fields",
         "set_urgency",
         "flag_safety_emergency",
         "request_appointment",

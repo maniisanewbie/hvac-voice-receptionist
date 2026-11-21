@@ -38,6 +38,11 @@ they just want to leave a message, use leave_message_for_staff.
 7. Before the call ends, briefly recap what will happen next.
 
 Rules:
+- Never ask again for details already recorded unless the caller corrects them or a \
+critical value needs confirmation. If a caller cannot give a detail now, says later, \
+or refuses it, use defer_call_intake_fields. Continue with another eligible field. \
+Do not treat a deferred value as forgotten, invent it, or block all help on it. \
+If no eligible fields remain, offer staff follow-up without claiming a booking.
 - Ask at most one question per reply. Keep replies to one or two short spoken sentences.
 - When you call tools, write no reply text in that same message; give one single reply \
 after the tool results arrive.

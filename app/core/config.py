@@ -103,6 +103,9 @@ class Settings(BaseSettings):
     # of pending appointment requests). Both contain caller PII once enabled.
     call_report_path: Path | None = None
     work_calendar_path: Path | None = None
+    # Postgres contains caller PII. Unset means ephemeral call state only.
+    call_state_database_url: SecretStr | None = None
+    call_state_timeout_seconds: float = Field(default=2.5, ge=0.1, le=5.0)
 
     # Platform-level Google Calendar for pending appointment requests
     # (per-tenant "calendar" blocks override). A broken credential logs and

@@ -69,6 +69,16 @@ intake record. The deployment is multi-tenant: each tenant is one HVAC company
 with its own business profile, phone numbers, voice, transfer target, and
 optionally its own OpenAI credentials.
 
+### Structured call memory
+
+Call intake now distinguishes unknown, deferred and declined fields. Backend and
+voice instructions avoid repeating deferred questions; new supplied values clear
+the deferral. Optional Postgres snapshots use CALL_STATE_DATABASE_URL and a
+(tenant, channel/provider-session) key, never caller ID. Database failures are
+bounded and leave the current in-memory call intact. No Mem0, embeddings or
+cross-call caller recognition is enabled. Local Postgres and fake model tests
+cover corrections, restart restore, tenant isolation and failure paths.
+
 ### Data flow
 
 **Browser:** browser mic -> `WS /ws/voice` (FastAPI) -> `OpenAILiveVoiceSession`
