@@ -117,21 +117,15 @@ class WebhookCallReporter:
             return None
         if not self._allow_insecure:
             if scheme != "https":
-                logger.warning(
-                    "Report webhook refused: scheme %r is not https", scheme
-                )
+                logger.warning("Report webhook refused: scheme %r is not https", scheme)
                 return None
             if _is_blocked_hostname(host):
-                logger.warning(
-                    "Report webhook refused: target host is internal (%s)", host
-                )
+                logger.warning("Report webhook refused: target host is internal (%s)", host)
                 return None
         # netloc is safe here: userinfo was rejected above.
         return f"{scheme}://{parts.netloc}{parts.path or '/'}", host
 
-    async def _pin_target(
-        self, host: str
-    ) -> tuple[str, dict[str, str], dict[str, str]] | None:
+    async def _pin_target(self, host: str) -> tuple[str, dict[str, str], dict[str, str]] | None:
         """Resolve once, validate, and pin the connection to a checked IP.
 
         Returns (connect_url, extra_headers, request_extensions). The
@@ -152,9 +146,7 @@ class WebhookCallReporter:
             # certificate verification applies to the IP itself.
             if literal_ip.is_global:
                 return self._url, {}, {}
-            logger.warning(
-                "Report webhook refused: literal target IP is not global"
-            )
+            logger.warning("Report webhook refused: literal target IP is not global")
             return None
         try:
             addresses = await self._resolver(host)
@@ -182,9 +174,7 @@ class WebhookCallReporter:
         except ValueError:
             port = None
         default_port = 443 if parts.scheme == "https" else 80
-        connect_netloc = (
-            ip_literal if port in (None, default_port) else f"{ip_literal}:{port}"
-        )
+        connect_netloc = ip_literal if port in (None, default_port) else f"{ip_literal}:{port}"
         connect_url = f"{parts.scheme}://{connect_netloc}{parts.path or '/'}"
         if parts.query:
             connect_url += f"?{parts.query}"
@@ -195,10 +185,10 @@ class WebhookCallReporter:
             {"sni_hostname": host},
         )
 
-    async def report(self, report: CallReport) -> None:
+    async def report(self, report: CallReport) -> str:
         checked = self._safe_target()
         if checked is None:
-            return
+            return "failed"
         target, host = checked
         body = report.model_dump_json().encode("utf-8")
         headers = {"Content-Type": "application/json"}
@@ -211,22 +201,23 @@ class WebhookCallReporter:
                 len(body),
                 "present" if self._secret else "absent",
             )
-            return
+            return "dry_run"
         if not self._secret:
             logger.warning(
                 "Report webhook refused: REPORT_WEBHOOK_SECRET is unset and "
                 "dry-run is off; failing closed"
             )
-            return
+            return "failed"
         send_url = self._url
         extensions: dict[str, str] = {}
         if not self._allow_insecure:
             pinned = await self._pin_target(host)
             if pinned is None:
-                return
+                return "failed"
             send_url, pin_headers, extensions = pinned
             headers.update(pin_headers)
-        await self._deliver(target, send_url, body, headers, extensions)
+        headers["Idempotency-Key"] = f"{report.tenant_id or 'default'}:{report.call_id}"
+        return await self._deliver(target, send_url, body, headers, extensions)
 
     async def _deliver(
         self,
@@ -235,7 +226,7 @@ class WebhookCallReporter:
         body: bytes,
         headers: dict[str, str],
         extensions: dict[str, str],
-    ) -> None:
+    ) -> str:
         timeout = httpx.Timeout(self._timeout, connect=self._timeout)
         client = self._client
         owns_client = client is None
@@ -257,9 +248,7 @@ class WebhookCallReporter:
                         extensions=extensions,
                     ) as response:
                         read = 0
-                        async for chunk in response.aiter_bytes(
-                            _MAX_RESPONSE_PREFIX_BYTES
-                        ):
+                        async for chunk in response.aiter_bytes(_MAX_RESPONSE_PREFIX_BYTES):
                             read += len(chunk)
                             if read >= _MAX_RESPONSE_PREFIX_BYTES:
                                 break
@@ -268,7 +257,7 @@ class WebhookCallReporter:
                 else:
                     if response.is_success:
                         logger.info("Report webhook POST %s succeeded", target)
-                        return
+                        return "accepted"
                     if response.is_redirect:
                         logger.warning(
                             "Report webhook POST %s got HTTP %d redirect; "
@@ -276,14 +265,14 @@ class WebhookCallReporter:
                             target,
                             response.status_code,
                         )
-                        return
+                        return "failed"
                     if not response.is_server_error:
                         logger.warning(
                             "Report webhook POST %s got HTTP %d; giving up",
                             target,
                             response.status_code,
                         )
-                        return
+                        return "failed"
                     detail = f"HTTP {response.status_code}"
                 if attempt < _MAX_ATTEMPTS:
                     logger.warning(
@@ -298,7 +287,7 @@ class WebhookCallReporter:
                         target,
                         detail,
                     )
+            return "unknown"
         finally:
             if owns_client:
                 await client.aclose()
-

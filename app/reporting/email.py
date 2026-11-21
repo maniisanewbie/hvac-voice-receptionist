@@ -51,7 +51,7 @@ def build_message(
         f"End reason: {_field(report.end_reason)}",
         "",
         f"Caller: {_field(intake.caller_name)}",
-        f"Callback: {_field(intake.callback_phone or report.caller_number)}",
+        f"Callback: {_field(intake.callback_phone)}",
         f"Service address: {_field(intake.service_address)}",
         f"System: {_field(intake.system_type)}",
         f"Issue: {_field(intake.issue_summary)}",
@@ -62,6 +62,8 @@ def build_message(
         lines.append(f"Preferred window: {intake.appointment.preferred_window}")
         if report.appointment_calendar_ref:
             lines.append(f"Calendar reference: {report.appointment_calendar_ref}")
+    if report.summary:
+        lines += ["", "Summary:", report.summary]
     if intake.message_for_staff:
         lines.append(f"Message for staff: {intake.message_for_staff}")
     if report.missing_for_booking:
@@ -101,7 +103,7 @@ class EmailCallReporter:
         self._port = port
         self._dry_run = dry_run
 
-    async def report(self, report: CallReport) -> None:
+    async def report(self, report: CallReport) -> str:
         message = build_message(report, to=self._to, sender=self._sender)
         if self._dry_run:
             logger.info(
@@ -110,17 +112,16 @@ class EmailCallReporter:
                 ", ".join(self._to),
                 message["Subject"],
             )
-            return
+            return "dry_run"
 
         def _send() -> None:
-            with smtplib.SMTP_SSL(
-                self._host, self._port, timeout=SMTP_TIMEOUT_SECONDS
-            ) as smtp:
+            with smtplib.SMTP_SSL(self._host, self._port, timeout=SMTP_TIMEOUT_SECONDS) as smtp:
                 smtp.login(self._username, self._password or "")
                 smtp.send_message(message)
 
         await asyncio.to_thread(_send)
-        logger.info("Emailed call report %s to %s", report.call_id, ", ".join(self._to))
+        logger.info("SMTP accepted call report %s", report.call_id)
+        return "accepted"
 
 
 def split_recipients(raw: str) -> list[str]:

@@ -38,6 +38,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             async with asyncio.timeout(settings.call_state_timeout_seconds):
                 await store.initialize()
+                from app.reporting.outbox import ReportOutbox
+
+                await ReportOutbox(settings.call_state_database_url.get_secret_value()).initialize()
         except Exception as exc:
             # Never claim persistence is active when startup could not initialize it.
             logger.error("Postgres call state unavailable (%s)", type(exc).__name__)
@@ -146,4 +149,3 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
-

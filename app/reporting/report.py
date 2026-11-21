@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.agent.intake import CallIntake, IntakeField
 from app.core.jsonl import append_jsonl
@@ -46,12 +46,16 @@ class CallReport(BaseModel):
     missing_for_booking: list[IntakeField]
     # Work-calendar reference of the submitted appointment request, if any.
     appointment_calendar_ref: str | None
+    summary: str | None = None
+    summary_status: str = "not_generated"
+    state_source: str = "ephemeral"
+    delivery_status: dict[str, str] = Field(default_factory=dict)
 
 
 class CallReporter(Protocol):
     """Destination for finished call reports (JSONL today; webhook/CRM later)."""
 
-    async def report(self, report: CallReport) -> None:
+    async def report(self, report: CallReport) -> str:
         """Deliver one call report."""
         ...
 
@@ -59,8 +63,8 @@ class CallReporter(Protocol):
 class NoCallReporter:
     """Reporting disabled: no destination is configured."""
 
-    async def report(self, report: CallReport) -> None:
-        return None
+    async def report(self, report: CallReport) -> str:
+        return "disabled"
 
 
 class JsonlCallReporter:
@@ -73,8 +77,9 @@ class JsonlCallReporter:
     def __init__(self, path: Path) -> None:
         self._path = path
 
-    async def report(self, report: CallReport) -> None:
+    async def report(self, report: CallReport) -> str:
         await asyncio.to_thread(append_jsonl, self._path, report.model_dump_json())
+        return "saved"
 
 
 class CompositeCallReporter:
@@ -83,12 +88,15 @@ class CompositeCallReporter:
     def __init__(self, reporters: list[CallReporter]) -> None:
         self._reporters = reporters
 
-    async def report(self, report: CallReport) -> None:
+    async def report(self, report: CallReport) -> str:
+        statuses = []
         for reporter in self._reporters:
             try:
-                await reporter.report(report)
+                statuses.append(await reporter.report(report))
             except Exception as exc:
                 logger.warning("Call report sink failed (%s)", type(exc).__name__)
+                statuses.append("unknown")
+        return "accepted" if all(s in ("accepted", "saved") for s in statuses) else "unknown"
 
 
 def reporter_for(tenant: Tenant | None, settings: Settings) -> CallReporter:
@@ -166,8 +174,39 @@ async def report_call(
     billed_seconds: float | None = None,
 ) -> None:
     """Dispatch the finished call's report; sink failures are logged, never raised."""
+    from app.agent.state import PostgresCallStateStore, state_key
+    from app.reporting.outbox import ReportOutbox, sink_id, sinks
+    from app.reporting.summary import generate_summary, render_facts, stored_facts
+
     call = deps.call
-    appointment = deps.intake.appointment
+    intake = deps.intake.model_copy(deep=True)
+    state_source = "ephemeral"
+    dsn = deps.settings.call_state_database_url
+    outbox = ReportOutbox(dsn.get_secret_value()) if dsn else None
+    if dsn:
+        try:
+            async with asyncio.timeout(deps.settings.call_state_timeout_seconds):
+                store = PostgresCallStateStore(dsn.get_secret_value())
+                # Persist final current facts, then summarize exactly that stored snapshot.
+                await store.save(call.tenant_id, state_key(call), intake)
+                intake = await store.load(call.tenant_id, state_key(call))
+                if intake is None:
+                    raise ValueError("Stored final call state missing")
+            state_source = "postgres"
+        except Exception as exc:
+            logger.warning("Final call persistence failed (%s)", type(exc).__name__)
+            intake = deps.intake.model_copy(deep=True)
+            state_source = "persistence_failed"
+    summary = render_facts(stored_facts(intake))
+    summary_status = "deterministic"
+    if state_source == "postgres":
+        try:
+            async with asyncio.timeout(deps.settings.call_summary_timeout_seconds):
+                summary, summary_status = await generate_summary(intake, deps.settings)
+        except Exception as exc:
+            logger.warning("Summary generation failed (%s)", type(exc).__name__)
+            summary_status = "fallback"
+    appointment = intake.appointment
     report = CallReport(
         call_id=call.call_id,
         channel=call.channel,
@@ -178,12 +217,46 @@ async def report_call(
         end_reason=end_reason,
         billed_seconds=billed_seconds,
         ended_at=datetime.now(UTC),
-        intake=deps.intake,
-        missing_for_booking=deps.intake.missing_for_booking(),
+        intake=intake,
+        summary=summary,
+        summary_status=summary_status,
+        state_source=state_source,
+        missing_for_booking=intake.missing_for_booking(),
         appointment_calendar_ref=appointment.calendar_ref if appointment else None,
     )
-    # The call log is the dashboard's always-on history; it is independent of
-    # the opt-in report sinks and survives restarts like they do.
+    reporters = sinks(deps.reporter)
+    # Save the immutable finished report before any external delivery.
+    if outbox is not None:
+        try:
+            async with asyncio.timeout(deps.settings.call_state_timeout_seconds):
+                await outbox.enqueue(report, reporters)
+        except Exception as exc:
+            logger.error(
+                "Report outbox unavailable (%s); external delivery held", type(exc).__name__
+            )
+            reporters = []
+    for reporter in reporters:
+        identity = sink_id(reporter)
+        if outbox is not None:
+            try:
+                if not await outbox.claim(call.tenant_id, call.call_id, identity):
+                    continue
+            except Exception as exc:
+                logger.warning("Report claim failed (%s)", type(exc).__name__)
+                continue
+        try:
+            async with asyncio.timeout(20):
+                status = await reporter.report(report)
+            status = status if isinstance(status, str) else "unknown"
+        except Exception as exc:
+            logger.warning("Call report delivery failed (%s)", type(exc).__name__)
+            status = "unknown"
+        report.delivery_status[identity] = status
+        if outbox is not None:
+            try:
+                await outbox.finish(call.tenant_id, call.call_id, identity, status)
+            except Exception as exc:
+                logger.warning("Report outcome save failed (%s)", type(exc).__name__)
     if deps.settings.call_log_path is not None:
         try:
             await asyncio.to_thread(
@@ -191,8 +264,37 @@ async def report_call(
             )
         except Exception as exc:
             logger.warning("Call log append failed (%s)", type(exc).__name__)
-    try:
-        await deps.reporter.report(report)
-    except Exception as exc:
-        logger.warning("Call report delivery failed (%s)", type(exc).__name__)
 
+
+async def replay_report(deps: AgentDependencies, call_id: str) -> dict[str, str]:
+    """Explicit retry of pending/failed sinks, never uncertain or accepted sends.
+
+    Destination fingerprints must match current configuration; changed recipients
+    do not receive old reports. This does not run automatically at startup.
+    """
+    from app.reporting.outbox import ReportOutbox, sink_id, sinks
+
+    dsn = deps.settings.call_state_database_url
+    if not dsn:
+        return {}
+    outbox = ReportOutbox(dsn.get_secret_value())
+    record = await outbox.read(deps.call.tenant_id, call_id)
+    if not record:
+        return {}
+    report = CallReport.model_validate(record[0])
+    outcomes = record[1]
+    for reporter in sinks(deps.reporter):
+        identity = sink_id(reporter)
+        if identity not in outcomes or not await outbox.claim(
+            deps.call.tenant_id, call_id, identity
+        ):
+            continue
+        try:
+            async with asyncio.timeout(20):
+                status = await reporter.report(report)
+            status = status if isinstance(status, str) else "unknown"
+        except Exception:
+            status = "unknown"
+        await outbox.finish(deps.call.tenant_id, call_id, identity, status)
+        outcomes[identity] = status
+    return outcomes

@@ -1,0 +1,101 @@
+"""Durable report outbox. Accepted means sink acceptance, not human receipt.
+
+Claim-before-send prevents concurrent duplicate attempts. A crash or uncertain
+send stays `sending`/`unknown` and is NOT replayed automatically. Replaying a
+pending/failed item requires exactly the same destination fingerprint.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from psycopg.types.json import Jsonb
+
+from app.agent.state import PostgresCallStateStore
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS call_reports (
+    tenant TEXT NOT NULL, call_id TEXT NOT NULL, payload JSONB NOT NULL,
+    PRIMARY KEY (tenant, call_id)
+);
+CREATE TABLE IF NOT EXISTS report_outbox (
+    tenant TEXT NOT NULL, call_id TEXT NOT NULL, sink TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant, call_id, sink)
+)
+"""
+
+
+def sinks(reporter: Any) -> list[Any]:
+    return list(reporter._reporters) if hasattr(reporter, "_reporters") else [reporter]
+
+
+def sink_id(reporter: Any) -> str:
+    target = {
+        key: str(getattr(reporter, key, ""))
+        for key in ("_path", "_to", "_url", "_sender", "_host", "_dry_run")
+    }
+    raw = type(reporter).__name__ + json.dumps(target, sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+class ReportOutbox(PostgresCallStateStore):
+    async def initialize(self) -> None:
+        await super().initialize()
+        async with await self._connection() as conn:
+            await conn.execute(SCHEMA)
+
+    async def enqueue(self, report: Any, reporters: list[Any]) -> None:
+        tenant = report.tenant_id or ""
+        payload = Jsonb(json.loads(report.model_dump_json()))
+        async with await self._connection() as conn:
+            await conn.execute(
+                "INSERT INTO call_reports (tenant, call_id, payload) VALUES (%s, %s, %s) "
+                "ON CONFLICT (tenant, call_id) DO NOTHING",
+                (tenant, report.call_id, payload),
+            )
+            for reporter in reporters:
+                await conn.execute(
+                    "INSERT INTO report_outbox (tenant, call_id, sink) VALUES (%s, %s, %s) "
+                    "ON CONFLICT DO NOTHING",
+                    (tenant, report.call_id, sink_id(reporter)),
+                )
+
+    async def claim(self, tenant: str | None, call_id: str, sink: str) -> bool:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "UPDATE report_outbox SET status='sending', attempts=attempts+1, "
+                "updated_at=CURRENT_TIMESTAMP WHERE tenant=%s AND call_id=%s AND sink=%s "
+                "AND status IN ('pending', 'failed') RETURNING sink",
+                (tenant or "", call_id, sink),
+            )
+            return await cursor.fetchone() is not None
+
+    async def finish(self, tenant: str | None, call_id: str, sink: str, status: str) -> None:
+        if status not in {"accepted", "saved", "failed", "unknown", "dry_run", "disabled"}:
+            status = "unknown"
+        async with await self._connection() as conn:
+            await conn.execute(
+                "UPDATE report_outbox SET status=%s, updated_at=CURRENT_TIMESTAMP "
+                "WHERE tenant=%s AND call_id=%s AND sink=%s",
+                (status, tenant or "", call_id, sink),
+            )
+
+    async def read(self, tenant: str | None, call_id: str) -> tuple[dict, dict] | None:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT payload FROM call_reports WHERE tenant=%s AND call_id=%s",
+                (tenant or "", call_id),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            cursor = await conn.execute(
+                "SELECT sink,status FROM report_outbox WHERE tenant=%s AND call_id=%s",
+                (tenant or "", call_id),
+            )
+            outcomes = dict(await cursor.fetchall())
+            return row[0], outcomes

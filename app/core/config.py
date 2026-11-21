@@ -105,6 +105,9 @@ class Settings(BaseSettings):
     work_calendar_path: Path | None = None
     # Postgres contains caller PII. Unset means ephemeral call state only.
     call_state_database_url: SecretStr | None = None
+    call_summary_enabled: bool = False
+    call_summary_model: str = "gpt-6-luna"
+    call_summary_timeout_seconds: float = Field(default=10.0, ge=0.1, le=30.0)
     call_state_timeout_seconds: float = Field(default=2.5, ge=0.1, le=5.0)
 
     # Platform-level Google Calendar for pending appointment requests

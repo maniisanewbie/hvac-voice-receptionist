@@ -243,3 +243,30 @@ Google Calendar does not atomically lock against human/other-app edits between
 our availability check and insert. This is a single-crew pilot, not a dispatcher.
 An uncertain insert remains unknown until reconciled, never falsely confirmed.
 No live calendar is written by tests. Tests use fake Google sessions.
+
+## Summaries and report delivery
+
+Final intake is written to Postgres and read back before model summary generation.
+CALL_SUMMARY_ENABLED defaults false. With it true, the existing OpenAI Responses
+backend uses configurable CALL_SUMMARY_MODEL (default gpt-6-luna). The model
+orders exact stored facts, not unrestricted prose; every field/value must match
+that snapshot. Unknown values stay unknown, and invalid output/timeouts use a
+complete deterministic summary. Persistence failure never sends stale DB facts
+to a model: it renders current in-memory facts and labels persistence_failed.
+No additional vendor or API key is required. No model quality claims have been
+validated with paid calls. GPT-5 nano is cheaper but deprecated; configurable
+for evaluation, not the new default. Official pricing checked 2026-11-21:
+https://developers.openai.com/api/docs/pricing . At 1,000 input/300 output
+standard tokens, Luna is $0.00025 and nano $0.00017, not a fixed per-call fee.
+Actual billable tokens (including reasoning) and retries can differ.
+
+Reports are persisted before network delivery. report_outbox records per-sink
+pending/sending/accepted/saved/failed/unknown/dry_run/disabled states. SMTP
+accepted does not mean inbox delivery or that staff read it. Outbox failure
+holds external sends. Explicit replay_report retries only pending/failed items
+whose destination fingerprint still matches; uncertain and accepted sends are
+never replayed automatically. A sending item after a crash requires manual
+reconciliation. There is deliberately no automatic email replay at startup.
+Store initialization and delivery must be verified on the selected host before
+claiming real report delivery. Database retention applies to reports/outbox too;
+no deletion timer has been authorized or enabled.

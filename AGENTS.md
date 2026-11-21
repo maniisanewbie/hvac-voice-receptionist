@@ -633,3 +633,13 @@ pending_confirmation, unknown and confirmed. Missing or failed calendars never
 return a submitted result. Optional real-slot tools are off by default, require
 caller selection from checked slots, enforce explicit prototype booking rules,
 recheck conflicts and use idempotent event IDs. Tests mock all Google traffic.
+
+### Stored-fact summaries and delivery outbox
+
+End-of-call summaries read the final Postgres snapshot, use the existing
+OpenAI Responses backend when explicitly enabled, and validate every output
+fact against stored values. Unknowns are explicit. Invalid model output falls
+back deterministically. Default summary model is configurable gpt-6-luna;
+generation is off until rollout. Postgres report/outbox tables preserve the
+report before sending and per-destination delivery outcomes. Explicit replay
+never retries accepted or uncertain sends and never changes destinations.
