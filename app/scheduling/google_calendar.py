@@ -16,6 +16,7 @@ free at this volume.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -23,9 +24,13 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+from app.agent.intake import AppointmentSlot
+from app.core.booking import BookingRules
 from app.scheduling.calendar import PendingAppointmentRequest
+from app.scheduling.slots import candidate_slots
 
 if TYPE_CHECKING:
     from google.oauth2.service_account import Credentials
@@ -53,6 +58,7 @@ _WEEKDAYS: dict[str, int] = {
 }
 
 _SUMMARY_LIMIT = 120
+_BOOKING_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
 
 
 @dataclass(frozen=True)
@@ -183,12 +189,15 @@ class GoogleWorkCalendar:
         timezone: str,
         *,
         session: Any | None = None,
+        booking_rules: BookingRules | None = None,
     ) -> None:
         if session is None:
             from google.auth.transport.requests import AuthorizedSession
 
             session = AuthorizedSession(credentials)
-        self._calendar_id = calendar_id
+        self._rules = booking_rules or BookingRules()
+        self.booking_enabled = self._rules.enabled
+        self._calendar_id = quote(calendar_id, safe="")
         self._timezone = timezone
         self._session = session
 
@@ -209,10 +218,128 @@ class GoogleWorkCalendar:
         event_id = event.get("id")
         if not isinstance(event_id, str) or not event_id:
             raise ValueError("Google Calendar response did not include an event id")
-        logger.info(
-            "Created pending Google Calendar event %s on %s", event_id, self._calendar_id
-        )
+        logger.info("Created pending Google Calendar event %s on %s", event_id, self._calendar_id)
         return event_id
+
+    async def available_slots(
+        self, start: datetime, end: datetime, *, now: datetime | None = None
+    ) -> list[AppointmentSlot]:
+        if not self.booking_enabled:
+            raise ValueError("Booking rules are not enabled")
+        candidates = candidate_slots(start, end, self._timezone, self._rules, now=now)
+
+        def _read():
+            # events.list uses the existing calendar.events scope. Never ignore
+            # pagination, all-day blockers or malformed opaque events.
+            busy = []
+            token = None
+            for _ in range(20):
+                params = {
+                    "timeMin": start.isoformat(),
+                    "timeMax": end.isoformat(),
+                    "singleEvents": True,
+                    "maxResults": 2500,
+                }
+                if token:
+                    params["pageToken"] = token
+                response = self._session.get(
+                    EVENTS_URL.format(calendar_id=self._calendar_id),
+                    params=params,
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                data = response.json()
+                for event in data.get("items", []):
+                    if (
+                        event.get("status") == "cancelled"
+                        or event.get("transparency") == "transparent"
+                    ):
+                        continue
+
+                    def parse(value):
+                        if "dateTime" in value:
+                            dt = datetime.fromisoformat(value["dateTime"].replace("Z", "+00:00"))
+                            if dt.utcoffset() is None:
+                                dt = dt.replace(
+                                    tzinfo=ZoneInfo(value.get("timeZone", self._timezone))
+                                )
+                            return dt
+                        return datetime.combine(
+                            date.fromisoformat(value["date"]), time(), ZoneInfo(self._timezone)
+                        )
+
+                    busy.append((parse(event["start"]), parse(event["end"])))
+                token = data.get("nextPageToken")
+                if not token:
+                    return busy
+            raise ValueError("Calendar result exceeds pagination bound")
+
+        busy = await asyncio.to_thread(_read)
+        return [
+            slot
+            for slot in candidates
+            if not any(slot.start < finish and slot.end > begin for begin, finish in busy)
+        ][:12]
+
+    async def book_slot(
+        self, request: PendingAppointmentRequest, slot: AppointmentSlot
+    ) -> str | None:
+        if not self.booking_enabled:
+            raise ValueError("Slot booking disabled")
+        # Stable event IDs recover an insert whose response was lost. Google
+        # accepts hexadecimal event IDs. Do not create a different reservation.
+        raw = f"{self._calendar_id}:{request.tenant_id}:{request.call_id}:{slot.start.isoformat()}"
+        event_id = hashlib.sha256(raw.encode()).hexdigest()
+        event_url = EVENTS_URL.format(calendar_id=self._calendar_id) + "/" + event_id
+
+        def _existing():
+            response = self._session.get(event_url, timeout=REQUEST_TIMEOUT_SECONDS)
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            event = response.json()
+            if (
+                event.get("status") != "confirmed"
+                or event.get("extendedProperties", {}).get("private", {}).get("callId")
+                != request.call_id
+            ):
+                raise ValueError("Existing reservation does not match")
+            return event_id
+
+        # Shared across adapter instances in this process. External calendar
+        # editors still race free/busy+insert; this is not a distributed lock.
+        key = (id(asyncio.get_running_loop()), self._calendar_id)
+        lock = _BOOKING_LOCKS.setdefault(key, asyncio.Lock())
+        async with lock:
+            if reference := await asyncio.to_thread(_existing):
+                return reference
+            if slot not in await self.available_slots(slot.start, slot.end):
+                return None
+            body = build_event_body(request, self._timezone)
+            body.update(
+                {
+                    "id": event_id,
+                    "status": "confirmed",
+                    "summary": _truncate(f"Service: {request.caller_name}", _SUMMARY_LIMIT),
+                    "description": "Calendar reservation. " + request.model_dump_json(),
+                    "start": {"dateTime": slot.start.isoformat(), "timeZone": self._timezone},
+                    "end": {"dateTime": slot.end.isoformat(), "timeZone": self._timezone},
+                }
+            )
+            body["extendedProperties"]["private"]["appointmentStatus"] = "confirmed"
+
+            def _insert():
+                response = self._session.post(
+                    EVENTS_URL.format(calendar_id=self._calendar_id),
+                    json=body,
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                if response.json().get("id") != event_id:
+                    raise ValueError("Unexpected reservation ID")
+                return event_id
+
+            return await asyncio.to_thread(_insert)
 
 
 def google_work_calendar(
@@ -221,6 +348,7 @@ def google_work_calendar(
     timezone: str,
     service_account_json: str | None = None,
     service_account_file: Path | None = None,
+    booking_rules: BookingRules | None = None,
 ) -> GoogleWorkCalendar:
     """Build a calendar from one service-account credential source.
 
@@ -231,9 +359,7 @@ def google_work_calendar(
     from google.oauth2 import service_account
 
     if (service_account_json is None) == (service_account_file is None):
-        raise ValueError(
-            "Google Calendar needs exactly one of a service-account JSON blob or file"
-        )
+        raise ValueError("Google Calendar needs exactly one of a service-account JSON blob or file")
     if service_account_file is not None:
         try:
             service_account_json = service_account_file.read_text(encoding="utf-8")
@@ -252,4 +378,4 @@ def google_work_calendar(
         )
     except (ValueError, KeyError) as exc:
         raise ValueError(f"Google service-account credential is incomplete: {exc}") from exc
-    return GoogleWorkCalendar(calendar_id, credentials, timezone)
+    return GoogleWorkCalendar(calendar_id, credentials, timezone, booking_rules=booking_rules)

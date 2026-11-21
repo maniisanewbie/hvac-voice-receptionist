@@ -17,6 +17,7 @@ from pydantic import (
 )
 
 from app.business.profile import BusinessProfile
+from app.core.booking import BookingRules
 from app.core.config import Settings
 from app.core.phone import normalize_e164
 
@@ -86,6 +87,7 @@ class GoogleCalendarConfig(BaseModel):
 
     type: Literal["google"]
     calendar_id: str = Field(min_length=1)
+    booking_rules: BookingRules = Field(default_factory=BookingRules)
     service_account_json: SecretStr | None = None
     service_account_file: Path | None = None
 

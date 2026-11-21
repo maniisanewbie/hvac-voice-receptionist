@@ -625,3 +625,11 @@ uvx pyright@1.1.408 --pythonpath .venv/bin/python app   # expect 0 errors
 - Before a phone test, make sure no stale `uvicorn` with old code is still
   listening (`lsof -nP -iTCP -sTCP:LISTEN`).
 
+
+### Calendar result truth and optional slots
+
+Appointment state distinguishes not_submitted, submission_failed,
+pending_confirmation, unknown and confirmed. Missing or failed calendars never
+return a submitted result. Optional real-slot tools are off by default, require
+caller selection from checked slots, enforce explicit prototype booking rules,
+recheck conflicts and use idempotent event IDs. Tests mock all Google traffic.

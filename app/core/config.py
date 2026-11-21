@@ -111,6 +111,7 @@ class Settings(BaseSettings):
     # (per-tenant "calendar" blocks override). A broken credential logs and
     # falls back so calls keep answering; preflight --env flags it.
     google_calendar_id: str | None = None
+    calendar_slot_booking_enabled: bool = False
     google_service_account_json: SecretStr | None = None
     google_service_account_file: Path | None = None
 

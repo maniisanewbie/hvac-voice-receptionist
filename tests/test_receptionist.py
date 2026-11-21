@@ -73,6 +73,8 @@ async def test_agent_registers_receptionist_tools() -> None:
         "set_urgency",
         "flag_safety_emergency",
         "request_appointment",
+        "list_appointment_slots",
+        "book_appointment_slot",
         "request_human_transfer",
         "leave_message_for_staff",
     }
@@ -145,7 +147,7 @@ async def test_appointment_request_is_pending_confirmation() -> None:
 
     assert deps.intake.appointment is not None
     assert deps.intake.appointment.preferred_window == "tomorrow morning"
-    assert deps.intake.appointment.status == "pending_confirmation"
+    assert deps.intake.appointment.status == "not_submitted"
 
 
 async def test_safety_emergency_sets_emergency_urgency() -> None:

@@ -36,9 +36,17 @@ REQUIRED_FOR_BOOKING: tuple[IntakeField, ...] = (
 )
 
 
+class AppointmentSlot(BaseModel):
+    start: datetime
+    end: datetime
+
+
 class AppointmentRequest(BaseModel):
     preferred_window: str
-    status: Literal["pending_confirmation"] = "pending_confirmation"
+    status: Literal[
+        "not_submitted", "submission_failed", "pending_confirmation", "confirmed", "unknown"
+    ] = "not_submitted"
+    slot: AppointmentSlot | None = None
     requested_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     # Reference returned by the work calendar when the request was dispatched.
     calendar_ref: str | None = None
@@ -56,6 +64,7 @@ class CallIntake(BaseModel):
     urgency_reason: str | None = None
     safety_hazard: SafetyHazard | None = None
     appointment: AppointmentRequest | None = None
+    offered_slots: list[AppointmentSlot] = Field(default_factory=list)
     transfer_requested: bool = False
     message_for_staff: str | None = None
     # A missing value is different from a caller who cannot or will not give it.
@@ -77,7 +86,11 @@ class CallIntake(BaseModel):
             "issue": self.issue_summary,
             "urgency": self.urgency,
             "safety hazard": self.safety_hazard,
-            "appointment request": self.appointment.preferred_window if self.appointment else None,
+            "appointment request": (
+                f"{self.appointment.preferred_window} ({self.appointment.status})"
+            )
+            if self.appointment
+            else None,
             "message for staff": self.message_for_staff,
         }
         lines = [f"- {label}: {value}" for label, value in known.items() if value]
@@ -91,4 +104,3 @@ class CallIntake(BaseModel):
         missing = ", ".join(self.missing_for_booking()) or "none"
         lines.append(f"- still needed before booking: {missing}")
         return "\n".join(lines)
-

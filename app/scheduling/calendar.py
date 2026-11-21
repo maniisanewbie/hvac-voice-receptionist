@@ -108,6 +108,7 @@ def _calendar_from_config(config: CalendarConfig, tenant: Tenant) -> WorkCalenda
         try:
             return google_work_calendar(
                 calendar_id=config.calendar_id,
+                booking_rules=config.booking_rules,
                 timezone=tenant.business.timezone,
                 service_account_json=(
                     config.service_account_json.get_secret_value()
@@ -117,9 +118,7 @@ def _calendar_from_config(config: CalendarConfig, tenant: Tenant) -> WorkCalenda
                 service_account_file=config.service_account_file,
             )
         except ValueError:
-            logger.exception(
-                "Tenant %s Google calendar is misconfigured; falling back", tenant.id
-            )
+            logger.exception("Tenant %s Google calendar is misconfigured; falling back", tenant.id)
             return None
     raise ValueError(f"Unsupported calendar type: {config.type}")
 
@@ -128,11 +127,13 @@ def _google_calendar_from_settings(settings: Settings) -> WorkCalendar | None:
     """Platform-level Google Calendar; None when unconfigured or misconfigured."""
     if settings.google_calendar_id is None:
         return None
+    from app.core.booking import BookingRules
     from app.scheduling.google_calendar import google_work_calendar
 
     try:
         return google_work_calendar(
             calendar_id=settings.google_calendar_id,
+            booking_rules=BookingRules(enabled=settings.calendar_slot_booking_enabled),
             timezone=settings.business_timezone,
             service_account_json=(
                 settings.google_service_account_json.get_secret_value()
@@ -144,4 +145,3 @@ def _google_calendar_from_settings(settings: Settings) -> WorkCalendar | None:
     except ValueError:
         logger.exception("Platform Google calendar is misconfigured; falling back")
         return None
-

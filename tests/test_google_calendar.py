@@ -191,7 +191,7 @@ async def test_submit_creates_event_and_returns_id() -> None:
     post = session.posts[0]
     assert post["url"] == (
         "https://www.googleapis.com/calendar/v3/calendars/"
-        "shop-calendar@group.calendar.google.com/events"
+        "shop-calendar%40group.calendar.google.com/events"
     )
     assert post["json"]["status"] == "tentative"
     assert post["timeout"] > 0
@@ -286,7 +286,7 @@ def test_calendar_for_builds_tenant_google_calendar(tmp_path: Path) -> None:
     )
     calendar = calendar_for(tenant, Settings())
     assert isinstance(calendar, GoogleWorkCalendar)
-    assert calendar._calendar_id == "cal@group.calendar.google.com"
+    assert calendar._calendar_id == "cal%40group.calendar.google.com"
     assert calendar._timezone == "America/Chicago"
 
 

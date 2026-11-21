@@ -9,12 +9,13 @@ transfer that did not occur.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Literal
 
 from pydantic_ai import RunContext, Tool
 
 from app.agent.dependencies import AgentDependencies
-from app.agent.intake import AppointmentRequest, IntakeField, SafetyHazard, Urgency
+from app.agent.intake import AppointmentRequest, AppointmentSlot, IntakeField, SafetyHazard, Urgency
 from app.scheduling.calendar import PendingAppointmentRequest
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,10 @@ async def request_appointment(ctx: RunContext[AgentDependencies], preferred_wind
     window = _clean(preferred_window)
     if window is None:
         return "Not submitted. Ask the caller when they would like service."
+    if intake.appointment and intake.appointment.calendar_ref:
+        return (
+            "A calendar entry already exists. Do not create another; offer staff help for changes."
+        )
     intake.appointment = AppointmentRequest(preferred_window=window)
     call = ctx.deps.call
     try:
@@ -144,14 +149,101 @@ async def request_appointment(ctx: RunContext[AgentDependencies], preferred_wind
             )
         )
     except Exception as exc:
-        # The request still lives in the intake and end-of-call report.
+        intake.appointment.status = "submission_failed"
         logger.warning("Calendar submission failed (%s)", type(exc).__name__)
-    else:
-        intake.appointment.calendar_ref = reference
+        return (
+            "Not submitted: calendar unavailable. Details remain in this call; "
+            "do not claim booking."
+        )
+    if not reference:
+        return "Not submitted: no work calendar configured. Details remain in this call only."
+    intake.appointment.calendar_ref = reference
+    intake.appointment.status = "pending_confirmation"
     return (
         "Appointment request submitted and pending confirmation. Tell the caller the team "
         "will call them back to confirm the exact arrival window; do not promise a time."
     )
+
+
+def _appointment_payload(ctx, window: str) -> PendingAppointmentRequest:
+    intake = ctx.deps.intake
+    return PendingAppointmentRequest(
+        tenant_id=ctx.deps.call.tenant_id,
+        call_id=ctx.deps.call.call_id,
+        business_name=ctx.deps.business.name,
+        caller_name=intake.caller_name,
+        callback_phone=intake.callback_phone,
+        service_address=intake.service_address,
+        system_type=intake.system_type,
+        issue_summary=intake.issue_summary,
+        urgency=intake.urgency,
+        preferred_window=window,
+    )
+
+
+async def list_appointment_slots(
+    ctx: RunContext[AgentDependencies],
+    start: datetime,
+    end: datetime,
+) -> str:
+    """Check availability in an explicit date range with timezone offsets.
+
+    Ask the caller to choose a returned slot. Never invent or promise a slot.
+    """
+    intake = ctx.deps.intake
+    intake.offered_slots = []
+    calendar = ctx.deps.calendar
+    if not getattr(calendar, "booking_enabled", False):
+        return "Real slot booking is disabled. Offer a pending staff-confirmed request instead."
+    try:
+        intake.offered_slots = await calendar.available_slots(start, end)
+    except Exception as exc:
+        logger.warning("Calendar availability failed (%s)", type(exc).__name__)
+        return "Availability could not be verified. Do not offer or promise any slots."
+    if not intake.offered_slots:
+        return "No available slots in that range. Ask for another day."
+    return "Available, not reserved; ask caller to choose: " + "; ".join(
+        f"{slot.start.isoformat()} to {slot.end.isoformat()}" for slot in intake.offered_slots
+    )
+
+
+async def book_appointment_slot(
+    ctx: RunContext[AgentDependencies],
+    start: datetime,
+    end: datetime,
+) -> str:
+    """Reserve a previously offered slot only after the caller chooses it.
+
+    Must not be called merely because an available slot was found. Missing
+    intake, changed availability, or uncertain writes must never claim success.
+    """
+    intake = ctx.deps.intake
+    if intake.missing_for_booking():
+        return "Not booked: required contact details are missing."
+    if intake.appointment and intake.appointment.status == "confirmed":
+        return "Already booked. Do not make another reservation; staff must handle changes."
+    slot = AppointmentSlot(start=start, end=end)
+    if slot not in intake.offered_slots:
+        return "Not booked: first check availability and have the caller choose a returned slot."
+    calendar = ctx.deps.calendar
+    if not getattr(calendar, "booking_enabled", False):
+        return "Not booked: real slot booking is disabled."
+    window = f"{start.isoformat()} to {end.isoformat()}"
+    intake.appointment = AppointmentRequest(preferred_window=window, slot=slot, status="unknown")
+    try:
+        reference = await calendar.book_slot(_appointment_payload(ctx, window), slot)
+    except Exception as exc:
+        logger.warning("Slot booking not confirmed (%s)", type(exc).__name__)
+        return (
+            "Booking not confirmed. Do not retry a different slot; staff must check the calendar."
+        )
+    if not reference:
+        intake.appointment.status = "not_submitted"
+        intake.offered_slots = []
+        return "Not booked: that slot is no longer available. Check again."
+    intake.appointment.calendar_ref = reference
+    intake.appointment.status = "confirmed"
+    return f"Calendar reservation confirmed for {window}. Do not promise a technician arrival time."
 
 
 async def request_human_transfer(ctx: RunContext[AgentDependencies], reason: str) -> str:
@@ -188,7 +280,8 @@ RECEPTIONIST_TOOLS: list[Tool[AgentDependencies]] = [
     Tool(set_urgency),
     Tool(flag_safety_emergency),
     Tool(request_appointment),
+    Tool(list_appointment_slots),
+    Tool(book_appointment_slot),
     Tool(request_human_transfer),
     Tool(leave_message_for_staff),
 ]
-

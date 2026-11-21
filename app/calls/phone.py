@@ -436,6 +436,7 @@ class PhoneCallService:
                 business=tenant.business,
                 call=CallContext(
                     channel="phone",
+                    call_id=session_id,
                     tenant_id=tenant.id,
                     caller_number=caller_number(call.sip_headers),
                     called_number=called_number(call.sip_headers),

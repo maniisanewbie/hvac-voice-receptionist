@@ -226,3 +226,20 @@ Keep database backups restricted as caller PII.
 Unknown, deferred and declined details are separate states. Deferred values
 remain missing for booking but must not be repeatedly requested unless the
 caller reopens them. Model compliance still needs an authorized voice test.
+
+## Real calendar reservations (disabled by default)
+
+`CALENDAR_SLOT_BOOKING_ENABLED=false` is the safe platform default. Tenant Google
+calendar blocks can set `booking_rules` explicitly. Prototype defaults are 08:00
+through 17:00, one-hour visits and two hours' notice, every day. These are NOT
+verified shop operating rules. Confirm working days, holidays, capacity and rules
+before enabling. The existing tentative request flow remains available.
+
+Slot tools require offset-aware dates, fetch every calendar page (bounded),
+exclude busy and all-day events, and require a previously offered caller-chosen
+slot. Booking rechecks availability and uses deterministic Google event IDs for
+safe retries after uncertain responses. One-process locks serialize our writes;
+Google Calendar does not atomically lock against human/other-app edits between
+our availability check and insert. This is a single-crew pilot, not a dispatcher.
+An uncertain insert remains unknown until reconciled, never falsely confirmed.
+No live calendar is written by tests. Tests use fake Google sessions.
