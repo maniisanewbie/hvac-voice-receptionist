@@ -3,10 +3,12 @@
 Test-only helper. When ``TELNYX_API_KEY`` and ``TELNYX_LOOPBACK_PLAYBACK_URL``
 are set, the ``/webhooks/telnyx`` sink answers a ``call.answered`` event by
 starting playback of the prepared caller clip on that leg through the Call
-Control API. Firing at the webhook anchors the clip's built-in silence
-lead-in to the real answer moment, so caller speech lands right as the
-greeting fixture finishes instead of an operator racing the greeting with
-manual API calls. Both unset keeps the sink a pure ack.
+Control API. The second value accepts a media URL or a Telnyx media-storage
+name (the proven shape for uploaded clips). Firing at the webhook anchors
+the clip's built-in silence lead-in to the real answer moment, so caller
+speech lands right as the greeting fixture finishes instead of an operator
+racing the greeting with manual API calls. Both unset keeps the sink a pure
+ack.
 """
 
 import logging
@@ -35,15 +37,23 @@ async def start_loopback_playback(
 ) -> bool:
     """Fire ``playback_start`` for one answered leg; True on a 2xx response.
 
-    Never raises: the webhook ack must not depend on a test helper. Logs the
-    outcome status only, never the key, the URL, or the payload.
+    ``media_url`` accepts either a real URL (sent as ``media_url``) or a
+    Telnyx media-storage name (sent as ``media_name``), which is the proven
+    shape for clips uploaded to Telnyx. Never raises: the webhook ack must
+    not depend on a test helper. Logs the outcome status only, never the
+    key, the URL, or the payload.
     """
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=_TIMEOUT)
+    body = (
+        {"media_url": media_url}
+        if media_url.startswith(("http://", "https://"))
+        else {"media_name": media_url}
+    )
     try:
         response = await http.post(
             PLAYBACK_START_URL.format(call_control_id=call_control_id),
-            json={"media_url": media_url},
+            json=body,
             headers={"Authorization": f"Bearer {api_key}"},
         )
         if response.is_success:

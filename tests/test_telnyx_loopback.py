@@ -49,6 +49,23 @@ async def test_playback_start_posts_media_url_with_bearer() -> None:
     assert seen["json"] == {"media_url": MEDIA_URL}
 
 
+@pytest.mark.parametrize("media_name", ["uploaded-clip-id", "b9352808-48b0-454c-b8fd-165aa0ed52de"])
+async def test_playback_start_posts_media_storage_name(media_name: str) -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.read()))
+        return httpx.Response(200, json={"data": {}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ok = await loopback.start_loopback_playback(
+            CALL_CONTROL_ID, api_key="test-key", media_url=media_name, client=client
+        )
+
+    assert ok is True
+    assert seen == {"media_name": media_name}
+
+
 async def test_playback_start_rejection_returns_false(caplog) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(422, json={"errors": []})
