@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     phone_wrap_up_seconds: float = Field(default=45.0, ge=0, allow_inf_nan=False)
     phone_no_session_start_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
     phone_stalled_log_seconds: float = Field(default=15.0, ge=0, allow_inf_nan=False)
+    phone_greeting_fixture_base64_file: Path | None = None
     phone_greeting_fixture_file: str = ""
 
     # Loopback test-call helper (test only). When both are set, the

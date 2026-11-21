@@ -179,15 +179,24 @@ def resolve_greeting_fixture(settings: Settings, tenant: Tenant) -> str | None:
     in silence.
     """
     path = tenant.greeting_fixture_file or settings.phone_greeting_fixture_file
-    if not path:
+    encoded_path = settings.phone_greeting_fixture_base64_file if not path else None
+    if not path and not encoded_path:
         return None
     try:
-        data = Path(path).read_bytes()
-    except OSError as exc:
+        source = Path(path or encoded_path)
+        # Bound the read before allocating/decoding. Never copy source code or
+        # write decoded data into the application tree at runtime.
+        max_bytes = FIXTURE_AUDIO_MAX_BYTES * 2 if encoded_path else FIXTURE_AUDIO_MAX_BYTES
+        with source.open("rb") as fixture:
+            data = fixture.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("Greeting fixture exceeds size limit")
+        if encoded_path:
+            data = base64.b64decode(b"".join(data.split()), validate=True)
+    except (OSError, ValueError) as exc:
         logger.warning(
-            "Greeting fixture %s unreadable (%s); falling back to the model greeting",
-            path,
-            exc,
+            "Greeting fixture unavailable (%s); falling back to model greeting",
+            type(exc).__name__,
         )
         return None
     if not data or len(data) % 2 or len(data) > FIXTURE_AUDIO_MAX_BYTES:
@@ -572,4 +581,3 @@ class OpenAILiveSidebandSession(_LiveSessionBase):
         self._closed = True
         async with asyncio.timeout(CLOSE_TIMEOUT_SECONDS):
             await self._exit_stack.aclose()
-

@@ -270,3 +270,31 @@ reconciliation. There is deliberately no automatic email replay at startup.
 Store initialization and delivery must be verified on the selected host before
 claiming real report delivery. Database retention applies to reports/outbox too;
 no deletion timer has been authorized or enabled.
+
+## Clean startup and future host migration (do not deploy without approval)
+
+The normal image command is `python -m app.entrypoint`, one Uvicorn worker,
+listening on PORT (default 8000). No source rewriting, app copy to /tmp, chdir,
+or dynamic endpoint injection is needed. The previous runtime command's Telnyx
+ack route and SIP store=true setting already exist in tracked code. The only
+remaining adaptation was a mounted base64 greeting: point
+PHONE_GREETING_FIXTURE_BASE64_FILE at that mounted secret file. It is bounded,
+validated and decoded in memory; a broken clip falls back to the model greeting.
+Tenant raw fixtures take precedence. Do not log or commit secret file contents.
+
+`compose.yaml` is a future-host template, not a running deployment. Caddy handles
+TLS and WebSocket upgrades for APP_DOMAIN. App/db/proxy have restart policies;
+Postgres and Caddy have named persistent volumes. Before running: configure DNS,
+private .env (chmod 600), APP_DOMAIN, POSTGRES_PASSWORD and the app's matching
+CALL_STATE_DATABASE_URL (URL-encode password characters), initialize reports/
+owned by uid 10001, and separately mount any tenant/fixture secret files needed.
+Do not publish the Postgres port. The app healthcheck is TCP liveness only so it
+also works in webhook-only mode; it is not proof of configured phone service.
+Use preflight and an authorized later integration test for readiness.
+
+Docker is unavailable in the current local test environment. Compose YAML and
+entrypoint behavior were inspected and Python startup was tested, but the actual
+container image/Compose deployment must be built and smoke-tested before moving
+traffic. Live platform startup settings have NOT been changed. When approved,
+remove the Render Docker command override only as part of the verified rollout,
+not by resuming the old patched container.

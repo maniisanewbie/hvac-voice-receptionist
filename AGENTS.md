@@ -643,3 +643,11 @@ back deterministically. Default summary model is configurable gpt-6-luna;
 generation is off until rollout. Postgres report/outbox tables preserve the
 report before sending and per-destination delivery outcomes. Explicit replay
 never retries accepted or uncertain sends and never changes destinations.
+
+### Immutable startup
+
+Docker now starts app.entrypoint, respects PORT, and keeps one worker. Existing
+Telnyx ack and store=true code replaces the old startup patch behavior. Optional
+base64 greeting mounts decode in memory with size checks and fallback. No source
+files are edited at runtime. compose.yaml/Caddyfile are unlaunched future-host
+templates. An unused accidentally nested dashboard source copy was removed.
