@@ -77,6 +77,14 @@ class Settings(BaseSettings):
     phone_stalled_log_seconds: float = Field(default=15.0, ge=0, allow_inf_nan=False)
     phone_greeting_fixture_file: str = ""
 
+    # Loopback test-call helper (test only). When both are set, the
+    # /webhooks/telnyx sink answers a `call.answered` event by starting
+    # playback of the prepared caller clip on that leg via the Call Control
+    # API, anchoring the clip's timing to the answer webhook instead of an
+    # operator racing the greeting. Unset keeps the sink a pure ack.
+    telnyx_api_key: SecretStr | None = None
+    telnyx_loopback_playback_url: str | None = None
+
     # Browser voice channel safeguards. Unset/zero keeps local development
     # open; set them before exposing a keyed deployment publicly. The token
     # is checked from an HttpOnly cookie or Authorization header and never

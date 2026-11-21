@@ -12,6 +12,8 @@ from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
 
 from app.calls.phone import PhoneCallService
+from app.core.config import Settings, get_settings
+from app.telephony.loopback import start_loopback_playback
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +56,10 @@ async def openai_tenant_webhook(
     return await _receive(request, tenant_id=tenant_id)
 
 
+def _settings(request: Request) -> Settings:
+    return getattr(request.app.state, "settings", None) or get_settings()
+
+
 @router.post("/webhooks/telnyx")
 async def telnyx_webhook(request: Request) -> JSONResponse:
     """Telnyx Call Control event sink for outbound test-call legs.
@@ -62,8 +68,14 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
     up while the real call flows through OpenAI; the leg itself is managed
     via the Call Control API (hangup). Logs only the event type, never phone
     numbers or payloads.
+
+    Test-only loopback helper: with `TELNYX_API_KEY` and
+    `TELNYX_LOOPBACK_PLAYBACK_URL` configured, a `call.answered` event also
+    starts playback of the prepared caller clip on that leg, anchored to the
+    webhook so no operator timing is needed. Unset keeps this a pure ack.
     """
     event_type = "unknown"
+    call_control_id: str | None = None
     try:
         payload = await request.json()
         if isinstance(payload, dict):
@@ -72,8 +84,24 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
                 record = data.get("event_type")
                 if isinstance(record, str) and record:
                     event_type = record
+                event_payload = data.get("payload")
+                if isinstance(event_payload, dict):
+                    leg = event_payload.get("call_control_id")
+                    if isinstance(leg, str) and leg:
+                        call_control_id = leg
     except Exception:
         pass
     logger.info("Telnyx call-control event: %s", event_type)
+
+    if event_type == "call.answered" and call_control_id is not None:
+        settings = _settings(request)
+        media_url = settings.telnyx_loopback_playback_url
+        api_key = settings.telnyx_api_key
+        if media_url and api_key is not None:
+            await start_loopback_playback(
+                call_control_id,
+                api_key=api_key.get_secret_value(),
+                media_url=media_url,
+            )
     return JSONResponse({"status": "ok"}, status_code=200)
 
