@@ -27,7 +27,10 @@ async def until(predicate, timeout=4):
 
 
 @pytest.mark.skipif(not os.getenv("LOCAL_TEST_POSTGRES_DSN"), reason="local Postgres required")
-async def test_next_simulated_phone_call_memory_reconnect_booking_and_report(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_google_summary", [False, True])
+async def test_next_simulated_phone_call_memory_reconnect_booking_and_report(
+    tmp_path, monkeypatch, use_google_summary
+):
     import app.calls.phone as phone_module
 
     monkeypatch.setattr(phone_module, "REATTACH_BACKOFF_SECONDS", (0.01, 0.01))
@@ -36,6 +39,36 @@ async def test_next_simulated_phone_call_memory_reconnect_booking_and_report(tmp
     report_path = tmp_path / "reports.jsonl"
     requests_path = tmp_path / "requests.jsonl"
     sid = "local-contract-" + uuid4().hex
+    google_posts = []
+    summary_calls = []
+    if use_google_summary:
+        import app.reporting.summary as summary_module
+        import app.scheduling.google_calendar as calendar_module
+        from tests.test_google_calendar import FakeSession
+        from tests.test_summary_outbox import fake_summary
+
+        session = FakeSession({"id": "synthetic-tentative-event"})
+        google_posts = session.posts
+
+        def fake_calendar(**kwargs):
+            assert kwargs["calendar_id"] == "test-owner@example.invalid"
+            assert kwargs["timezone"] == "America/Indiana/Indianapolis"
+            assert kwargs["booking_rules"].enabled is False
+            return calendar_module.GoogleWorkCalendar(
+                kwargs["calendar_id"],
+                None,
+                kwargs["timezone"],
+                session=session,
+            )
+
+        original_summary = summary_module.generate_summary
+
+        async def fake_model_summary(intake, settings):
+            summary_calls.append(intake.model_copy(deep=True))
+            return await original_summary(intake, settings, model=fake_summary())
+
+        monkeypatch.setattr(calendar_module, "google_work_calendar", fake_calendar)
+        monkeypatch.setattr(summary_module, "generate_summary", fake_model_summary)
     service, provider = make_service(
         [make_tenant("default")],
         default_tenant_id="default",
@@ -44,6 +77,10 @@ async def test_next_simulated_phone_call_memory_reconnect_booking_and_report(tmp
         work_calendar_path=requests_path,
         call_log_path=tmp_path / "calls.jsonl",
         phone_max_call_seconds=60,
+        call_summary_enabled=use_google_summary,
+        google_calendar_id="test-owner@example.invalid" if use_google_summary else None,
+        google_service_account_json="{}" if use_google_summary else None,
+        business_timezone="America/Indiana/Indianapolis",
     )
     provider.reattach_error = None
     prompts = []
@@ -119,8 +156,20 @@ async def test_next_simulated_phone_call_memory_reconnect_booking_and_report(tmp
         await second.queue.put(SessionEvent(kind="ended", detail="remote_hangup"))
         await wait_call(service, sid, timeout=5)
         report = json.loads(report_path.read_text().strip())
-        request = json.loads(requests_path.read_text().strip())
-        assert request["caller_name"] == report["intake"]["caller_name"] == "Dina"
+        if use_google_summary:
+            assert len(google_posts) == 1
+            body = google_posts[0]["json"]
+            assert body["status"] == "tentative"
+            assert body["start"]["timeZone"] == "America/Indiana/Indianapolis"
+            assert "Dina" in body["description"]
+            assert "test-owner%40example.invalid" in google_posts[0]["url"]
+            assert report["appointment_calendar_ref"] == "synthetic-tentative-event"
+            assert report["summary_status"] == "model_validated"
+            assert len(summary_calls) == 1
+            assert not requests_path.exists()
+        else:
+            request = json.loads(requests_path.read_text().strip())
+            assert request["caller_name"] == report["intake"]["caller_name"] == "Dina"
         assert report["state_source"] == "postgres"
         assert "Caller name: Dina" in report["summary"]
         assert "Booking status: pending_confirmation" in report["summary"]

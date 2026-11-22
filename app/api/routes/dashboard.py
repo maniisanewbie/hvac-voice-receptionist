@@ -22,8 +22,8 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from urllib.parse import parse_qsl
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings, get_settings
@@ -54,9 +54,7 @@ def _is_authenticated(request: Request, expected: str) -> bool:
     return provided is not None and hmac.compare_digest(provided, expected)
 
 
-def _read_models[T: BaseModel](
-    path: Path | None, model: Callable[[str], T]
-) -> tuple[list[T], int]:
+def _read_models[T: BaseModel](path: Path | None, model: Callable[[str], T]) -> tuple[list[T], int]:
     """Parse a JSONL file into models; returns (records, skipped line count)."""
     if path is None or not path.is_file():
         return [], 0
@@ -107,9 +105,7 @@ def _render_call(call: CallReport) -> str:
     intake = call.intake
     missing = ", ".join(call.missing_for_booking) or "none"
     appointment = (
-        f" &middot; appt: {_e(intake.appointment.preferred_window)}"
-        if intake.appointment
-        else ""
+        f" &middot; appt: {_e(intake.appointment.preferred_window)}" if intake.appointment else ""
     )
     fields = [
         ("name", intake.caller_name),
@@ -129,6 +125,11 @@ def _render_call(call: CallReport) -> str:
         f"<div class='muted'>{_e(call.end_reason)} &middot;"
         f" {_e(call.billed_seconds)}s &middot; {_e(call.business_name)}{appointment}</div>"
         f"<div>{known or 'No intake captured.'}</div>"
+        f"<div class='muted'>Summary: {_e(call.summary_status)}; "
+        f"state: {_e(call.state_source)}</div>"
+        f"<pre>{_e(call.summary or 'No summary recorded.')}</pre>"
+        f"<div>Calendar reference: {_e(call.appointment_calendar_ref or 'none')}</div>"
+        f"<div class='muted'>Delivery: {_e(json.dumps(call.delivery_status))}</div>"
         f"<div class='muted'>missing for booking: {_e(missing)}</div>"
         "</li>"
     )
@@ -166,12 +167,8 @@ def _render_tenant_sections(
     return "".join(sections)
 
 
-def _render(
-    calls: list[CallReport], pending: list[PendingAppointmentRequest], skipped: int
-) -> str:
-    skipped_note = (
-        f"<p class='muted'>{skipped} corrupt record(s) skipped.</p>" if skipped else ""
-    )
+def _render(calls: list[CallReport], pending: list[PendingAppointmentRequest], skipped: int) -> str:
+    skipped_note = f"<p class='muted'>{skipped} corrupt record(s) skipped.</p>" if skipped else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -189,6 +186,7 @@ h3 {{ font-size: 1rem; margin-top: 1.25rem; }} h4 {{ font-size: 0.95rem;
   margin-bottom: 0.75rem; }}
 .muted {{ color: #555; font-size: 0.9rem; }}
 .empty {{ color: #555; }}
+pre {{ white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }}
 </style>
 </head>
 <body>
@@ -240,7 +238,50 @@ async def owner_dashboard(request: Request) -> HTMLResponse:
             PendingAppointmentRequest.model_validate_json,
         ),
     )
-    return HTMLResponse(_render(calls, pending, skipped_calls + skipped_pending))
+    if settings.call_state_database_url is not None:
+        from app.reporting.outbox import ReportOutbox
+
+        try:
+            async with asyncio.timeout(5):
+                stored = await ReportOutbox(
+                    settings.call_state_database_url.get_secret_value()
+                ).recent_reports(MAX_CALLS_SHOWN)
+                calls = [CallReport.model_validate(item) for item in stored]
+        except Exception as exc:
+            logger.warning("Owner report store unavailable (%s)", type(exc).__name__)
+            raise HTTPException(
+                status_code=503, detail="Persistent report store unavailable"
+            ) from exc
+    return HTMLResponse(
+        _render(calls, pending, skipped_calls + skipped_pending),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/owner/reports", include_in_schema=False)
+async def owner_reports(
+    request: Request, limit: int = Query(default=20, ge=1, le=50)
+) -> JSONResponse:
+    """Authenticated, read-only summary handoff. Never puts caller data in a URL."""
+    expected = _expected_token(request)
+    if expected is None:
+        raise HTTPException(status_code=404)
+    if not _is_authenticated(request, expected):
+        raise HTTPException(status_code=403)
+    settings: Settings = request.app.state.settings
+    if settings.call_state_database_url is None:
+        raise HTTPException(status_code=503, detail="Persistent report store not configured")
+    from app.reporting.outbox import ReportOutbox
+
+    try:
+        async with asyncio.timeout(5):
+            records = await ReportOutbox(
+                settings.call_state_database_url.get_secret_value()
+            ).recent_reports(limit)
+    except Exception as exc:
+        logger.warning("Owner report read failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Persistent report store unavailable") from exc
+    return JSONResponse({"reports": records}, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/owner/login", include_in_schema=False)
@@ -262,8 +303,5 @@ async def owner_login(request: Request) -> RedirectResponse:
     if provided is None or not hmac.compare_digest(provided, expected):
         raise HTTPException(status_code=403)
     response = RedirectResponse(url="/owner", status_code=303)
-    response.set_cookie(
-        COOKIE_NAME, provided, httponly=True, secure=True, samesite="strict"
-    )
+    response.set_cookie(COOKIE_NAME, provided, httponly=True, secure=True, samesite="strict")
     return response
-

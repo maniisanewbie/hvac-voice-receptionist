@@ -14,6 +14,7 @@ import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, Field
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from app.core.config import Settings
 
 logger = logging.getLogger(__name__)
+_REPORT_LOCKS: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = WeakValueDictionary()
 
 
 class CallReport(BaseModel):
@@ -174,6 +176,19 @@ async def report_call(
     end_reason: str | None = None,
     billed_seconds: float | None = None,
 ) -> None:
+    """Serialize duplicate teardown in the supported one-worker deployment."""
+    key = (id(asyncio.get_running_loop()), deps.call.tenant_id or "", deps.call.call_id)
+    lock = _REPORT_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        await _report_call_locked(deps, end_reason=end_reason, billed_seconds=billed_seconds)
+
+
+async def _report_call_locked(
+    deps: AgentDependencies,
+    *,
+    end_reason: str | None = None,
+    billed_seconds: float | None = None,
+) -> None:
     """Dispatch the finished call's report; sink failures are logged, never raised."""
     from app.agent.state import PostgresCallStateStore, state_key
     from app.reporting.outbox import ReportOutbox, sink_id, sinks
@@ -200,10 +215,17 @@ async def report_call(
             state_source = "persistence_failed"
     summary = render_facts(stored_facts(intake))
     summary_status = "deterministic"
-    if state_source == "postgres":
+    if state_source == "postgres" and deps.settings.call_summary_enabled:
         try:
-            async with asyncio.timeout(deps.settings.call_summary_timeout_seconds):
-                summary, summary_status = await generate_summary(intake, deps.settings)
+            # Claim before inference, committed separately. Timeout, crash or restart
+            # consumes the attempt too: never spend twice on an uncertain request.
+            async with asyncio.timeout(deps.settings.call_state_timeout_seconds):
+                claimed = await outbox.claim_summary(call.tenant_id, call.call_id)
+            if claimed:
+                async with asyncio.timeout(deps.settings.call_summary_timeout_seconds):
+                    summary, summary_status = await generate_summary(intake, deps.settings)
+            else:
+                summary_status = "already_attempted"
         except Exception as exc:
             logger.warning("Summary generation failed (%s)", type(exc).__name__)
             summary_status = "fallback"

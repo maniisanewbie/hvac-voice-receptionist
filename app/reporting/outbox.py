@@ -16,6 +16,11 @@ from psycopg.types.json import Jsonb
 from app.agent.state import PostgresCallStateStore
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS summary_attempts (
+    tenant TEXT NOT NULL, call_id TEXT NOT NULL,
+    attempted_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant, call_id)
+);
 CREATE TABLE IF NOT EXISTS call_reports (
     tenant TEXT NOT NULL, call_id TEXT NOT NULL, payload JSONB NOT NULL,
     PRIMARY KEY (tenant, call_id)
@@ -47,6 +52,29 @@ class ReportOutbox(PostgresCallStateStore):
         await super().initialize()
         async with await self._connection() as conn:
             await conn.execute(SCHEMA)
+
+    async def claim_summary(self, tenant: str | None, call_id: str) -> bool:
+        """Durable one-attempt budget. An uncertain model request is never retried."""
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "INSERT INTO summary_attempts (tenant, call_id) VALUES (%s,%s) "
+                "ON CONFLICT DO NOTHING RETURNING call_id",
+                (tenant or "", call_id),
+            )
+            return await cursor.fetchone() is not None
+
+    async def recent_reports(self, limit: int = 20) -> list[dict]:
+        if not 1 <= limit <= 50:
+            raise ValueError("Report limit must be between 1 and 50")
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT r.payload || jsonb_build_object('delivery_status', COALESCE("
+                "(SELECT jsonb_object_agg(o.sink,o.status) FROM report_outbox o "
+                "WHERE o.tenant=r.tenant AND o.call_id=r.call_id), '{}'::jsonb)) "
+                "FROM call_reports r ORDER BY r.payload->>'ended_at' DESC LIMIT %s",
+                (limit,),
+            )
+            return [row[0] for row in await cursor.fetchall()]
 
     async def enqueue(self, report: Any, reporters: list[Any]) -> None:
         tenant = report.tenant_id or ""

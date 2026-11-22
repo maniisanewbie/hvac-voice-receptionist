@@ -376,3 +376,40 @@ receipt. Production-only frozen dependencies and the ordinary entrypoint were
 also smoke-tested with local Postgres and no API key. A real local PostgreSQL
 server stop/start preserved an isolated saved call; no Docker/host persistence
 claim follows from that local restart test.
+
+
+## Next test: summary and calendar handoff
+
+Keep the service suspended until an explicitly approved test window. Updating
+configuration or passing mocked tests is not permission to resume it or dial.
+
+- Summary: set `CALL_SUMMARY_ENABLED=true`, `CALL_SUMMARY_MODEL=gpt-6-luna`,
+  `CALL_SUMMARY_MAX_INPUT_BYTES=4096`, `CALL_SUMMARY_MAX_OUTPUT_TOKENS=1024`,
+  and `CALL_SUMMARY_TIMEOUT_SECONDS=8` only for the approved configuration.
+  Postgres must be configured and the new `summary_attempts` table initialized.
+  One durable attempt per tenant/call is allowed. SDK retries and validation
+  retries are off. A timeout or crash consumes the attempt; it is never
+  automatically retried. Oversize input, invalid output or failed storage uses
+  a clearly marked deterministic saved-fact fallback. These are request and
+  token limits, not a guaranteed dollar price.
+- Calendar: with a valid `GOOGLE_CALENDAR_ID` and service-account credential,
+  `request_appointment` already writes a real tentative PENDING event.
+  `CALENDAR_SLOT_BOOKING_ENABLED=false` disables confirmed slot reservations,
+  not pending event creation. Do not tell a caller a pending event is a
+  confirmed appointment. For the test calendar, preserve
+  `America/Indiana/Indianapolis` as the business timezone. The 8am-5pm, 60-minute
+  visit and 120-minute notice defaults are test placeholders, not approved
+  contractor operating rules. They apply to the separate, disabled slot path.
+- Handoff: set a separate `OWNER_DASHBOARD_TOKEN`. The read-only `/owner` view
+  shows the durable summary, summary status, calendar reference and delivery
+  state. `/owner/reports?limit=1` returns the newest durable report as JSON
+  with owner cookie/Bearer authentication. Tokens never go in URLs. Both
+  surfaces read Postgres so a free-host filesystem reset does not erase the
+  handoff. If Postgres is unavailable, the read fails visibly instead of
+  presenting an empty success. Owner access is sensitive and contains caller
+  data; do not share it or the token with callers.
+- Reports are saved, not automatically sent to WhatsApp. After the approved
+  call, the assistant reads the authenticated owner view and relays the
+  relevant summary in the existing private user chat. SMTP stays off on free
+  Render. Calendar event creation, real model quality and live report receipt
+  remain unverified until the authorized test actually exercises them.

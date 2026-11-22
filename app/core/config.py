@@ -108,7 +108,9 @@ class Settings(BaseSettings):
     call_state_database_url: SecretStr | None = None
     call_summary_enabled: bool = False
     call_summary_model: str = "gpt-6-luna"
-    call_summary_timeout_seconds: float = Field(default=10.0, ge=0.1, le=30.0)
+    call_summary_timeout_seconds: float = Field(default=8.0, ge=0.1, le=30.0)
+    call_summary_max_input_bytes: int = Field(default=4096, ge=512, le=8192)
+    call_summary_max_output_tokens: int = Field(default=1024, ge=256, le=2048)
     call_state_timeout_seconds: float = Field(default=2.5, ge=0.1, le=5.0)
 
     # Platform-level Google Calendar for pending appointment requests
@@ -165,4 +167,3 @@ class Settings(BaseSettings):
 
 def get_settings() -> Settings:
     return Settings()
-
