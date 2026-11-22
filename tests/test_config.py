@@ -10,7 +10,7 @@ def test_blank_env_values_fall_back_to_defaults() -> None:
     )
     assert settings.realtime_voice_api_key is None
     assert settings.realtime_voice_model == "gpt-live-1"
-    assert settings.realtime_voice_voice == "marin"
+    assert settings.realtime_voice_voice == "gleam"
     assert settings.realtime_voice_idle_timeout_seconds == 30.0
 
 

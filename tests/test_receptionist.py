@@ -243,3 +243,36 @@ def test_invalid_business_timezone_is_rejected() -> None:
     with pytest.raises(ValidationError, match="Unknown IANA timezone"):
         Settings(business_timezone="Mars/Olympus")
 
+
+@pytest.mark.parametrize(
+    ("backend_text", "spoken_text"),
+    [
+        ("Okay, got it. What is the furnace doing?", "What is the furnace doing?"),
+        (
+            "Sure. Leave the building now and call 911 from outside.",
+            "Leave the building now and call 911 from outside.",
+        ),
+        (
+            "Got it. Your request is pending staff confirmation, not a reservation.",
+            "Your request is pending staff confirmation, not a reservation.",
+        ),
+        ("Okay. Is your callback 5 5 5 1 2 3 4?", "Is your callback 5 5 5 1 2 3 4?"),
+        ("Yes, your message was recorded.", "Yes, your message was recorded."),
+    ],
+)
+async def test_backend_spoken_reply_removes_only_stock_prefixes(
+    backend_text: str, spoken_text: str
+) -> None:
+    deps = make_deps()
+    captured: list[str] = []
+
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        captured.append(info.instructions or "")
+        return ModelResponse(parts=[TextPart(content=backend_text)])
+
+    with deps.agent.override(model=FunctionModel(fn)):
+        assert await process_user_message("Caller: the furnace is broken", deps) == spoken_text
+
+    assert "Do not add stock lead-ins" in captured[0]
+    assert "Still confirm callback numbers, addresses" in captured[0]
+    assert "Never shorten or soften urgent safety instructions" in captured[0]

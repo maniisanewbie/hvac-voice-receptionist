@@ -90,7 +90,7 @@ certify those external parts.
 | `OPENAI_REASONING_EFFORT` | `none` (default)/`low`/`medium`/`high`/`xhigh`. |
 | `REALTIME_VOICE_API_KEY` | Platform OpenAI key for voice, SIP call control, and reasoning. |
 | `REALTIME_VOICE_MODEL` | Default `gpt-live-1`. |
-| `REALTIME_VOICE_VOICE` | Default `marin`. |
+| `REALTIME_VOICE_VOICE` | Default `gleam`, a built-in natural-source voice candidate. Explicit environment/tenant settings override it; prerecorded greetings are unchanged. Not yet listening-tested. |
 | `REALTIME_VOICE_IDLE_TIMEOUT_SECONDS` | End idle calls (default 30, 0 disables). |
 | `OPENAI_WEBHOOK_SECRET` | Standard-Webhooks secret for `live.transport.incoming`. |
 | `TENANTS_FILE` | Path to a tenants JSON file (multi-tenant mode). |

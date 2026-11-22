@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     openai_reasoning_effort: OpenAIReasoningEffort | None = "none"
     realtime_voice_api_key: SecretStr | None = None
     realtime_voice_model: str = "gpt-live-1"
-    realtime_voice_voice: str = "marin"
+    realtime_voice_voice: str = "gleam"
     realtime_voice_idle_timeout_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
     openai_webhook_secret: SecretStr | None = None
 

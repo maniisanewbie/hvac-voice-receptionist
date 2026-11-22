@@ -682,3 +682,34 @@ async def test_unrelated_live_error_does_not_break_delivery() -> None:
     assert len(events) == 1 and events[0].kind == "error"
     await session.close()
 
+
+@pytest.mark.parametrize("builder", [build_session_config, build_sip_accept_session])
+def test_conversational_style_reaches_both_transports(builder) -> None:
+    settings = make_settings()
+    config = builder(settings, make_tenant(settings))
+    instructions = config["instructions"]
+    assert config["model"] == "gpt-live-1"
+    assert config["audio"]["output"]["voice"] == "gleam"
+    for required in (
+        "normal conversational pace",
+        "Use contractions",
+        "Backchannel policy: None.",
+        "Never fill a backend wait",
+        "without adding a stock introduction",
+        "Stop speaking when the caller interrupts",
+        "Keep necessary number and address confirmations",
+        "all safety instructions, numbers, qualifications, and pending-versus-confirmed wording",
+        "Delegate before giving an answer that depends on backend work",
+        "Do not ask again for details already recorded",
+    ):
+        assert required in instructions
+    assert "unhurried pace" not in instructions
+    assert "Use light backchannels" not in instructions
+
+
+@pytest.mark.parametrize("builder", [build_session_config, build_sip_accept_session])
+def test_voice_trial_preserves_explicit_environment_and_tenant_choice(builder) -> None:
+    settings = Settings(realtime_voice_voice="marin")
+    assert builder(settings, make_tenant(settings))["audio"]["output"]["voice"] == "marin"
+    tenant = make_tenant(settings, voice="cedar")
+    assert builder(settings, tenant)["audio"]["output"]["voice"] == "cedar"

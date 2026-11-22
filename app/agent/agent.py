@@ -11,6 +11,7 @@ from pydantic_ai.settings import ModelSettings
 
 from app.agent.dependencies import AgentDependencies
 from app.agent.prompts import RECEPTIONIST_INSTRUCTIONS, call_context_instructions
+from app.agent.speech_style import clean_spoken_reply
 from app.agent.tools import RECEPTIONIST_TOOLS
 from app.core.config import Settings
 
@@ -126,7 +127,7 @@ async def process_user_message(message: str, dependencies: AgentDependencies) ->
                     conversation.state_persisted = True
                 except Exception as exc:
                     logger.warning("Call state save failed (%s)", type(exc).__name__)
-    return result.output.strip()
+    return clean_spoken_reply(result.output)
 
 
 async def check_reasoning_model(settings: Settings) -> None:

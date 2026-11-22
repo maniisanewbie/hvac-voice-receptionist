@@ -413,3 +413,33 @@ configuration or passing mocked tests is not permission to resume it or dial.
   relevant summary in the existing private user chat. SMTP stays off on free
   Render. Calendar event creation, real model quality and live report receipt
   remain unverified until the authorized test actually exercises them.
+
+## Conversational delivery, local changes awaiting an approved test
+
+The voice and reasoning prompts now ask for normal conversational pacing, contractions,
+short connected phrases, and direct questions instead of repeated acknowledgements or
+parroting. Backchannels and latency-masking filler are disabled by instruction. A local
+backend cleanup removes only a small set of stock prefixes when a substantive reply
+follows. It does not remove yes/no answers, safety details, numbers, appointment status,
+or a standalone acknowledgement. Phone and address confirmations remain required.
+
+The code default voice is now `gleam`, an existing GPT-Live built-in listed as a
+North American feminine, natural-source voice. It is a candidate, not a proven audible
+improvement. The model remains `gpt-live-1`; no premium model or voice generation was
+added. Published model pricing does not list a separate built-in-voice surcharge.
+Explicit `REALTIME_VOICE_VOICE` or tenant voice settings still win over the code default.
+Set the intended voice explicitly during a future approved audition, then start a new
+session. Do not infer that a deployed environment has changed from this local default.
+
+The existing prerecorded greeting is untouched. Prompt changes cannot change its
+pacing or timbre. A new live voice may sound different from that fixed recording;
+consistent whole-call delivery requires a matching greeting clip and a listening check.
+No local text/mock test proves that the final audio sounds human or fixes phone-line
+quality or model/network latency. Do not claim an audible fix until it has been heard.
+No server resume, deployment, dial, audio generation, or paid inference is authorized
+by these local edits.
+
+Sources checked for this local change:
+- https://developers.openai.com/api/docs/guides/live-conversations
+- https://developers.openai.com/api/docs/guides/live-prompting
+- https://developers.openai.com/api/docs/models/gpt-live-1
