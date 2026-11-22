@@ -190,20 +190,29 @@ class GoogleWorkCalendar:
         *,
         session: Any | None = None,
         booking_rules: BookingRules | None = None,
+        test_mode: bool = False,
     ) -> None:
         if session is None:
             from google.auth.transport.requests import AuthorizedSession
 
             session = AuthorizedSession(credentials)
         self._rules = booking_rules or BookingRules()
-        self.booking_enabled = self._rules.enabled
+        self.booking_enabled = self._rules.enabled and not test_mode
         self._calendar_id = quote(calendar_id, safe="")
         self._timezone = timezone
         self._session = session
+        self._test_mode = test_mode
 
     async def submit_request(self, request: PendingAppointmentRequest) -> str | None:
         """Create the tentative pending event; returns its Google event id."""
         body = build_event_body(request, self._timezone)
+        if self._test_mode:
+            body["summary"] = _truncate("[TEST] " + body["summary"], _SUMMARY_LIMIT)
+            body["description"] = (
+                "TEST EVENT. No real service is scheduled.\n\n" + body["description"]
+            )
+            body["transparency"] = "transparent"
+            body["extendedProperties"]["private"]["testEvent"] = "true"
 
         def _post() -> dict[str, Any]:
             response = self._session.post(
@@ -349,6 +358,7 @@ def google_work_calendar(
     service_account_json: str | None = None,
     service_account_file: Path | None = None,
     booking_rules: BookingRules | None = None,
+    test_mode: bool = False,
 ) -> GoogleWorkCalendar:
     """Build a calendar from one service-account credential source.
 
@@ -378,4 +388,6 @@ def google_work_calendar(
         )
     except (ValueError, KeyError) as exc:
         raise ValueError(f"Google service-account credential is incomplete: {exc}") from exc
-    return GoogleWorkCalendar(calendar_id, credentials, timezone, booking_rules=booking_rules)
+    return GoogleWorkCalendar(
+        calendar_id, credentials, timezone, booking_rules=booking_rules, test_mode=test_mode
+    )

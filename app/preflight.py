@@ -164,14 +164,22 @@ def check_environment(settings: Settings) -> EnvContractReport:
         if settings.report_email_dry_run:
             notes.append("call-report email delivery is dry-run only (nothing is sent)")
         elif not (settings.smtp_username and settings.smtp_password):
-            problems.append(
-                "REPORT_EMAIL_DRY_RUN=false needs SMTP_USERNAME and SMTP_PASSWORD"
-            )
+            problems.append("REPORT_EMAIL_DRY_RUN=false needs SMTP_USERNAME and SMTP_PASSWORD")
         else:
             notes.append(
                 f"call-report email delivery live via "
                 f"{settings.smtp_host or 'smtp.gmail.com'} to {settings.report_email_to}"
             )
+    if settings.call_state_required and settings.call_state_database_url is None:
+        problems.append("CALL_STATE_REQUIRED needs CALL_STATE_DATABASE_URL")
+    if settings.call_state_database_url is not None:
+        notes.append(
+            "Postgres configured; startup initializes call state and report/summary tables"
+        )
+    if settings.calendar_test_mode:
+        notes.append(
+            "Pending Google events are marked TEST and transparent; confirmed slots disabled"
+        )
     if settings.google_calendar_id is not None:
         _check_google_calendar_env(settings, problems, notes)
     if settings.tenants_file is not None and not settings.tenants_file.exists():
@@ -181,9 +189,7 @@ def check_environment(settings: Settings) -> EnvContractReport:
     return EnvContractReport(not problems, problems, notes)
 
 
-def _check_google_calendar_env(
-    settings: Settings, problems: list[str], notes: list[str]
-) -> None:
+def _check_google_calendar_env(settings: Settings, problems: list[str], notes: list[str]) -> None:
     """Local-only sanity checks for the Google work calendar; no network, no secrets out."""
     has_json = settings.google_service_account_json is not None
     has_file = settings.google_service_account_file is not None
@@ -210,9 +216,7 @@ def _check_google_calendar_env(
         return
     for field_name in ("client_email", "private_key", "token_uri"):
         if not isinstance(parsed, dict) or not parsed.get(field_name):
-            problems.append(
-                f"Google service-account credential is missing {field_name!r}"
-            )
+            problems.append(f"Google service-account credential is missing {field_name!r}")
             return
     notes.append(
         "Google Calendar work calendar enabled — pending appointment requests land "
@@ -385,9 +389,7 @@ async def run(
             )
         else:
             print(
-                json.dumps(
-                    {"configured": False, "blockers": ["Invalid application configuration"]}
-                )
+                json.dumps({"configured": False, "blockers": ["Invalid application configuration"]})
             )
         return 1
     if env:
@@ -449,4 +451,3 @@ if __name__ == "__main__":
     raise SystemExit(
         asyncio.run(run(live=args.live, tenant_id=args.tenant, auth=args.auth, env=args.env))
     )
-

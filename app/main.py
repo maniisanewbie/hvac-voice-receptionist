@@ -31,6 +31,8 @@ STATIC_DIR = Path(__file__).parent / "static"
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     app.state.settings = settings
+    if settings.call_state_required and settings.call_state_database_url is None:
+        raise RuntimeError("CALL_STATE_REQUIRED needs CALL_STATE_DATABASE_URL")
     if settings.call_state_database_url is not None:
         from app.agent.state import PostgresCallStateStore
 
@@ -44,6 +46,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception as exc:
             # Never claim persistence is active when startup could not initialize it.
             logger.error("Postgres call state unavailable (%s)", type(exc).__name__)
+            if settings.call_state_required:
+                raise RuntimeError("Required durable call/report storage is unavailable") from None
 
     app.state.tenants = load_tenant_registry(settings)
     async with contextlib.AsyncExitStack() as resources:

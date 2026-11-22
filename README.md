@@ -24,6 +24,11 @@ Then open http://localhost:8000 for the browser client.
 
 ## Check readiness before a phone call
 
+For the prepared single-demo test, use [NEXT_TEST_CHECKLIST.md](NEXT_TEST_CHECKLIST.md).
+It includes the free configuration check, required durable-storage startup, marked
+pending test events, inactive greeting selection, and deploy/stop/rollback steps.
+A push or a passing local check is not approval to deploy or dial.
+
 Run from the project directory:
 
 ```bash

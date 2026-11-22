@@ -345,3 +345,56 @@ def test_preflight_flags_half_configured_google_calendar() -> None:
     )
     assert not bad_json.ok
     assert any("not valid JSON" in problem for problem in bad_json.problems)
+
+
+async def test_opt_in_demo_event_is_marked_pending_and_does_not_block_time():
+    session = FakeSession()
+    calendar = GoogleWorkCalendar(
+        "test-calendar", make_credentials(), TZ, session=session, test_mode=True
+    )
+    await calendar.submit_request(make_request())
+    body = session.posts[0]["json"]
+    assert body["summary"].startswith("[TEST] PENDING")
+    assert body["status"] == "tentative"
+    assert body["transparency"] == "transparent"
+    assert body["extendedProperties"]["private"]["testEvent"] == "true"
+    assert "No real service is scheduled" in body["description"]
+    assert "request, not a booked slot" in body["description"]
+
+
+async def test_demo_mode_cannot_create_confirmed_reservation_even_if_flag_enabled():
+    from app.core.booking import BookingRules
+
+    session = FakeSession()
+    calendar = GoogleWorkCalendar(
+        "test-calendar",
+        make_credentials(),
+        TZ,
+        session=session,
+        test_mode=True,
+        booking_rules=BookingRules(enabled=True),
+    )
+    assert not calendar.booking_enabled
+    with pytest.raises(ValueError, match="disabled"):
+        await calendar.book_slot(make_request(), None)
+    assert not session.posts
+
+
+def test_platform_demo_mode_is_explicitly_wired(monkeypatch):
+    import app.scheduling.google_calendar as google
+
+    captured = {}
+
+    def construct(**kwargs):
+        captured.update(kwargs)
+        return "mock-calendar"
+
+    monkeypatch.setattr(google, "google_work_calendar", construct)
+    settings = Settings(
+        google_calendar_id="test-calendar",
+        google_service_account_json="mock-credential",
+        calendar_test_mode=True,
+    )
+    tenant = Tenant(id="demo", business=BusinessProfile(name="Demo"))
+    assert calendar_for(tenant, settings) == "mock-calendar"
+    assert captured["test_mode"] is True

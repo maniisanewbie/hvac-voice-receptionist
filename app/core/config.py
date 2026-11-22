@@ -106,6 +106,8 @@ class Settings(BaseSettings):
     work_calendar_path: Path | None = None
     # Postgres contains caller PII. Unset means ephemeral call state only.
     call_state_database_url: SecretStr | None = None
+    # Opt-in fail-closed startup for a test that requires a durable report.
+    call_state_required: bool = False
     call_summary_enabled: bool = False
     call_summary_model: str = "gpt-6-luna"
     call_summary_timeout_seconds: float = Field(default=8.0, ge=0.1, le=30.0)
@@ -118,6 +120,8 @@ class Settings(BaseSettings):
     # falls back so calls keep answering; preflight --env flags it.
     google_calendar_id: str | None = None
     calendar_slot_booking_enabled: bool = False
+    # Marks pending demo events without silently changing normal calendars.
+    calendar_test_mode: bool = False
     google_service_account_json: SecretStr | None = None
     google_service_account_file: Path | None = None
 

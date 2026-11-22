@@ -141,6 +141,7 @@ def _google_calendar_from_settings(settings: Settings) -> WorkCalendar | None:
                 else None
             ),
             service_account_file=settings.google_service_account_file,
+            test_mode=settings.calendar_test_mode,
         )
     except ValueError:
         logger.exception("Platform Google calendar is misconfigured; falling back")
