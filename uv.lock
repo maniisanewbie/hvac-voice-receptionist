@@ -2244,6 +2244,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "google-auth" },
+    { name = "httpx" },
     { name = "openai", extra = ["realtime"] },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic-ai" },
@@ -2254,7 +2255,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
@@ -2264,6 +2264,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.142.2" },
     { name = "google-auth", specifier = ">=2.40.0" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "openai", extras = ["realtime"], specifier = ">=3.42.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "pydantic-ai", specifier = ">=2.52.0" },
@@ -2274,7 +2275,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.28.1" },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-asyncio", specifier = ">=1.4.0" },
     { name = "ruff", specifier = ">=0.16.9" },

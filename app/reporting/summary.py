@@ -53,6 +53,9 @@ def stored_facts(intake: CallIntake) -> dict[str, str]:
     facts["calendar_reference"] = (
         appointment.calendar_ref or "unknown" if appointment else "unknown"
     )
+    facts["shop_answers"] = json.dumps(intake.custom_answers, sort_keys=True, ensure_ascii=False)
+    facts["deferred_shop_questions"] = json.dumps(intake.custom_deferred, sort_keys=True)
+    facts["emergency_alert_status"] = intake.emergency_alert_status
     facts["transfer_requested"] = str(intake.transfer_requested).lower()
     return facts
 

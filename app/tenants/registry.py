@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import logging
 from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -57,6 +58,7 @@ class InMemoryTenantRegistry:
     """Process-local registry used for both single- and multi-tenant modes."""
 
     def __init__(self, tenants: list[Tenant], *, default_tenant_id: str | None = None) -> None:
+        self.session_generation = uuid4().hex
         self._by_id: dict[str, Tenant] = {}
         self._by_number: dict[str, Tenant] = {}
         for tenant in tenants:
@@ -131,6 +133,10 @@ class ReloadingTenantRegistry:
         self._mtime_ns = stat.st_mtime_ns
         self._size = stat.st_size
         self._failed_hash: bytes | None = None
+
+    @property
+    def session_generation(self) -> str:
+        return self._current.session_generation
 
     async def get(self, tenant_id: str) -> Tenant | None:
         return await self._current.get(tenant_id)
@@ -234,6 +240,9 @@ def load_tenant_registry(settings: Settings) -> TenantRegistry:
             tenant = Tenant(
                 id=settings.default_tenant_id or DEFAULT_TENANT_ID,
                 business=BusinessProfile.from_settings(settings),
+                coverage=settings.business_coverage,
+                emergency_alerts=settings.business_emergency_alerts,
+                dashboard_password_hash=settings.business_dashboard_password_hash,
                 transfer_target_uri=settings.business_transfer_target_uri,
             )
         except ValidationError as exc:
@@ -251,4 +260,3 @@ def load_tenant_registry(settings: Settings) -> TenantRegistry:
         return InMemoryTenantRegistry([tenant], default_tenant_id=tenant.id)
 
     return ReloadingTenantRegistry(settings)
-

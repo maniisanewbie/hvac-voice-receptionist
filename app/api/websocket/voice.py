@@ -68,6 +68,7 @@ async def get_agent_dependencies(
         settings=websocket.app.state.settings,
         agent=agent,
         business=tenant.business,
+        emergency_routing=tenant.emergency_alerts,
         call=CallContext(channel="browser", tenant_id=tenant.id),
         calendar=calendar_for(tenant, websocket.app.state.settings),
         reporter=reporter_for(tenant, websocket.app.state.settings),
@@ -97,6 +98,9 @@ async def voice_ws(
     session_factory: SessionFactory,
 ) -> None:
     settings = websocket.app.state.settings
+    if not tenant.coverage.covers(tenant.business.timezone):
+        await websocket.close(code=1008)
+        return
     expected = settings.browser_channel_token
     if expected is not None and not voice_gate.tokens_match(
         voice_gate.provided_token(websocket.cookies, websocket.headers),
@@ -215,4 +219,3 @@ async def _teardown(
     if websocket.client_state is WebSocketState.CONNECTED:
         with contextlib.suppress(Exception):
             await websocket.close()
-

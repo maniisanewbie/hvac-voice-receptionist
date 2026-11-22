@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from app.agent.intake import CallIntake
+from app.core.alert_routes import EmergencyRouting
 from app.core.timing import TimingRecorder
 from app.reporting.report import CallReporter, NoCallReporter
 from app.scheduling.calendar import NoWorkCalendar, WorkCalendar
@@ -48,4 +49,5 @@ class AgentDependencies:
     calendar: WorkCalendar = field(default_factory=NoWorkCalendar)
     reporter: CallReporter = field(default_factory=NoCallReporter)
     conversation: ConversationState = field(default_factory=ConversationState)
+    emergency_routing: EmergencyRouting = field(default_factory=EmergencyRouting)
     intake: CallIntake = field(default_factory=CallIntake)

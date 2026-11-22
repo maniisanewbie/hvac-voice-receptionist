@@ -92,6 +92,10 @@ async def set_urgency(ctx: RunContext[AgentDependencies], urgency: Urgency, reas
     """
     ctx.deps.intake.urgency = urgency
     ctx.deps.intake.urgency_reason = _clean(reason)
+    if urgency == "emergency":
+        from app.reporting.emergency import notify_emergency
+
+        await notify_emergency(ctx.deps)
     return f"Urgency set to {urgency}."
 
 
@@ -105,6 +109,9 @@ async def flag_safety_emergency(ctx: RunContext[AgentDependencies], hazard: Safe
     intake.safety_hazard = hazard
     intake.urgency = "emergency"
     intake.urgency_reason = f"Safety hazard reported: {hazard.replace('_', ' ')}"
+    from app.reporting.emergency import notify_emergency
+
+    await notify_emergency(ctx.deps)
     return (
         "Emergency flagged. Tell the caller to leave the building now and, once outside, "
         "call 911 or their gas utility. Do not give repair steps. Then collect their name, "
@@ -313,7 +320,41 @@ async def leave_message_for_staff(ctx: RunContext[AgentDependencies], message: s
     return "Message recorded for the team."
 
 
+async def record_shop_intake(
+    ctx: RunContext[AgentDependencies],
+    key: str,
+    answer: str,
+) -> str:
+    """Save an answer to an explicitly configured shop question, never invent a field."""
+    question = next((item for item in ctx.deps.business.intake_questions if item.key == key), None)
+    answer = answer.strip()
+    if question is None:
+        return "Not recorded: that question is not configured for this shop."
+    if not answer or len(answer) > 1000:
+        return "Not recorded: provide a nonempty answer of at most 1000 characters."
+    if question.choices and answer not in question.choices:
+        return "Not recorded: ask the caller to choose one configured option."
+    ctx.deps.intake.custom_answers[key] = answer
+    ctx.deps.intake.custom_deferred.pop(key, None)
+    return "Shop intake answer recorded."
+
+
+async def defer_shop_question(
+    ctx: RunContext[AgentDependencies],
+    key: str,
+    status: Literal["later", "declined"],
+) -> str:
+    """Remember an explicit refusal/later for a configured shop intake question."""
+    if not any(item.key == key for item in ctx.deps.business.intake_questions):
+        return "Not recorded: that question is not configured for this shop."
+    if key not in ctx.deps.intake.custom_answers:
+        ctx.deps.intake.custom_deferred[key] = status
+    return "Preference recorded. Do not ask this shop question again unless the caller reopens it."
+
+
 RECEPTIONIST_TOOLS: list[Tool[AgentDependencies]] = [
+    Tool(record_shop_intake),
+    Tool(defer_shop_question),
     Tool(update_call_intake),
     Tool(defer_call_intake_fields),
     Tool(set_urgency),

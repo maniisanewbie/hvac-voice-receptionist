@@ -76,6 +76,20 @@ class ReportOutbox(PostgresCallStateStore):
             )
             return [row[0] for row in await cursor.fetchall()]
 
+    async def recent_tenant_reports(self, tenant_id: str, limit: int = 20) -> list[dict]:
+        if not tenant_id or not 1 <= limit <= 50:
+            raise ValueError("A tenant id and report limit between 1 and 50 are required")
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT r.payload || jsonb_build_object('delivery_status', COALESCE("
+                "(SELECT jsonb_object_agg(o.sink,o.status) FROM report_outbox o "
+                "WHERE o.tenant=r.tenant AND o.call_id=r.call_id), '{}'::jsonb)) "
+                "FROM call_reports r WHERE r.tenant=%s AND r.payload->>'tenant_id'=%s "
+                "ORDER BY r.payload->>'ended_at' DESC LIMIT %s",
+                (tenant_id, tenant_id, limit),
+            )
+            return [row[0] for row in await cursor.fetchall()]
+
     async def enqueue(self, report: Any, reporters: list[Any]) -> None:
         tenant = report.tenant_id or ""
         payload = Jsonb(json.loads(report.model_dump_json()))

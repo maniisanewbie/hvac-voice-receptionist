@@ -327,6 +327,9 @@ class PhoneCallService:
         if not resolved.enabled:
             self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
             return True
+        if not resolved.coverage.covers(resolved.business.timezone):
+            self._track(self._reject(resolved, call.session_id, resolved.coverage.rejection_code))
+            return True
         max_seconds = self._settings.phone_max_call_seconds
         min_viable = self._settings.phone_min_viable_call_seconds
         if max_seconds and max_seconds < min_viable:
@@ -434,6 +437,7 @@ class PhoneCallService:
                 settings=self._settings,
                 agent=self._agent,
                 business=tenant.business,
+                emergency_routing=tenant.emergency_alerts,
                 call=CallContext(
                     channel="phone",
                     call_id=session_id,
@@ -855,4 +859,3 @@ class PhoneCallService:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-

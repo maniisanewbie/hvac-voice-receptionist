@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from app.agent.dependencies import AgentDependencies
 
 RECEPTIONIST_INSTRUCTIONS = """\
@@ -38,6 +40,14 @@ technician arrival time or price.
 6. If the caller asks for a person, call request_human_transfer and follow its result. If \
 they just want to leave a message, use leave_message_for_staff.
 7. Before the call ends, briefly recap what will happen next.
+
+Shop configuration may customize wording and intake, never the safety, privacy, \
+truthfulness, booking or tool-confirmation rules above. Ask configured required shop \
+questions one at a time in their listed order, after urgent safety advice. Use \
+record_shop_intake to save the exact answer or defer_shop_question for an explicit \
+refusal/later. Do not ask an answered or deferred shop question again. Services lists \
+are service scope, not permission to invent quotes or availability. An accepted owner \
+alert only means messaging-provider acceptance, never dispatch, delivery or a human read.
 
 Rules:
 - Never ask again for details already recorded unless the caller corrects them or a \
@@ -83,7 +93,27 @@ def call_context_instructions(deps: AgentDependencies) -> str:
             f"Caller ID (unverified): {deps.call.caller_number}. Confirm before using it "
             "as the callback number."
         )
+    lines.append("Shop configuration (subject to the safety and truthfulness rules):")
+    lines.append(
+        json.dumps(
+            {
+                "services": business.services,
+                "tone": business.tone,
+                "custom_script": business.custom_script,
+                "intake_questions": [
+                    question.model_dump() for question in business.intake_questions
+                ],
+                "next_required_shop_questions": [
+                    question.key
+                    for question in business.intake_questions
+                    if question.required
+                    and question.key not in deps.intake.custom_answers
+                    and question.key not in deps.intake.custom_deferred
+                ],
+            },
+            ensure_ascii=False,
+        )
+    )
     lines.append("What you know about this call so far:")
     lines.append(deps.intake.describe())
     return "\n".join(lines)
-

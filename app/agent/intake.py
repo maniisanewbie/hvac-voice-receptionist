@@ -64,6 +64,11 @@ class CallIntake(BaseModel):
     urgency_reason: str | None = None
     safety_hazard: SafetyHazard | None = None
     appointment: AppointmentRequest | None = None
+    custom_answers: dict[str, str] = Field(default_factory=dict, max_length=30)
+    custom_deferred: dict[str, Literal["later", "declined"]] = Field(
+        default_factory=dict, max_length=30
+    )
+    emergency_alert_status: str = "not_requested"
     offered_slots: list[AppointmentSlot] = Field(default_factory=list)
     transfer_requested: bool = False
     message_for_staff: str | None = None
@@ -99,6 +104,12 @@ class CallIntake(BaseModel):
         for name, status in self.deferred_fields.items():
             if not getattr(self, name):
                 lines.append(f"- {name}: {status}; do not ask again unless caller reopens it")
+        for key, value in self.custom_answers.items():
+            lines.append(f"- shop answer {key}: {value}")
+        for key, status in self.custom_deferred.items():
+            if key not in self.custom_answers:
+                lines.append(f"- shop question {key}: {status}; do not ask again")
+        lines.append(f"- emergency owner alert: {self.emergency_alert_status}")
         next_fields = ", ".join(self.next_fields()) or "none; offer staff follow-up"
         lines.append(f"- next eligible fields to ask: {next_fields}")
         missing = ", ".join(self.missing_for_booking()) or "none"

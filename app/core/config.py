@@ -5,6 +5,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import AfterValidator, Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.alert_routes import EmergencyRouting
+from app.core.workflow import CoveragePolicy, IntakeQuestion
+
 OpenAIReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
 
 DEFAULT_BUSINESS_NAME = "Your HVAC Company"
@@ -99,6 +102,19 @@ class Settings(BaseSettings):
     business_service_area: str = ""
     business_hours: str = DEFAULT_BUSINESS_HOURS
     business_timezone: str = DEFAULT_TIMEZONE
+    business_services: tuple[str, ...] = ()
+    business_tone: str = "Warm, calm and concise"
+    business_custom_script: str = ""
+    business_intake_questions: tuple[IntakeQuestion, ...] = ()
+    business_coverage: CoveragePolicy = Field(default_factory=CoveragePolicy)
+    business_emergency_alerts: EmergencyRouting = Field(default_factory=EmergencyRouting)
+    business_dashboard_password_hash: SecretStr | None = None
+    # Separate SMS key and two off/dry-run gates. Never reuse the voice key.
+    emergency_sms_enabled: bool = False
+    emergency_sms_dry_run: bool = True
+    emergency_sms_api_key: SecretStr | None = None
+    emergency_sms_from: str | None = None
+    emergency_sms_messaging_profile_id: str | None = None
 
     # Call reporting (JSONL of finished calls) and work calendar (JSONL queue
     # of pending appointment requests). Both contain caller PII once enabled.

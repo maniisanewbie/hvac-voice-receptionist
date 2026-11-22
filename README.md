@@ -12,6 +12,11 @@ reasoning, triage, and call intake. Two channels:
 Multi-tenant: each tenant is one HVAC company with its own business profile,
 phone numbers, transfer target, and (optionally) OpenAI credentials.
 
+Shop-specific scripts/intake, after-hours admission, disabled-by-default emergency
+SMS, and separate client logins are documented in [SHOP_FEATURES.md](SHOP_FEATURES.md).
+That guide separates automated checks from the live checks still required. The
+legacy `/owner` token is an internal all-shop operator credential, not a client login.
+
 ## Run locally
 
 ```bash

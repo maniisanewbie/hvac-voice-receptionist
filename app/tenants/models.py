@@ -17,9 +17,12 @@ from pydantic import (
 )
 
 from app.business.profile import BusinessProfile
+from app.core.alert_routes import EmergencyRouting
 from app.core.booking import BookingRules
 from app.core.config import Settings
 from app.core.phone import normalize_e164
+from app.core.workflow import CoveragePolicy
+from app.owner_auth import valid_password_hash
 
 TenantId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")]
 
@@ -95,8 +98,7 @@ class GoogleCalendarConfig(BaseModel):
     def _exactly_one_credential(self) -> GoogleCalendarConfig:
         if (self.service_account_json is None) == (self.service_account_file is None):
             raise ValueError(
-                "Google calendar needs exactly one of service_account_json or "
-                "service_account_file"
+                "Google calendar needs exactly one of service_account_json or service_account_file"
             )
         return self
 
@@ -106,9 +108,7 @@ class GoogleCalendarConfig(BaseModel):
         return _blank_to_none(value)
 
 
-CalendarConfig = Annotated[
-    LocalCalendarConfig | GoogleCalendarConfig, Field(discriminator="type")
-]
+CalendarConfig = Annotated[LocalCalendarConfig | GoogleCalendarConfig, Field(discriminator="type")]
 """The tenant's work calendar for appointment requests: `local` or `google`."""
 
 
@@ -130,6 +130,9 @@ class Tenant(BaseModel):
     id: TenantId
     business: BusinessProfile
     enabled: bool = True
+    coverage: CoveragePolicy = Field(default_factory=CoveragePolicy)
+    emergency_alerts: EmergencyRouting = Field(default_factory=EmergencyRouting)
+    dashboard_password_hash: SecretStr | None = None
     phone_numbers: tuple[str, ...] = ()
     voice: str | None = None
     greeting_fixture_file: str | None = None
@@ -139,6 +142,13 @@ class Tenant(BaseModel):
     openai_webhook_secret: SecretStr | None = None
     reporting: ReportingConfig | None = None
     calendar: CalendarConfig | None = None
+
+    @field_validator("dashboard_password_hash")
+    @classmethod
+    def valid_dashboard_hash(cls, value):
+        if value is not None and not valid_password_hash(value.get_secret_value()):
+            raise ValueError("Dashboard credentials must be a supported scrypt hash, not plaintext")
+        return value
 
     @field_validator("phone_numbers", mode="before")
     @classmethod
@@ -205,4 +215,3 @@ def openai_webhook_secret_for(tenant: Tenant | None, settings: Settings) -> Secr
     if tenant is not None and tenant.openai_webhook_secret is not None:
         return tenant.openai_webhook_secret
     return settings.openai_webhook_secret
-

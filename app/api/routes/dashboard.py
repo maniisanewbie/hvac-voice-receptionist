@@ -116,7 +116,22 @@ def _render_call(call: CallReport) -> str:
         ("urgency", intake.urgency),
         ("hazard", intake.safety_hazard),
         ("staff msg", intake.message_for_staff),
+        (
+            "owner alert",
+            intake.emergency_alert_status + " (not delivery confirmation)"
+            if intake.emergency_alert_status == "accepted"
+            else intake.emergency_alert_status,
+        ),
     ]
+    shop = " &middot; ".join(
+        f"{_e(key)}: {_e(value)}" for key, value in intake.custom_answers.items()
+    )
+    deferred = " &middot; ".join(
+        f"{_e(key)}: {_e(value)}" for key, value in intake.custom_deferred.items()
+    )
+    shop_fields = (f"<div>Shop intake: {shop}</div>" if shop else "") + (
+        f"<div class='muted'>Deferred shop questions: {deferred}</div>" if deferred else ""
+    )
     known = " &middot; ".join(f"{label}: {_e(value)}" for label, value in fields if value)
     return (
         "<li class='card'>"
@@ -124,7 +139,7 @@ def _render_call(call: CallReport) -> str:
         f" {_e(call.caller_number)}"
         f"<div class='muted'>{_e(call.end_reason)} &middot;"
         f" {_e(call.billed_seconds)}s &middot; {_e(call.business_name)}{appointment}</div>"
-        f"<div>{known or 'No intake captured.'}</div>"
+        f"<div>{known or 'No intake captured.'}</div>{shop_fields}"
         f"<div class='muted'>Summary: {_e(call.summary_status)}; "
         f"state: {_e(call.state_source)}</div>"
         f"<pre>{_e(call.summary or 'No summary recorded.')}</pre>"
@@ -167,17 +182,32 @@ def _render_tenant_sections(
     return "".join(sections)
 
 
-def _render(calls: list[CallReport], pending: list[PendingAppointmentRequest], skipped: int) -> str:
+def _render(
+    calls: list[CallReport],
+    pending: list[PendingAppointmentRequest],
+    skipped: int,
+    *,
+    client_tenant_id: str | None = None,
+) -> str:
+    title = "Client dashboard" if client_tenant_id else "Owner dashboard"
+    controls = (
+        f"<p>Shop: {_e(client_tenant_id)}</p>"
+        f"<form method='post' action='/client/{_e(client_tenant_id)}/logout'>"
+        "<button type='submit'>Sign out</button></form>"
+        if client_tenant_id
+        else ""
+    )
     skipped_note = f"<p class='muted'>{skipped} corrupt record(s) skipped.</p>" if skipped else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Owner dashboard</title>
+<title>{title}</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 0 auto; max-width: 40rem;
-  padding: 1rem; line-height: 1.45; color: #1a1a1a; }}
+  padding: 1rem; line-height: 1.45; color: #1a1a1a;
+  overflow-wrap: anywhere; word-wrap: break-word; }}
 h1 {{ font-size: 1.4rem; }} h2 {{ font-size: 1.1rem; margin-top: 1.5rem; }}
 h3 {{ font-size: 1rem; margin-top: 1.25rem; }} h4 {{ font-size: 0.95rem;
   margin: 0.75rem 0 0.5rem; font-weight: 600; }}
@@ -190,7 +220,8 @@ pre {{ white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }}
 </style>
 </head>
 <body>
-<h1>Owner dashboard</h1>
+<h1>{title}</h1>
+{controls}
 {skipped_note}
 {_render_tenant_sections(calls, pending)}
 </body>

@@ -7,7 +7,23 @@
         "assistant_name": "Riley",
         "service_area": "Springfield metro",
         "hours": "Monday to Friday, 8 AM to 6 PM",
-        "timezone": "America/Chicago"
+        "timezone": "America/Chicago",
+        "services": [
+          "Furnace repair",
+          "Heat-pump maintenance"
+        ],
+        "tone": "Calm, direct and friendly",
+        "custom_script": "Ask which equipment needs service before optional details.",
+        "intake_questions": [
+          {
+            "key": "division",
+            "question": "Is this heating or cooling?",
+            "choices": [
+              "heating",
+              "cooling"
+            ]
+          }
+        ]
       },
       "phone_numbers": [
         "+15555550101"
@@ -28,7 +44,19 @@
       "calendar": {
         "type": "local",
         "path": "reports/acme-appointments.jsonl"
-      }
+      },
+      "coverage": {
+        "mode": "always"
+      },
+      "emergency_alerts": {
+        "enabled": false,
+        "default_to": "+15555550199",
+        "division_field": "division",
+        "by_division": {
+          "heating": "+15555550198"
+        }
+      },
+      "dashboard_password_hash": null
     },
     {
       "id": "lakeside-heating",
