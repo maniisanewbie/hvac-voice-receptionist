@@ -18,3 +18,6 @@ tenants.json
 reports/
 *.jsonl
 
+
+# Private one-take execution/approval ledgers are not distributable assets.
+assets/greetings/*.attempt.json

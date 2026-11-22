@@ -1,12 +1,8 @@
-name: keepalive
+name: Manual approved-window health check
 
-# Keeps the Render free-tier instance warm so an inbound call never hits a
-# cold start (Render sleeps after 15 min idle; a cold start takes ~50s and
-# once cost a failed accept). Replaces the agent-side 5-minute wake.
-
+# Deliberately no cron or push trigger. The service must stay suspended outside
+# an explicitly approved test window. A manual health check is not dial consent.
 on:
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 jobs:
@@ -14,8 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Ping health endpoint
+      - name: Check health only when manually requested
         run: |
-          code=$(curl -sS -o /dev/null -w '%{http_code}' -m 60 https://hvac-voice-receptionist.onrender.com/health)
+          code=$(curl --silent --show-error --max-time 30 --output /tmp/hvac-health-body --write-out '%{http_code}' https://hvac-voice-receptionist.onrender.com/health)
           echo "health -> $code"
+          head -c 1000 /tmp/hvac-health-body
           test "$code" = "200"

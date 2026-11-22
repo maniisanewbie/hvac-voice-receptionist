@@ -28,6 +28,10 @@ tests does not prove the hosted call or a confirmed customer booking.
 - For a code-only push while the service must stay off, use Render's documented
   `[skip render]` marker on the pushed head commit and verify the service stays
   suspended. Do not silently edit live auto-deploy settings to make a push safe.
+- The former five-minute health-ping workflow is manual-only. Do not restore a
+  scheduled trigger or run it outside an approved active window.
+- Private greeting execution ledgers are excluded from Git and Docker context.
+  Only the candidate audio, its review metadata, and the old rollback PCM ship.
 - Build the normal frozen production image. No source patching at startup.
 - Keep the service suspended until the approved window. No free-host upgrade,
   database upgrade, keep-warm job, audio generation, or automatic test dial.
