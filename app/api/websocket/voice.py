@@ -54,6 +54,15 @@ async def get_tenant(websocket: WebSocket) -> Tenant:
     )
     if tenant is None or not tenant.enabled:
         raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason="Unknown tenant.")
+    if tenant.owner_sms.allow_tone_changes:
+        from app.owner_sms import apply_owner_tone
+
+        try:
+            tenant = await apply_owner_tone(tenant, websocket.app.state.settings)
+        except Exception:
+            raise WebSocketException(
+                code=status.WS_1013_TRY_AGAIN_LATER, reason="Shop settings unavailable."
+            ) from None
     return tenant
 
 

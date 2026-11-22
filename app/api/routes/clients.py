@@ -1,7 +1,10 @@
 """Separate client passwords, sessions and server-side report isolation."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
+from html import escape
 from urllib.parse import parse_qsl, urlsplit
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -157,9 +160,97 @@ async def dashboard(request: Request, tenant_id: str):
     tenant = await configured_tenant(request, tenant_id)
     require_session(request, tenant)
     calls = [CallReport.model_validate(item) for item in await scoped_reports(request, tenant, 50)]
+    tenant = await configured_tenant(request, tenant_id)
+    require_session(request, tenant)
     # _render expects chronological records. No foreign records or aggregate counts enter it.
     return HTMLResponse(
-        _render(list(reversed(calls)), [], 0, client_tenant_id=tenant.id), headers=HEADERS
+        _render(
+            list(reversed(calls)),
+            [],
+            0,
+            client_tenant_id=tenant.id,
+            client_requests_enabled=tenant.owner_sms.enabled,
+        ),
+        headers=HEADERS,
+    )
+
+
+@router.get("/client/{tenant_id}/requests", include_in_schema=False)
+async def staff_requests(
+    request: Request,
+    tenant_id: str,
+    search: str | None = Query(default=None, max_length=80),
+    limit: int = Query(default=50, ge=1, le=50),
+    as_json: bool = False,
+):
+    tenant = await configured_tenant(request, tenant_id)
+    require_session(request, tenant)
+    settings = request.app.state.settings
+    if not settings.call_state_database_url:
+        raise HTTPException(503, detail="Persistent request store is not configured")
+    from app.owner_sms_store import OwnerSmsStore
+
+    end = datetime.now(UTC)
+    try:
+        async with asyncio.timeout(5):
+            count, rows = await OwnerSmsStore(
+                settings.call_state_database_url.get_secret_value()
+            ).requests(tenant, end - timedelta(days=28), end, search, limit=limit)
+    except Exception:
+        raise HTTPException(503, detail="Persistent request store unavailable") from None
+    tenant = await configured_tenant(request, tenant_id)
+    require_session(request, tenant)
+    data = [
+        {"id": identity, "details": details, "status": status} for identity, details, status in rows
+    ]
+    if as_json:
+        return JSONResponse({"count": count, "window_days": 28, "requests": data}, headers=HEADERS)
+    cards = []
+    for item in data:
+        shown = dict(item["details"])
+        try:
+            shown["recorded_at"] = (
+                datetime.fromisoformat(shown["recorded_at"])
+                .astimezone(ZoneInfo(tenant.business.timezone))
+                .strftime("%b %d, %Y %I:%M %p %Z")
+            )
+        except (ValueError, KeyError, TypeError):
+            shown["recorded_at"] = "unavailable, check the source record"
+        if shown.get("kind"):
+            shown["kind"] = str(shown["kind"]).replace("_", " ")
+        fields = "".join(
+            f"<div><strong>{escape(label)}:</strong> "
+            f"{escape(str(shown.get(key) or 'not given'))}</div>"
+            for key, label in (
+                ("kind", "Request type"),
+                ("recorded_at", "Recorded at, shop local"),
+                ("contact_name", "Customer"),
+                ("callback_phone", "Callback, unverified"),
+                ("service_address", "Service address"),
+                ("description", "Requested work/items"),
+                ("preferred_window", "Requested window, as given"),
+            )
+        )
+        cards.append(
+            f"<li class='card'><strong>{escape(item['id'][:8])}</strong> "
+            f"{escape(str(item['status']).replace('_', ' '))}{fields}</li>"
+        )
+    content = (
+        f"<h2>Staff requests, last 28 days ({count})</h2>"
+        "<p>Stored requests and call-booking records, not live availability or proof of purchase. "
+        "SMS requests need staff action. Requested times are the owner's/caller's words. "
+        "Check their recorded date and confirm details before acting.</p>"
+        f"<p>Shop timezone: {escape(tenant.business.timezone)}. "
+        f"Showing latest {len(rows)} matches. "
+        "Search a name, phone, address or work description to narrow the full 28-day history.</p>"
+        "<form method='get'><label>Search "
+        f"<input name='search' maxlength='80' value='{escape(search or '', quote=True)}'>"
+        "</label> <button>Search</button></form>"
+        f"<ul class='list'>{''.join(cards)}</ul>"
+        f"<p><a href='/client/{tenant.id}'>Back to calls</a></p>"
+    )
+    return HTMLResponse(
+        _render([], [], 0, client_tenant_id=tenant.id, content_html=content), headers=HEADERS
     )
 
 
@@ -167,7 +258,10 @@ async def dashboard(request: Request, tenant_id: str):
 async def reports(request: Request, tenant_id: str, limit: int = Query(default=20, ge=1, le=50)):
     tenant = await configured_tenant(request, tenant_id)
     require_session(request, tenant)
-    return JSONResponse({"reports": await scoped_reports(request, tenant, limit)}, headers=HEADERS)
+    data = await scoped_reports(request, tenant, limit)
+    current = await configured_tenant(request, tenant_id)
+    require_session(request, current)
+    return JSONResponse({"reports": data}, headers=HEADERS)
 
 
 @router.post("/client/{tenant_id}/logout", include_in_schema=False)

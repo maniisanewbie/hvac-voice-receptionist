@@ -56,6 +56,17 @@
           "heating": "+15555550198"
         }
       },
+      "owner_sms": {
+        "enabled": false,
+        "number": null,
+        "owner_number": null,
+        "messaging_profile_id": null,
+        "summaries": true,
+        "chat": true,
+        "allow_tone_changes": false,
+        "daily_outbound_parts": 40,
+        "daily_model_requests": 10
+      },
       "dashboard_password_hash": null
     },
     {

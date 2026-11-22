@@ -327,6 +327,14 @@ class PhoneCallService:
         if not resolved.enabled:
             self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
             return True
+        if resolved.owner_sms.allow_tone_changes:
+            from app.owner_sms import apply_owner_tone
+
+            try:
+                resolved = await apply_owner_tone(resolved, self._settings)
+            except Exception:
+                self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
+                return True
         if not resolved.coverage.covers(resolved.business.timezone):
             self._track(self._reject(resolved, call.session_id, resolved.coverage.rejection_code))
             return True

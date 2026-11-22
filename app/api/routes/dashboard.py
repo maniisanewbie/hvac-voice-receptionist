@@ -188,6 +188,8 @@ def _render(
     skipped: int,
     *,
     client_tenant_id: str | None = None,
+    client_requests_enabled: bool = False,
+    content_html: str | None = None,
 ) -> str:
     title = "Client dashboard" if client_tenant_id else "Owner dashboard"
     controls = (
@@ -197,6 +199,11 @@ def _render(
         if client_tenant_id
         else ""
     )
+    if client_tenant_id and client_requests_enabled:
+        controls += (
+            f"<p><a href='/client/{_e(client_tenant_id)}/requests'>"
+            "Staff requests, last 28 days</a></p>"
+        )
     skipped_note = f"<p class='muted'>{skipped} corrupt record(s) skipped.</p>" if skipped else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -223,7 +230,7 @@ pre {{ white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }}
 <h1>{title}</h1>
 {controls}
 {skipped_note}
-{_render_tenant_sections(calls, pending)}
+{_render_tenant_sections(calls, pending) if content_html is None else content_html}
 </body>
 </html>"""
 

@@ -13,6 +13,7 @@ from app.api.routes import voice_gate
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
+from app.api.routes.owner_sms import router as owner_sms_router
 from app.api.routes.voice_gate import router as voice_gate_router
 from app.api.routes.webhooks import router as webhooks_router
 from app.api.websocket.voice import router as voice_router
@@ -44,6 +45,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 from app.reporting.outbox import ReportOutbox
 
                 await ReportOutbox(settings.call_state_database_url.get_secret_value()).initialize()
+                from app.owner_sms_store import OwnerSmsStore
+
+                await OwnerSmsStore(
+                    settings.call_state_database_url.get_secret_value()
+                ).initialize()
                 from app.reporting.emergency import EmergencyAlertStore
 
                 await EmergencyAlertStore(
@@ -56,6 +62,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 raise RuntimeError("Required durable call/report storage is unavailable") from None
 
     app.state.tenants = load_tenant_registry(settings)
+    sms_tenants = await app.state.tenants.list_tenants()
+    needs_sms_store = settings.owner_sms_enabled or any(
+        tenant.owner_sms.enabled or tenant.owner_sms.allow_tone_changes for tenant in sms_tenants
+    )
+    if needs_sms_store:
+        if not settings.call_state_database_url:
+            raise RuntimeError("Owner SMS requires durable Postgres storage")
+        if settings.owner_sms_enabled and not settings.owner_sms_public_key:
+            raise RuntimeError("Owner SMS requires its webhook verification public key")
+        from app.owner_sms_store import OwnerSmsStore
+
+        async with asyncio.timeout(settings.call_state_timeout_seconds):
+            await OwnerSmsStore(settings.call_state_database_url.get_secret_value()).initialize()
     async with contextlib.AsyncExitStack() as resources:
         if (
             isinstance(app.state.tenants, ReloadingTenantRegistry)
@@ -108,6 +127,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "Phone calls disabled: configure the reasoning model and an enabled "
                 "tenant's OpenAI key."
             )
+        if settings.owner_sms_enabled:
+            from app.owner_sms import OwnerSmsWorker
+
+            worker = OwnerSmsWorker(settings, app.state.tenants)
+            resources.push_async_callback(_stop_task, asyncio.create_task(worker.run()))
         yield
 
 
@@ -129,6 +153,7 @@ def create_app() -> FastAPI:
         openapi_url=None if webhook_only else "/openapi.json",
     )
     app.include_router(webhooks_router)
+    app.include_router(owner_sms_router)
     # Token-gated read-only owner dashboard; the route itself 404s until
     # OWNER_DASHBOARD_TOKEN is configured, so it is safe to mount everywhere.
     app.include_router(dashboard_router)
@@ -137,7 +162,10 @@ def create_app() -> FastAPI:
     # 404 unless BROWSER_CHANNEL_TOKEN is set.
     app.include_router(voice_gate_router)
     if webhook_only:
-        logger.info("WEBHOOK_ONLY is set: only OpenAI webhooks are exposed.")
+        logger.info(
+            "WEBHOOK_ONLY: browser voice, health and API docs disabled; "
+            "signed webhooks and gated dashboard routes remain mounted."
+        )
     else:
         app.include_router(health_router)
         if settings.tenants_file is None:

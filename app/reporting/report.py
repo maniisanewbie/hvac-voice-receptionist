@@ -103,6 +103,16 @@ class CompositeCallReporter:
 
 
 def reporter_for(tenant: Tenant | None, settings: Settings) -> CallReporter:
+    base = _base_reporter_for(tenant, settings)
+    if tenant is None or not tenant.owner_sms.enabled or not tenant.owner_sms.summaries:
+        return base
+    from app.reporting.sms import SmsCallReporter
+
+    sms = SmsCallReporter(tenant, settings)
+    return sms if isinstance(base, NoCallReporter) else CompositeCallReporter([base, sms])
+
+
+def _base_reporter_for(tenant: Tenant | None, settings: Settings) -> CallReporter:
     """Resolve the tenant's reporter, falling back to the platform settings.
 
     A tenant `reporting` block wins outright. Otherwise every configured

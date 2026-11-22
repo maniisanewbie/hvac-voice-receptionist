@@ -1,5 +1,10 @@
 # voice-ai-agent
 
+Owner summaries, simple owner-SMS questions/requests, rolling 28-day shop context,
+and isolated client request review are documented in [OWNER_SMS_DESIGN.md](OWNER_SMS_DESIGN.md).
+They reuse this app and its stored reports. SMS/model sends remain off by default;
+confirmed SMS requests still need staff action, not calendar/vendor fulfillment.
+
 A realtime voice AI receptionist for HVAC companies. Callers talk to an OpenAI
 GPT-Live voice model; a PydanticAI agent (OpenAI `gpt-5.4-mini`) does the
 reasoning, triage, and call intake. Two channels:
@@ -105,7 +110,7 @@ certify those external parts.
 | `OPENAI_WEBHOOK_SECRET` | Standard-Webhooks secret for `live.transport.incoming`. |
 | `TENANTS_FILE` | Path to a tenants JSON file (multi-tenant mode). |
 | `TENANTS_RELOAD_INTERVAL_SECONDS` | Poll interval for hot-reloading `TENANTS_FILE` (default 5, 0 disables). |
-| `WEBHOOK_ONLY` | When set, only OpenAI webhook routes are exposed (no browser client, `/ws/voice`, health, or API docs). |
+| `WEBHOOK_ONLY` | Disables browser voice, `/ws/voice`, health and API docs. Signed voice/SMS webhooks and gated dashboard/login routes remain mounted. |
 | `DEFAULT_TENANT_ID` | Default tenant id (file mode, or renames the legacy tenant). |
 | `BUSINESS_TRANSFER_TARGET_URI` | Legacy-mode transfer target (`tel:+E164`/`sip:`/`sips:`). |
 | `PHONE_MAX_CALL_SECONDS` | Hard cap per phone call (default 1800, 0 disables). |

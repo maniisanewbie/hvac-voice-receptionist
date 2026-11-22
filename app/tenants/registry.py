@@ -73,6 +73,25 @@ class InMemoryTenantRegistry:
                         f"and {tenant.id!r}."
                     )
                 self._by_number[number] = tenant
+        sms_numbers = {}
+        sms_profiles = set()
+        for tenant in tenants:
+            profile = tenant.owner_sms.messaging_profile_id
+            if profile and tenant.owner_sms.enabled:
+                if profile in sms_profiles:
+                    raise TenantConfigError("Owner SMS messaging profiles must be shop-isolated")
+                sms_profiles.add(profile)
+            number = tenant.owner_sms.number
+            if not number:
+                continue
+            if number in sms_numbers:
+                raise TenantConfigError("Shop SMS numbers must be unique")
+            voice_owner = self._by_number.get(number)
+            if voice_owner is not None and voice_owner.id != tenant.id:
+                raise TenantConfigError("SMS and voice number ownership must agree")
+            sms_numbers[number] = tenant.id
+        if any(t.owner_sms.owner_number in sms_numbers for t in tenants):
+            raise TenantConfigError("An owner cannot be another configured SMS bot number")
         if default_tenant_id is not None and default_tenant_id not in self._by_id:
             raise TenantConfigError(f"Unknown default tenant id: {default_tenant_id!r}")
         self._default_id = default_tenant_id
@@ -243,6 +262,7 @@ def load_tenant_registry(settings: Settings) -> TenantRegistry:
                 coverage=settings.business_coverage,
                 emergency_alerts=settings.business_emergency_alerts,
                 dashboard_password_hash=settings.business_dashboard_password_hash,
+                owner_sms=settings.business_owner_sms,
                 transfer_target_uri=settings.business_transfer_target_uri,
             )
         except ValidationError as exc:

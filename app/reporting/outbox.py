@@ -121,7 +121,21 @@ class ReportOutbox(PostgresCallStateStore):
             return await cursor.fetchone() is not None
 
     async def finish(self, tenant: str | None, call_id: str, sink: str, status: str) -> None:
-        if status not in {"accepted", "saved", "failed", "unknown", "dry_run", "disabled"}:
+        if status not in {
+            "accepted",
+            "saved",
+            "failed",
+            "unknown",
+            "dry_run",
+            "disabled",
+            "held_budget",
+            "held_storage",
+            "held_configuration",
+            "held_configuration_changed",
+            "held_consent",
+            "held_tenant",
+            "opted_out",
+        }:
             status = "unknown"
         async with await self._connection() as conn:
             await conn.execute(

@@ -6,6 +6,7 @@ from pydantic import AfterValidator, Field, SecretStr, ValidationInfo, field_val
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.alert_routes import EmergencyRouting
+from app.core.owner_sms import OwnerSmsRoute
 from app.core.workflow import CoveragePolicy, IntakeQuestion
 
 OpenAIReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
@@ -109,6 +110,15 @@ class Settings(BaseSettings):
     business_coverage: CoveragePolicy = Field(default_factory=CoveragePolicy)
     business_emergency_alerts: EmergencyRouting = Field(default_factory=EmergencyRouting)
     business_dashboard_password_hash: SecretStr | None = None
+    business_owner_sms: OwnerSmsRoute = Field(default_factory=OwnerSmsRoute)
+    owner_sms_enabled: bool = False
+    owner_sms_dry_run: bool = True
+    owner_sms_api_key: SecretStr | None = None
+    owner_sms_public_key: str | None = None
+    owner_sms_llm_enabled: bool = False
+    owner_sms_model: str = Field(default="gpt-6-luna", min_length=1, max_length=128)
+    owner_sms_poll_seconds: float = Field(default=2, ge=0.1, le=60)
+    owner_sms_model_timeout_seconds: float = Field(default=8, ge=0.1, le=15)
     # Separate SMS key and two off/dry-run gates. Never reuse the voice key.
     emergency_sms_enabled: bool = False
     emergency_sms_dry_run: bool = True

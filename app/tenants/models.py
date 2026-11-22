@@ -20,6 +20,7 @@ from app.business.profile import BusinessProfile
 from app.core.alert_routes import EmergencyRouting
 from app.core.booking import BookingRules
 from app.core.config import Settings
+from app.core.owner_sms import OwnerSmsRoute
 from app.core.phone import normalize_e164
 from app.core.workflow import CoveragePolicy
 from app.owner_auth import valid_password_hash
@@ -132,6 +133,7 @@ class Tenant(BaseModel):
     enabled: bool = True
     coverage: CoveragePolicy = Field(default_factory=CoveragePolicy)
     emergency_alerts: EmergencyRouting = Field(default_factory=EmergencyRouting)
+    owner_sms: OwnerSmsRoute = Field(default_factory=OwnerSmsRoute)
     dashboard_password_hash: SecretStr | None = None
     phone_numbers: tuple[str, ...] = ()
     voice: str | None = None
