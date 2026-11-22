@@ -18,3 +18,5 @@ tenants.json
 # Call reports and pending-appointment queues (contain caller PII)
 reports/
 *.jsonl
+# Private spending approval and one-take execution ledger, not an audio asset.
+assets/greetings/*.attempt.json

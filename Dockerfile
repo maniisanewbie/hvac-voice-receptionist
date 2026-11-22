@@ -20,6 +20,8 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY app ./app
+# Prepared greeting assets are inert until an approved fixture path selects one.
+COPY assets/greetings ./assets/greetings
 
 # The app writes JSONL state (call log, reports, appointment queue) under
 # reports/ by default; mount a volume there to survive container restarts.

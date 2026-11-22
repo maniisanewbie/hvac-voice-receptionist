@@ -443,3 +443,15 @@ Sources checked for this local change:
 - https://developers.openai.com/api/docs/guides/live-conversations
 - https://developers.openai.com/api/docs/guides/live-prompting
 - https://developers.openai.com/api/docs/models/gpt-live-1
+
+### Later approved greeting recording, November 22
+
+After separate approval for one short paid take, GPT-Live recorded the existing
+Demo HVAC Co / Alex opening in Gleam. The 6.4-second candidate and the exact old
+recording are under `assets/greetings/`; see that directory's README for the
+future explicit selection and rollback paths. The Docker image now includes
+those inert assets, but no runtime default or Render setting selects them.
+The deployment remains suspended and unchanged. Listening approval is pending.
+The successful session finalized at 7.0 billed seconds, with no retries or
+reasoning-backend requests. The dashboard's rounded total was still $0.11
+immediately afterward. Do not label the calculated $0.00583 as a posted charge.

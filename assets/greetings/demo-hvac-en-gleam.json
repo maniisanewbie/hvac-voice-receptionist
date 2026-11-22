@@ -1,0 +1,32 @@
+{
+  "model": "gpt-live-1",
+  "voice": "gleam",
+  "expected_text": "Thank you for calling Demo HVAC Co. This is Alex, the virtual assistant. How can I help you today?",
+  "billed_seconds": 7.0,
+  "finalized": true,
+  "close_reason": "close_requested",
+  "errors": [],
+  "audio_seconds": 6.4,
+  "raw_audio_seconds": 7.22,
+  "sample_rate": 24000,
+  "channels": 1,
+  "sample_width_bytes": 2,
+  "clipped_sample_fraction": 0.0,
+  "leading_trim_seconds": 0.52,
+  "quiet_tail_verified": true,
+  "transcript_matches": true,
+  "billing_status": "dashboard_unchanged_charge_not_attributable",
+  "billing_dashboard_total_usd": 0.11,
+  "billing_url": "https://platform.openai.com/analytics/spend",
+  "calculated_cost_usd": 0.005833333333333334,
+  "calculated_cost_not_posted_charge": true,
+  "listening_approval": "pending",
+  "generation_date": "2026-11-22",
+  "attempts": 1,
+  "retries": 0,
+  "sha256": {
+    "demo-hvac-en-gleam.pcm": "5cdc8c760d3b87c824e475df63c2d7243f06c8d483bf4c4e429d5f6fa6792b17",
+    "demo-hvac-en-gleam.wav": "22fc3daa1e077291c580ffd84a4eeed7784803f3151204602a5f929d7c0b4b29",
+    "demo-hvac-en-previous.pcm": "0da86c19b6abfebdba7eb8fb4f93ffa5ba95182b0255757fddfa0ca0e2769844"
+  }
+}
