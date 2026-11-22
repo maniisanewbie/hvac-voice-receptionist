@@ -1,6 +1,7 @@
 """Email call reporting: message shape, dry-run, SMTP send, config wiring."""
 
 import logging
+import ssl
 from datetime import UTC, datetime
 
 import pytest
@@ -111,7 +112,8 @@ async def test_live_send_goes_through_smtp(monkeypatch: pytest.MonkeyPatch) -> N
     sent: list[dict] = []
 
     class FakeSMTP:
-        def __init__(self, host: str, port: int, timeout: float) -> None:
+        def __init__(self, host: str, port: int, timeout: float, context) -> None:
+            assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
             sent.append({"host": host, "port": port})
 
         def __enter__(self) -> "FakeSMTP":
@@ -213,3 +215,27 @@ def test_tenant_jsonl_reporting_still_works(tmp_path) -> None:
         reporting={"type": "jsonl", "path": str(tmp_path / "r.jsonl")},
     )
     assert isinstance(reporter_for(tenant, Settings()), JsonlCallReporter)
+
+
+async def test_partial_smtp_refusal_is_not_reported_as_accepted(monkeypatch):
+    import smtplib
+
+    class PartialSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def login(self, *args):
+            pass
+
+        def send_message(self, message):
+            return {"refused@example.test": (550, b"test rejected")}
+
+    monkeypatch.setattr("smtplib.SMTP_SSL", PartialSMTP)
+    with pytest.raises(smtplib.SMTPRecipientsRefused):
+        await make_reporter(dry_run=False).report(make_report())

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import smtplib
+import ssl
 from email.message import EmailMessage
 from typing import Any
 
@@ -115,9 +116,18 @@ class EmailCallReporter:
             return "dry_run"
 
         def _send() -> None:
-            with smtplib.SMTP_SSL(self._host, self._port, timeout=SMTP_TIMEOUT_SECONDS) as smtp:
+            with smtplib.SMTP_SSL(
+                self._host,
+                self._port,
+                timeout=SMTP_TIMEOUT_SECONDS,
+                context=ssl.create_default_context(),
+            ) as smtp:
                 smtp.login(self._username, self._password or "")
-                smtp.send_message(message)
+                refused = smtp.send_message(message)
+                if refused:
+                    # Some recipients may already have accepted it. The outbox
+                    # records unknown and must not blindly resend everyone.
+                    raise smtplib.SMTPRecipientsRefused(refused)
 
         await asyncio.to_thread(_send)
         logger.info("SMTP accepted call report %s", report.call_id)

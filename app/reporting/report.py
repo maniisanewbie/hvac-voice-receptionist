@@ -232,6 +232,11 @@ async def report_call(
         try:
             async with asyncio.timeout(deps.settings.call_state_timeout_seconds):
                 await outbox.enqueue(report, reporters)
+                stored = await outbox.read(call.tenant_id, call.call_id)
+                if stored is None:
+                    raise ValueError("Enqueued report missing")
+                report = CallReport.model_validate(stored[0])
+                reporters = [sink for sink in reporters if sink_id(sink) in stored[1]]
         except Exception as exc:
             logger.error(
                 "Report outbox unavailable (%s); external delivery held", type(exc).__name__

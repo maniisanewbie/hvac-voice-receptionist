@@ -478,3 +478,36 @@ async def test_failed_command_is_not_successful_turn_metric() -> None:
     assert next(s for s in samples if s["phase"] == "commentary_command")["outcome"] == "error"
     assert samples[-1]["phase"] == "backend_to_commentary_command"
     assert samples[-1]["outcome"] == "error"
+
+
+async def test_failed_response_replayed_without_rerunning_backend():
+    from collections import deque
+
+    class FailsOnce(FakeVoiceSession):
+        async def send_response(self, text: str, *, delegation_id: str) -> None:
+            raise ConnectionError("fake lost command response")
+
+    calls = []
+
+    def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        calls.append(1)
+        return ModelResponse(parts=[TextPart(content="Saved answer")])
+
+    deps, model = make_deps(model_fn)
+    pending = {"d-failed": "Caller: Test request"}
+    seen = deque(maxlen=256)
+    first = VoiceAgentBridge(
+        FailsOnce(), deps, in_flight_delegations=pending, seen_delegations=seen
+    )
+    with deps.agent.override(model=model):
+        await first._handle_delegation("d-failed")
+        assert "d-failed" in pending and "d-failed" not in seen
+        second_voice = FakeVoiceSession()
+        second = VoiceAgentBridge(
+            second_voice, deps, in_flight_delegations=pending, seen_delegations=seen
+        )
+        await second._handle_delegation("d-failed")
+    assert len(calls) == 1
+    assert second_voice.responses == [("Saved answer", "d-failed")]
+    assert "d-failed" not in pending and "d-failed" in seen
+    assert not deps.conversation.delegation_replies

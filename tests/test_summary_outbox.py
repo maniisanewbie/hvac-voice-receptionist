@@ -125,3 +125,34 @@ async def test_failed_replay_matches_destination_and_unknown_is_not_retried(tmp_
     assert sink.calls == 2
     await replay_report(deps, deps.call.call_id)
     assert sink.calls == 2
+
+
+@pytest.mark.skipif(not os.getenv("LOCAL_TEST_POSTGRES_DSN"), reason="local Postgres required")
+async def test_repeated_teardown_cannot_change_immutable_report_audience(tmp_path):
+    dsn = os.environ["LOCAL_TEST_POSTGRES_DSN"]
+    outbox = ReportOutbox(dsn)
+    await outbox.initialize()
+    deps = make_deps(
+        Settings(realtime_voice_api_key="test", call_state_database_url=dsn, call_log_path=None)
+    )
+    deps.call = replace(deps.call, call_id=uuid4().hex)
+    deps.intake.caller_name = "Original fact"
+
+    class Sink:
+        _to = "original"
+        calls = 0
+
+        async def report(self, report):
+            self.calls += 1
+            return "failed"
+
+    sink = Sink()
+    deps.reporter = sink
+    await report_call(deps)
+    sink._to = "different-destination"
+    deps.intake.caller_name = "Changed fact"
+    await report_call(deps)
+    assert sink.calls == 1
+    stored = await outbox.read(deps.call.tenant_id, deps.call.call_id)
+    assert stored[0]["intake"]["caller_name"] == "Original fact"
+    assert sink_id(sink) not in stored[1]

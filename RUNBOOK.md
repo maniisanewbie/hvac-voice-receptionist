@@ -287,12 +287,16 @@ TLS and WebSocket upgrades for APP_DOMAIN. App/db/proxy have restart policies;
 Postgres and Caddy have named persistent volumes. Before running: configure DNS,
 private .env (chmod 600), APP_DOMAIN, POSTGRES_PASSWORD and the app's matching
 CALL_STATE_DATABASE_URL (URL-encode password characters), initialize reports/
-owned by uid 10001, and separately mount any tenant/fixture secret files needed.
+owned by uid 10001 if overriding the default named reports volume. Separately
+mount any tenant/fixture secret files needed.
 Do not publish the Postgres port. The app healthcheck is TCP liveness only so it
 also works in webhook-only mode; it is not proof of configured phone service.
 Use preflight and an authorized later integration test for readiness.
 
-Docker is unavailable in the current local test environment. Compose YAML and
+A local rootless Docker daemon was attempted in this environment. Base-image
+extraction fails on subordinate UID/GID mapping before any application image can
+be built. This is an environment restriction, not a successful Docker build.
+Compose YAML and
 entrypoint behavior were inspected and Python startup was tested, but the actual
 container image/Compose deployment must be built and smoke-tested before moving
 traffic. Live platform startup settings have NOT been changed. When approved,
@@ -326,3 +330,49 @@ provider audio timestamps, plus these server phases. Include interrupted and
 reconnected attempts and state/model/calendar failures. A mixed mono recording
 or a quiet interval alone cannot establish turn latency. Tune one cause at a
 time after a representative baseline, and retain truthful booking/error paths.
+
+
+## Next-test gate and verified local contract
+
+`python -m app.next_test --database --delivery local --booking request` runs a
+single-tenant configuration check plus rollback-only Postgres schema/read/write
+probe. It never dials, emails or writes to Google Calendar. Pass `--delivery
+email` or `--booking reservation` when those are actually in the planned test,
+so absent SMTP/slot configuration cannot masquerade as ready. Output separates
+configuration, proven checks and still-unverified external behavior. Exit zero
+means configuration passed, NOT approval to resume or dial, and never means a
+live call passed. Tenant-file mode deliberately blocks this gate rather than
+silently validating the wrong tenant. No secrets belong in its output.
+
+The combined local contract test exercises signed phone webhook, scripted model
+intake, caller correction/deferment, sideband disconnect/reattach, duplicate
+replay, real local Postgres, pending appointment queue and the final report file.
+A separate integration test uses real SMTP-over-TLS to a loopback-only test
+server and checks outbox acceptance/no duplicate. These do not prove real email
+inbox receipt, Google ACLs/event arrival, model compliance, microphone/audio or
+carrier behavior. No real model or telephony requests are made by these tests.
+
+Additional safeguards: persist unknown booking intent before a calendar write;
+hold ambiguous pending submissions for staff; never switch an uncertain
+reservation to another slot; keep report audiences immutable on repeat teardown;
+replay a completed but undelivered reply on sideband reattach without rerunning
+the backend. A response lost AFTER provider acceptance can still repeat audio:
+command success is not a caller-heard receipt. Do not claim exactly-once speech.
+
+Before a real test: choose host and build/run the actual image, provision/mount
+Postgres and reports, set the approved current revision and normal startup,
+verify current API key/model access, choose pending request vs real reservation,
+confirm shop rules and current calendar writer access, select report destination
+and verify actual receipt, then obtain fresh exact single-dial approval and an
+independent enforceable carrier duration cap. None of these gates is bypassed by
+this command. Keep the existing Render service suspended until explicitly told
+otherwise. A free local test cannot guarantee that the next paid call will work.
+
+Email reporting uses verified TLS hostname/certificate checks. A partial SMTP
+recipient refusal is not counted as accepted for the whole report. The loopback
+TLS test trusts its own short-lived test certificate explicitly, without
+weakening production verification. SMTP acceptance remains distinct from inbox
+receipt. Production-only frozen dependencies and the ordinary entrypoint were
+also smoke-tested with local Postgres and no API key. A real local PostgreSQL
+server stop/start preserved an isolated saved call; no Docker/host persistence
+claim follows from that local restart test.

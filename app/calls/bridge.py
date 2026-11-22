@@ -178,23 +178,27 @@ class VoiceAgentBridge:
         # overlapping delegations race to consume the same caller fragments.
         async with self._turn_lock:
             try:
-                await self._run_turn(delegation_id)
+                if not await self._run_turn(delegation_id):
+                    return
             except asyncio.CancelledError:
                 # The socket dropped mid-turn: leave the entry in `_in_flight`
                 # so the next bridge can replay it instead of deduping it away.
                 raise
             self._in_flight.pop(delegation_id, None)
+            self._deps.conversation.delegation_replies.pop(delegation_id, None)
             self._seen_delegations.append(delegation_id)
 
-    async def _run_turn(self, delegation_id: str) -> None:
+    async def _run_turn(self, delegation_id: str) -> bool:
+        cached = self._deps.conversation.delegation_replies.get(delegation_id)
+        if cached is not None:
+            return await self._respond(cached, delegation_id)
         request = self._in_flight.get(delegation_id)
         if request is None:
             with self._deps.conversation.timings.measure("transcript_settle"):
                 await self._wait_for_transcript_settle()
             if not self._has_user_speech():
                 self._transcript.clear()
-                await self._respond(EMPTY_REQUEST_FALLBACK, delegation_id)
-                return
+                return await self._respond(EMPTY_REQUEST_FALLBACK, delegation_id)
             request = self._snapshot_transcript()
             self._in_flight[delegation_id] = request
         started = time.monotonic()
@@ -220,17 +224,19 @@ class VoiceAgentBridge:
             answered = True
         finally:
             await self._finish_hold(hold, sending)
+        self._deps.conversation.delegation_replies[delegation_id] = reply
         delivered = await self._respond(reply, delegation_id)
         # Server-local delegation processing, NOT speech-end to first audio.
         self._deps.conversation.timings.record(
             "backend_to_commentary_command", started, "ok" if answered and delivered else "error"
         )
-        if answered and self._on_turn_complete is not None:
+        if answered and delivered and self._on_turn_complete is not None:
             try:
                 async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
                     await self._on_turn_complete()
             except Exception as exc:
                 logger.warning("Turn-complete hook failed (%s)", type(exc).__name__)
+        return delivered
 
     async def _consume(self, emit: Callable[[VoiceEvent], Awaitable[None]]) -> None:
         async for event in self._voice.events():

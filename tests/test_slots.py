@@ -106,8 +106,10 @@ async def test_changed_availability_and_failure_are_truthful():
         setattr(deps.intake, name, "given")
     deps.calendar.submit_request = AsyncMock(side_effect=OSError)
     result = await request_appointment(ctx(deps), "tomorrow")
-    assert result.startswith("Not submitted")
-    assert deps.intake.appointment.status == "submission_failed"
+    assert result.startswith("Not confirmed")
+    assert deps.intake.appointment.status == "unknown"
+    assert "unknown" in await request_appointment(ctx(deps), "different day")
+    deps.intake.appointment = None
     deps.calendar.submit_request = AsyncMock(return_value=None)
     assert "Not submitted" in await request_appointment(ctx(deps), "tomorrow")
     assert deps.intake.appointment.status == "not_submitted"
@@ -128,3 +130,32 @@ async def test_only_previously_offered_slot_can_be_reserved():
     deps.calendar.book_slot = AsyncMock(return_value="verified-id")
     assert "confirmed" in await book_appointment_slot(ctx(deps), START, one_hour)
     assert deps.intake.appointment.status == "confirmed"
+
+
+async def test_unknown_reservation_blocks_a_different_slot():
+    deps = make_deps()
+    for name in ("caller_name", "callback_phone", "service_address", "issue_summary"):
+        setattr(deps.intake, name, "given")
+    deps.calendar = calendar(CalendarSession())
+    await list_appointment_slots(ctx(deps), START, END)
+    offered = list(deps.intake.offered_slots)
+    deps.calendar.book_slot = AsyncMock(side_effect=TimeoutError)
+    await book_appointment_slot(ctx(deps), offered[0].start, offered[0].end)
+    result = await book_appointment_slot(ctx(deps), offered[1].start, offered[1].end)
+    assert "earlier outcome unknown" in result
+    assert deps.calendar.book_slot.await_count == 1
+
+
+async def test_no_calendar_effect_when_booking_intent_cannot_be_saved(monkeypatch):
+    from pydantic import SecretStr
+
+    from app.agent.state import PostgresCallStateStore
+
+    deps = make_deps()
+    for name in ("caller_name", "callback_phone", "service_address", "issue_summary"):
+        setattr(deps.intake, name, "given")
+    deps.settings.call_state_database_url = SecretStr("postgresql://fake")
+    deps.calendar.submit_request = AsyncMock(return_value="must-not-send")
+    monkeypatch.setattr(PostgresCallStateStore, "save", AsyncMock(side_effect=OSError))
+    assert "safe booking state unavailable" in await request_appointment(ctx(deps), "tomorrow")
+    deps.calendar.submit_request.assert_not_awaited()

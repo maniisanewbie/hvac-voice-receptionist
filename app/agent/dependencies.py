@@ -27,6 +27,7 @@ class ConversationState:
     state_loaded: bool = False
     state_persisted: bool = False
     timings: TimingRecorder = field(default_factory=TimingRecorder)
+    delegation_replies: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

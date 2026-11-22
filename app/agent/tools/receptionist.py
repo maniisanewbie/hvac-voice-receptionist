@@ -8,6 +8,7 @@ transfer that did not occur.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime
 from typing import Literal
@@ -111,6 +112,24 @@ async def flag_safety_emergency(ctx: RunContext[AgentDependencies], hazard: Safe
     )
 
 
+async def _save_booking_intent(ctx: RunContext[AgentDependencies]) -> bool:
+    """Write-ahead unknown outcome, before a calendar effect can occur."""
+    dsn = ctx.deps.settings.call_state_database_url
+    if dsn is None:
+        return True
+    from app.agent.state import PostgresCallStateStore, state_key
+
+    try:
+        async with asyncio.timeout(ctx.deps.settings.call_state_timeout_seconds):
+            await PostgresCallStateStore(dsn.get_secret_value()).save(
+                ctx.deps.call.tenant_id, state_key(ctx.deps.call), ctx.deps.intake
+            )
+        return True
+    except Exception as exc:
+        logger.warning("Booking intent persistence failed (%s)", type(exc).__name__)
+        return False
+
+
 async def request_appointment(ctx: RunContext[AgentDependencies], preferred_window: str) -> str:
     """Submit a service appointment request for staff to confirm.
 
@@ -131,7 +150,15 @@ async def request_appointment(ctx: RunContext[AgentDependencies], preferred_wind
         return (
             "A calendar entry already exists. Do not create another; offer staff help for changes."
         )
-    intake.appointment = AppointmentRequest(preferred_window=window)
+    if intake.appointment and intake.appointment.status == "unknown":
+        return (
+            "Submission outcome unknown. Staff must check the calendar before retrying "
+            "or changing the request. Do not claim a booking."
+        )
+    intake.appointment = AppointmentRequest(preferred_window=window, status="unknown")
+    if not await _save_booking_intent(ctx):
+        intake.appointment.status = "not_submitted"
+        return "Not submitted: safe booking state unavailable. Staff must follow up."
     call = ctx.deps.call
     try:
         reference = await ctx.deps.calendar.submit_request(
@@ -149,13 +176,14 @@ async def request_appointment(ctx: RunContext[AgentDependencies], preferred_wind
             )
         )
     except Exception as exc:
-        intake.appointment.status = "submission_failed"
+        intake.appointment.status = "unknown"
         logger.warning("Calendar submission failed (%s)", type(exc).__name__)
         return (
-            "Not submitted: calendar unavailable. Details remain in this call; "
-            "do not claim booking."
+            "Not confirmed: calendar submission outcome unknown. Staff must check the "
+            "calendar before retrying. Do not claim a booking or a successful submission."
         )
     if not reference:
+        intake.appointment.status = "not_submitted"
         return "Not submitted: no work calendar configured. Details remain in this call only."
     intake.appointment.calendar_ref = reference
     intake.appointment.status = "pending_confirmation"
@@ -224,6 +252,12 @@ async def book_appointment_slot(
     if intake.appointment and intake.appointment.status == "confirmed":
         return "Already booked. Do not make another reservation; staff must handle changes."
     slot = AppointmentSlot(start=start, end=end)
+    if (
+        intake.appointment
+        and intake.appointment.status == "unknown"
+        and intake.appointment.slot != slot
+    ):
+        return "Not booked: earlier outcome unknown. Staff must check before another slot."
     if slot not in intake.offered_slots:
         return "Not booked: first check availability and have the caller choose a returned slot."
     calendar = ctx.deps.calendar
@@ -231,6 +265,9 @@ async def book_appointment_slot(
         return "Not booked: real slot booking is disabled."
     window = f"{start.isoformat()} to {end.isoformat()}"
     intake.appointment = AppointmentRequest(preferred_window=window, slot=slot, status="unknown")
+    if not await _save_booking_intent(ctx):
+        intake.appointment.status = "not_submitted"
+        return "Not booked: safe booking state unavailable. Staff must follow up."
     try:
         with ctx.deps.conversation.timings.measure("calendar_reservation"):
             reference = await calendar.book_slot(_appointment_payload(ctx, window), slot)

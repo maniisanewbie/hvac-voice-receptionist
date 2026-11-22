@@ -36,7 +36,7 @@ def sinks(reporter: Any) -> list[Any]:
 def sink_id(reporter: Any) -> str:
     target = {
         key: str(getattr(reporter, key, ""))
-        for key in ("_path", "_to", "_url", "_sender", "_host", "_dry_run")
+        for key in ("_path", "_to", "_url", "_sender", "_host", "_port", "_dry_run")
     }
     raw = type(reporter).__name__ + json.dumps(target, sort_keys=True)
     return hashlib.sha256(raw.encode()).hexdigest()
@@ -52,11 +52,15 @@ class ReportOutbox(PostgresCallStateStore):
         tenant = report.tenant_id or ""
         payload = Jsonb(json.loads(report.model_dump_json()))
         async with await self._connection() as conn:
-            await conn.execute(
+            inserted = await conn.execute(
                 "INSERT INTO call_reports (tenant, call_id, payload) VALUES (%s, %s, %s) "
-                "ON CONFLICT (tenant, call_id) DO NOTHING",
+                "ON CONFLICT (tenant, call_id) DO NOTHING RETURNING call_id",
                 (tenant, report.call_id, payload),
             )
+            if await inserted.fetchone() is None:
+                # Existing report's audience is immutable too. A repeat teardown
+                # cannot silently give old caller data to a changed destination.
+                return
             for reporter in reporters:
                 await conn.execute(
                     "INSERT INTO report_outbox (tenant, call_id, sink) VALUES (%s, %s, %s) "

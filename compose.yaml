@@ -6,7 +6,7 @@ services:
     environment:
       PORT: 8000
     volumes:
-      - ./reports:/app/reports
+      - reportsdata:/app/reports
     expose:
       - '8000'
     healthcheck:
@@ -47,6 +47,7 @@ services:
     depends_on:
       - app
 volumes:
+  reportsdata:
   pgdata:
   caddydata:
   caddyconfig:
