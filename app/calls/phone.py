@@ -184,11 +184,13 @@ class PhoneCallService:
         tenants: TenantRegistry,
         agent: Agent[AgentDependencies, str],
         provider: SipProvider,
+        unified_store=None,
     ) -> None:
         self._settings = settings
         self._tenants = tenants
         self._agent = agent
         self._provider = provider
+        self._unified_store = unified_store
         self._closing = False
         # session_id -> insert time; OpenAI may retry webhooks within seconds.
         self._seen: dict[str, float] = {}
@@ -457,6 +459,7 @@ class PhoneCallService:
                 call_control=control,
                 calendar=calendar_for(tenant, self._settings),
                 reporter=reporter_for(tenant, self._settings),
+                unified_store=self._unified_store,
             )
 
             try:

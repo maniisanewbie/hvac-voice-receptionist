@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from app.business.profile import BusinessProfile
     from app.core.config import Settings
+    from app.unified_sms.store import ContactMemoryStore
 
 
 @dataclass
@@ -48,6 +49,7 @@ class AgentDependencies:
     call_control: CallControl = field(default_factory=NoCallControl)
     calendar: WorkCalendar = field(default_factory=NoWorkCalendar)
     reporter: CallReporter = field(default_factory=NoCallReporter)
+    unified_store: ContactMemoryStore | None = None
     conversation: ConversationState = field(default_factory=ConversationState)
     emergency_routing: EmergencyRouting = field(default_factory=EmergencyRouting)
     intake: CallIntake = field(default_factory=CallIntake)

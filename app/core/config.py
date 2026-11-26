@@ -119,6 +119,19 @@ class Settings(BaseSettings):
     owner_sms_model: str = Field(default="gpt-6-luna", min_length=1, max_length=128)
     owner_sms_poll_seconds: float = Field(default=2, ge=0.1, le=60)
     owner_sms_model_timeout_seconds: float = Field(default=8, ge=0.1, le=15)
+
+    # Unified customer/owner SMS test console and shared contact memory.
+    # Everything is off, token-gated, mock-disabled and dry-run by default.
+    unified_sms_enabled: bool = False
+    unified_sms_allow_mock: bool = False
+    unified_sms_allow_ephemeral: bool = False
+    unified_sms_auto_reply: bool = False
+    unified_sms_dry_run: bool = True
+    unified_sms_api_key: SecretStr | None = None
+    unified_sms_public_key: str | None = None
+    unified_sms_viewer_token: SecretStr | None = None
+    unified_sms_test_customer_number: str | None = None
+    unified_sms_retention_days: int = Field(default=28, ge=1, le=365)
     # Separate SMS key and two off/dry-run gates. Never reuse the voice key.
     emergency_sms_enabled: bool = False
     emergency_sms_dry_run: bool = True

@@ -1,0 +1,69 @@
+
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Unified HVAC SMS Test</title><style>
+:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#17202a;background:#f5f7fb}*{box-sizing:border-box}html,body{overflow-x:hidden}body{margin:0}main{width:100%;max-width:980px;margin:auto;padding:22px}h1{font-size:clamp(1.8rem,7vw,3rem);margin:0 0 6px}.muted{color:#5f6b7a}.card{background:white;border:1px solid #dce3ec;border-radius:18px;padding:18px;margin-top:16px;box-shadow:0 8px 30px #10203310}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.pill{display:inline-block;border:1px solid #cbd5e1;border-radius:999px;padding:5px 9px;margin:3px;background:#f8fafc}.msg{padding:12px;border-radius:14px;margin:10px 0;border:1px solid #dce3ec;white-space:pre-wrap;overflow-wrap:anywhere}.in{background:#edf5ff}.out{background:#ecfdf3}.req{background:#fff7ed}.meta{font-size:12px;color:#64748b;margin-bottom:6px}label{display:block;font-size:13px;color:#526073;margin:10px 0 5px}select,input,textarea{width:100%;box-sizing:border-box;border:1px solid #b7c3d1;border-radius:10px;padding:11px;font:inherit;background:white}button{border:0;border-radius:10px;background:#1463d8;color:white;font-weight:700;padding:11px 14px;margin-top:12px}button.secondary{background:#334155}#status{min-height:1.4em;color:#526073}@media(max-width:760px){.grid{grid-template-columns:1fr}}</style></head>
+<body><main><h1>Unified HVAC SMS test</h1><p class="muted">Shared voice and SMS memory, pending staff-review leads, and owner controls. This page is private and mock-only unless the server is explicitly configured otherwise.</p>
+<section class="card"><div id="config"></div></section><div class="grid"><section class="card"><h2>Send a local test message</h2><form id="mock"><label for="tenant">Shop</label><select id="tenant" name="tenant_id"></select><label for="from">From</label><select id="from" name="from"></select><label for="text">Message</label><textarea id="text" name="text" maxlength="1600" required placeholder="Try: My furnace is blowing cold air."></textarea><button type="submit">Run through agent</button><button class="secondary" type="button" id="refresh">Refresh</button></form><p id="status"></p></section>
+<section class="card"><h2>Pending staff-review leads</h2><div id="requests"></div></section></div>
+<section class="card"><h2>Shared timeline</h2><div id="timeline"></div></section></main>
+<script>
+const statusLine = document.getElementById('status');
+const tenantSelect = document.getElementById('tenant');
+const fromSelect = document.getElementById('from');
+function esc(value){ return String(value ?? ''); }
+function renderConfig(data){
+  document.getElementById('config').innerHTML = '';
+  const values = [
+    'Storage: ' + data.storage,
+    'Retention: ' + data.retention_days + ' days',
+    'Mock messages: ' + (data.allow_mock ? 'allowed' : 'off'),
+    'Carrier auto-reply: ' + (data.auto_reply ? (data.dry_run ? 'dry-run' : 'live') : 'off'),
+    'Webhook: ' + (data.webhook_configured ? 'signed' : 'not configured')
+  ];
+  for (const value of values) { const pill = document.createElement('span'); pill.className='pill'; pill.textContent=value; document.getElementById('config').appendChild(pill); }
+}
+function renderTenants(data){
+  const current = tenantSelect.value;
+  tenantSelect.innerHTML = '';
+  for (const tenant of data.tenants) { const option=document.createElement('option'); option.value=tenant.id; option.textContent=tenant.business_name + ' (' + tenant.sms_number + ')'; tenantSelect.appendChild(option); }
+  if (current) tenantSelect.value = current;
+  const selected = data.tenants.find(t => t.id === tenantSelect.value) || data.tenants[0];
+  fromSelect.innerHTML = '';
+  if (selected) {
+    for (const item of [selected.customer_number, selected.owner_number]) {
+      if (!item) continue;
+      const option=document.createElement('option'); option.value=item; option.textContent=item + (item === selected.owner_number ? ' (owner)' : ' (customer)'); fromSelect.appendChild(option);
+    }
+  }
+}
+function renderState(data){
+  renderConfig(data); renderTenants(data);
+  const timeline = document.getElementById('timeline'); timeline.innerHTML='';
+  if (!data.events.length) timeline.innerHTML='<p class="muted">No messages or calls yet.</p>';
+  for (const event of data.events) {
+    const div=document.createElement('div'); div.className='msg ' + (event.payload.direction === 'outbound' ? 'out' : (event.kind === 'request' ? 'req' : 'in'));
+    const meta=document.createElement('div'); meta.className='meta'; meta.textContent=[event.kind, event.phone, event.occurred_at].join(' · ');
+    const text=document.createElement('div'); text.textContent=event.payload.text || event.payload.summary || event.payload.ref || event.kind;
+    div.append(meta,text); timeline.appendChild(div);
+  }
+  const requests = document.getElementById('requests'); requests.innerHTML='';
+  if (!data.requests.length) requests.innerHTML='<p class="muted">None.</p>';
+  for (const req of data.requests) { const div=document.createElement('div'); div.className='msg req'; const meta=document.createElement('div'); meta.className='meta'; meta.textContent='Ref ' + req.ref + ' · ' + req.status; const text=document.createElement('div'); text.textContent=req.description; div.append(meta,text); requests.appendChild(div); }
+}
+async function loadState(){
+  const response = await fetch('/sms-test/api/state', {cache:'no-store'});
+  if (!response.ok) { statusLine.textContent = 'Could not load state.'; return; }
+  renderState(await response.json());
+}
+document.getElementById('refresh').addEventListener('click', loadState);
+document.getElementById('mock').addEventListener('submit', async (event) => {
+  event.preventDefault(); statusLine.textContent='Running...';
+  const tenant = document.querySelector('#tenant option:checked');
+  const to = tenant ? tenant.textContent.match(/\((\+[^)]+)\)/)?.[1] : '';
+  const response = await fetch('/sms-test/api/mock', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({tenant_id:tenantSelect.value, from:fromSelect.value, to, text:document.getElementById('text').value})});
+  const body = await response.json();
+  statusLine.textContent = response.ok ? ('Reply: ' + (body.reply || body.skipped || body.send_status || 'no reply')) : (body.detail || 'Rejected');
+  document.getElementById('text').value=''; await loadState();
+});
+loadState(); setInterval(loadState, 5000);
+</script></body></html>

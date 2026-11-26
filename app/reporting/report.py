@@ -258,6 +258,16 @@ async def _report_call_locked(
         missing_for_booking=intake.missing_for_booking(),
         appointment_calendar_ref=appointment.calendar_ref if appointment else None,
     )
+    if deps.unified_store is not None:
+        try:
+            from app.unified_sms.agent import UnifiedSmsAgent
+
+            async with asyncio.timeout(deps.settings.call_state_timeout_seconds):
+                await UnifiedSmsAgent(deps.settings, deps.unified_store).record_call(
+                    call.tenant_id or "", report
+                )
+        except Exception as exc:
+            logger.warning("Unified contact memory update failed (%s)", type(exc).__name__)
     reporters = sinks(deps.reporter)
     # Save the immutable finished report before any external delivery.
     if outbox is not None:
