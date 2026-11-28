@@ -7,6 +7,9 @@ is not imported, required, or deployed by this app.
 ## What is built
 
 - One tenant-scoped contact memory keyed by shop and phone number.
+- Incoming voice calls load the matching contact's prior SMS/call facts and
+  a bounded recent timeline, so the agent does not re-ask what SMS already
+  collected. The caller's current words still win.
 - Finished voice/browser calls and SMS messages write to the same contact
   timeline.
 - Customer SMS intake asks one missing question at a time and reuses known
@@ -96,8 +99,9 @@ test is approved.
 
 ## Tests
 
-`tests/test_unified_sms.py` covers customer intake, voice-to-SMS memory reuse,
-owner controls, drafts, idempotency, tenant isolation, emergency handling,
-model-backed owner answers with a fake model, persistence across agent
-instances, token protection, signed webhooks, and the two-number restriction.
+`tests/test_unified_sms.py` covers customer intake, SMS-to-voice memory
+hydration, voice-to-SMS memory reuse, owner controls, drafts, idempotency,
+tenant isolation, emergency handling, model-backed owner answers with a fake
+model, persistence across agent instances, token protection, signed webhooks,
+and the two-number restriction.
 The wider suite remains the regression gate.
