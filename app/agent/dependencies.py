@@ -50,6 +50,8 @@ class AgentDependencies:
     calendar: WorkCalendar = field(default_factory=NoWorkCalendar)
     reporter: CallReporter = field(default_factory=NoCallReporter)
     unified_store: ContactMemoryStore | None = None
+    # Bounded SMS/voice history for the caller, loaded once at call start.
+    unified_memory: str = ""
     conversation: ConversationState = field(default_factory=ConversationState)
     emergency_routing: EmergencyRouting = field(default_factory=EmergencyRouting)
     intake: CallIntake = field(default_factory=CallIntake)
