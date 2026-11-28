@@ -22,6 +22,7 @@ from app.tenants.models import Tenant
 from app.tenants.registry import InMemoryTenantRegistry
 from app.unified_sms.agent import UnifiedSmsAgent
 from app.unified_sms.store import InMemoryContactMemoryStore
+from app.unified_sms.voice_context import apply_shared_memory
 
 BUSINESS_NUMBER = "+13175587752"
 CUSTOMER_NUMBER = "+13179349201"
@@ -152,6 +153,48 @@ async def test_voice_call_and_sms_share_contact_memory_and_do_not_reask():
     assert "service address" not in followup.reply
     timeline = await store.timeline(tenant.id, CUSTOMER_NUMBER)
     assert {item.kind for item in timeline} >= {"call", "message", "request"}
+
+
+async def test_voice_call_starts_with_shared_sms_memory():
+    store, agent, _ = make_agent()
+    tenant = shop()
+    await sms(agent, tenant, CUSTOMER_NUMBER, "My furnace is out.")
+    await sms(agent, tenant, CUSTOMER_NUMBER, "Alex")
+    await sms(agent, tenant, CUSTOMER_NUMBER, "123 Main Street")
+
+    intake = CallIntake()
+    context = await apply_shared_memory(store, tenant.id, CUSTOMER_NUMBER, intake)
+
+    assert intake.caller_name == "Alex"
+    assert intake.callback_phone == CUSTOMER_NUMBER
+    assert intake.service_address == "123 Main Street"
+    assert "furnace" in intake.issue_summary.casefold()
+    assert "name: Alex" in context
+    assert "service address: 123 Main Street" in context
+    assert "furnace is out" in context.casefold()
+
+
+async def test_voice_call_memory_never_replaces_current_call_facts():
+    store, agent, _ = make_agent()
+    tenant = shop()
+    await sms(agent, tenant, CUSTOMER_NUMBER, "My furnace is out.")
+    await sms(agent, tenant, CUSTOMER_NUMBER, "Alex")
+    intake = CallIntake(caller_name="Current Caller", callback_phone="+15550002222")
+
+    await apply_shared_memory(store, tenant.id, CUSTOMER_NUMBER, intake)
+
+    assert intake.caller_name == "Current Caller"
+    assert intake.callback_phone == "+15550002222"
+
+
+async def test_voice_call_without_shared_memory_starts_empty():
+    store, _, _ = make_agent()
+    intake = CallIntake()
+
+    context = await apply_shared_memory(store, "shop-a", CUSTOMER_NUMBER, intake)
+
+    assert context == ""
+    assert intake.missing_for_booking()
 
 
 async def test_owner_can_get_summary_pending_requests_and_close_one():
