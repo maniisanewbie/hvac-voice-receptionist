@@ -20,8 +20,10 @@ is not imported, required, or deployed by this app.
 - Duplicate inbound provider deliveries are ignored by event id.
 - Emergency phrases such as gas smell or carbon monoxide get the safety script
   and an urgent staff-review request.
-- A private test page at `/sms-test` shows the shared timeline and pending
-  leads. A signed webhook is mounted at `/webhooks/unified-sms`.
+- A private test page at `/sms-test` shows a phone-style inbox and chat for
+  the configured test customer and owner, alongside pending staff-review leads
+  and shared timeline events. A signed webhook is mounted at
+  `/webhooks/unified-sms`.
 
 ## Safety gates
 
@@ -37,7 +39,9 @@ controlled preview with all of these true:
 The page requires `UNIFIED_SMS_VIEWER_TOKEN` and sets the token in an HttpOnly,
 Secure, SameSite=Strict cookie after sign-in. The token is never accepted in a
 URL. `UNIFIED_SMS_ALLOW_MOCK=true` enables local page messages only; those do
-not call Telnyx or send a carrier SMS.
+not call Telnyx or send a carrier SMS. The inbox defaults to the configured
+test customer number; selecting the owner conversation runs owner commands
+through the same local mock endpoint.
 
 `UNIFIED_SMS_TEST_CUSTOMER_NUMBER` restricts the controlled test to one
 customer number. Signed webhook messages from any other customer number are
