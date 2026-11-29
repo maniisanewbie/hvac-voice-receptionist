@@ -41,6 +41,7 @@ from app.telephony.openai_sip import (
 from app.telephony.sip import called_number, caller_number
 from app.tenants.models import Tenant, openai_webhook_secret_for
 from app.tenants.registry import TenantRegistry
+from app.unified_sms.voice_context import apply_shared_memory
 from app.voice.openai_live import build_greeting, resolve_greeting_fixture
 from app.voice.session import (
     DelegationRequestEvent,
@@ -184,11 +185,13 @@ class PhoneCallService:
         tenants: TenantRegistry,
         agent: Agent[AgentDependencies, str],
         provider: SipProvider,
+        unified_store=None,
     ) -> None:
         self._settings = settings
         self._tenants = tenants
         self._agent = agent
         self._provider = provider
+        self._unified_store = unified_store
         self._closing = False
         # session_id -> insert time; OpenAI may retry webhooks within seconds.
         self._seen: dict[str, float] = {}
@@ -441,6 +444,7 @@ class PhoneCallService:
             if running.stop.is_set():
                 end_reason = "shutdown"
                 return
+            caller = caller_number(call.sip_headers)
             deps = AgentDependencies(
                 settings=self._settings,
                 agent=self._agent,
@@ -450,14 +454,28 @@ class PhoneCallService:
                     channel="phone",
                     call_id=session_id,
                     tenant_id=tenant.id,
-                    caller_number=caller_number(call.sip_headers),
+                    caller_number=caller,
                     called_number=called_number(call.sip_headers),
                     provider_session_id=session_id,
                 ),
                 call_control=control,
                 calendar=calendar_for(tenant, self._settings),
                 reporter=reporter_for(tenant, self._settings),
+                unified_store=self._unified_store,
             )
+            if self._unified_store is not None:
+                try:
+                    async with asyncio.timeout(self._settings.call_state_timeout_seconds):
+                        deps.unified_memory = await apply_shared_memory(
+                            self._unified_store,
+                            tenant.id,
+                            caller,
+                            deps.intake,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "Unified contact memory preload failed (%s)", type(exc).__name__
+                    )
 
             try:
                 voice = self._provider.attach(tenant, session_id)

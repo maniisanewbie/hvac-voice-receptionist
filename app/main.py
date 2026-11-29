@@ -14,6 +14,7 @@ from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
 from app.api.routes.owner_sms import router as owner_sms_router
+from app.api.routes.unified_sms import router as unified_sms_router
 from app.api.routes.voice_gate import router as voice_gate_router
 from app.api.routes.webhooks import router as webhooks_router
 from app.api.websocket.voice import router as voice_router
@@ -23,6 +24,8 @@ from app.core.logging import configure_logging
 from app.telephony.openai_sip import OpenAISipProvider
 from app.tenants.models import openai_api_key_for, openai_webhook_secret_for
 from app.tenants.registry import ReloadingTenantRegistry, load_tenant_registry
+from app.unified_sms.agent import UnifiedSmsAgent
+from app.unified_sms.store import InMemoryContactMemoryStore, PostgresContactMemoryStore
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +65,39 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 raise RuntimeError("Required durable call/report storage is unavailable") from None
 
     app.state.tenants = load_tenant_registry(settings)
+    app.state.unified_sms_store = None
+    app.state.unified_sms_agent = None
+    if settings.unified_sms_enabled:
+        dsn = (
+            settings.call_state_database_url.get_secret_value()
+            if settings.call_state_database_url is not None
+            else None
+        )
+        ephemeral_ok = (
+            settings.unified_sms_allow_ephemeral
+            and settings.unified_sms_dry_run
+            and not settings.unified_sms_auto_reply
+            and settings.unified_sms_api_key is None
+        )
+        if dsn is None and not ephemeral_ok:
+            raise RuntimeError("Unified SMS requires durable Postgres before real data or sends")
+        unified_store = (
+            PostgresContactMemoryStore(dsn) if dsn is not None else InMemoryContactMemoryStore()
+        )
+        async with asyncio.timeout(settings.call_state_timeout_seconds):
+            await unified_store.initialize()
+            await unified_store.delete_older_than(settings.unified_sms_retention_days)
+        app.state.unified_sms_store = unified_store
+        app.state.unified_sms_agent = UnifiedSmsAgent(settings, unified_store)
     sms_tenants = await app.state.tenants.list_tenants()
     needs_sms_store = settings.owner_sms_enabled or any(
-        tenant.owner_sms.enabled or tenant.owner_sms.allow_tone_changes for tenant in sms_tenants
+        tenant.owner_sms.enabled
+        and (
+            tenant.owner_sms.allow_tone_changes
+            or tenant.owner_sms.summaries
+            or tenant.owner_sms.chat
+        )
+        for tenant in sms_tenants
     )
     if needs_sms_store:
         if not settings.call_state_database_url:
@@ -76,6 +109,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with asyncio.timeout(settings.call_state_timeout_seconds):
             await OwnerSmsStore(settings.call_state_database_url.get_secret_value()).initialize()
     async with contextlib.AsyncExitStack() as resources:
+        if settings.unified_sms_enabled and app.state.unified_sms_store is not None:
+            retention_watch = asyncio.create_task(
+                _unified_sms_retention(
+                    app.state.unified_sms_store, settings.unified_sms_retention_days
+                )
+            )
+            resources.push_async_callback(_stop_task, retention_watch)
         if (
             isinstance(app.state.tenants, ReloadingTenantRegistry)
             and settings.tenants_reload_interval_seconds > 0
@@ -107,6 +147,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 tenants=app.state.tenants,
                 agent=app.state.agent,
                 provider=provider,
+                unified_store=app.state.unified_sms_store,
             )
             # LIFO cleanup drains calls before closing provider and agent clients.
             resources.push_async_callback(app.state.phone_calls.aclose)
@@ -135,6 +176,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
 
 
+async def _unified_sms_retention(store, days: int) -> None:
+    while True:
+        await asyncio.sleep(24 * 60 * 60)
+        try:
+            await store.delete_older_than(days)
+        except Exception as exc:
+            logger.warning("Unified SMS retention failed (%s)", type(exc).__name__)
+
+
 async def _stop_task(task: asyncio.Task[None]) -> None:
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
@@ -154,6 +204,7 @@ def create_app() -> FastAPI:
     )
     app.include_router(webhooks_router)
     app.include_router(owner_sms_router)
+    app.include_router(unified_sms_router)
     # Token-gated read-only owner dashboard; the route itself 404s until
     # OWNER_DASHBOARD_TOKEN is configured, so it is safe to mount everywhere.
     app.include_router(dashboard_router)

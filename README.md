@@ -4,6 +4,10 @@ Owner summaries, simple owner-SMS questions/requests, rolling 28-day shop contex
 and isolated client request review are documented in [OWNER_SMS_DESIGN.md](OWNER_SMS_DESIGN.md).
 They reuse this app and its stored reports. SMS/model sends remain off by default;
 confirmed SMS requests still need staff action, not calendar/vendor fulfillment.
+Unified customer/owner SMS, shared voice/SMS contact memory, pending staff-review
+leads, and the token-gated test console are documented in
+[UNIFIED_SMS.md](UNIFIED_SMS.md). They are off, dry-run and mock-disabled by
+default; the separate Node prototype is not part of this repo.
 
 A realtime voice AI receptionist for HVAC companies. Callers talk to an OpenAI
 GPT-Live voice model; a PydanticAI agent (OpenAI `gpt-5.4-mini`) does the
@@ -123,6 +127,12 @@ certify those external parts.
 | `GOOGLE_SERVICE_ACCOUNT_JSON` / `GOOGLE_SERVICE_ACCOUNT_FILE` | Service-account key, as pasted JSON or a file path. Exactly one is required with `GOOGLE_CALENDAR_ID`. |
 | `OWNER_DASHBOARD_TOKEN` | Shared read-only token for `GET /owner`. Unset disables the page entirely (404). |
 | `CALL_LOG_PATH` | JSONL log of ended calls the owner dashboard reads (default `reports/call_log.jsonl`). Contains caller PII. |
+| `UNIFIED_SMS_ENABLED` / `UNIFIED_SMS_ALLOW_MOCK` | Unified SMS/shared-memory feature and local mock-page messages. Both default off. |
+| `UNIFIED_SMS_ALLOW_EPHEMERAL` | Allows in-memory preview storage only with dry-run on, auto-reply off and no SMS API key. |
+| `UNIFIED_SMS_AUTO_REPLY` / `UNIFIED_SMS_DRY_RUN` / `UNIFIED_SMS_API_KEY` | Customer SMS carrier replies. Auto-reply and dry-run default safe; live sends need a separate SMS key and Postgres. |
+| `UNIFIED_SMS_PUBLIC_KEY` | Telnyx Ed25519 webhook public key for `/webhooks/unified-sms`; unset leaves the webhook disabled. |
+| `UNIFIED_SMS_VIEWER_TOKEN` | Private `/sms-test` console token, entered through its login form. |
+| `UNIFIED_SMS_TEST_CUSTOMER_NUMBER` / `UNIFIED_SMS_RETENTION_DAYS` | Optional one-customer test restriction; memory retention defaults to 28 days. |
 | `BUSINESS_NAME` / `BUSINESS_ASSISTANT_NAME` / `BUSINESS_SERVICE_AREA` / `BUSINESS_HOURS` / `BUSINESS_TIMEZONE` | Single-tenant business profile. |
 
 ## Tenancy
