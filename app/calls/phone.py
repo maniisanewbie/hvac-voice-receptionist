@@ -592,7 +592,7 @@ class PhoneCallService:
                     if not running.greeting_sent:
                         try:
                             await voice.send_greeting(
-                                build_greeting(deps.business),
+                                build_greeting(deps.business, self._settings.prompt_mode),
                                 event_id=f"greeting_{running.session_id}",
                             )
                         except Exception:

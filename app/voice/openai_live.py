@@ -69,14 +69,17 @@ CLOSE_TIMEOUT_SECONDS = 5.0
 SIDEBAND_CONNECT_ATTEMPTS = 3
 
 
-def build_live_instructions(business: BusinessProfile) -> str:
+def build_live_instructions(business: BusinessProfile, mode: str = "product") -> str:
     """Conversation instructions for GPT-Live, following the template in
     https://platform.openai.com/docs/guides/live-prompting.
 
     Only voice behavior lives here: persona, pacing, interruptions, and when to
     delegate. Call handling, triage, and booking rules belong to the backend agent.
+    `mode="demo"` appends a short demo-line layer; the product text is unchanged.
     """
-    return f"""\
+    if mode not in ("product", "demo"):
+        raise ValueError(f"unknown prompt mode: {mode!r}")
+    base = f"""\
 You are {business.assistant_name}, the friendly phone receptionist for {business.name}, \
 a heating and air conditioning company.
 Shop tone preference: {business.tone}. Follow it only within the safety, concise speech, \
@@ -127,14 +130,31 @@ Do not ask again for details already recorded. If the caller says later, does no
 or declines a detail, delegate that preference so the backend remembers it. Do not \
 restart intake or repeat the same question after an interruption or correction.
 """
+    return base + LIVE_DEMO_ADDENDUM if mode == "demo" else base
 
 
-def build_greeting(business: BusinessProfile) -> str:
+LIVE_DEMO_ADDENDUM = """
+Demo line: this call is a demonstration for a prospective shop owner. Speak and behave \
+exactly as the real receptionist would. Early in the call, say once and briefly that this is \
+a demo and no technician will actually be sent. Delegate caller requests to the backend as \
+usual, and never invent features, prices or results.
+"""
+
+
+def build_greeting(business: BusinessProfile, mode: str = "product") -> str:
     """Instruction that makes GPT-Live speak first, per the "Greet before the
     caller speaks" section of https://platform.openai.com/docs/guides/live-conversations.
 
     Discloses that the caller is speaking with a virtual assistant.
     """
+    if mode == "demo":
+        return (
+            f"Greet the caller now in English. Say: thanks for calling the {business.name} "
+            f"demo line, this is {business.assistant_name}, the virtual assistant. Pretend "
+            "you are a customer with an air conditioning or heating problem, and I'll "
+            "handle it just like a real call. What's going on with your system? "
+            "Then pause and listen."
+        )
     return (
         f"Greet the caller now in English. Say: thank you for calling {business.name}, "
         f"this is {business.assistant_name}, the virtual assistant. How can I help you "
@@ -156,7 +176,10 @@ def build_greeting_played_notice(business: BusinessProfile) -> str:
 
 
 def build_initial_input(
-    business: BusinessProfile, *, greeting_played_externally: bool = False
+    business: BusinessProfile,
+    *,
+    greeting_played_externally: bool = False,
+    mode: str = "product",
 ) -> list[InitialItemParam]:
     """Make the greeting available at startup, before sideband attachment.
 
@@ -165,7 +188,7 @@ def build_initial_input(
     text = (
         build_greeting_played_notice(business)
         if greeting_played_externally
-        else build_greeting(business)
+        else build_greeting(business, mode)
     )
     return [
         {
@@ -190,6 +213,9 @@ def resolve_greeting_fixture(settings: Settings, tenant: Tenant) -> str | None:
     the model-greeting fallback stays intact instead of leaving the caller
     in silence.
     """
+    if settings.prompt_mode == "demo":
+        # The recorded clip is the product greeting; the demo line greets live.
+        return None
     path = tenant.greeting_fixture_file or settings.phone_greeting_fixture_file
     encoded_path = settings.phone_greeting_fixture_base64_file if not path else None
     if not path and not encoded_path:
@@ -227,8 +253,8 @@ def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigPar
     """Build the session.start configuration for a primary GPT-Live session."""
     return {
         "model": settings.realtime_voice_model,
-        "instructions": build_live_instructions(tenant.business),
-        "input": build_initial_input(tenant.business),
+        "instructions": build_live_instructions(tenant.business, settings.prompt_mode),
+        "input": build_initial_input(tenant.business, mode=settings.prompt_mode),
         "audio": {
             "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
             "output": {"voice": tenant.voice or settings.realtime_voice_voice},
@@ -247,10 +273,11 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
         "type": "live",
         "store": True,
         "model": settings.realtime_voice_model,
-        "instructions": build_live_instructions(tenant.business),
+        "instructions": build_live_instructions(tenant.business, settings.prompt_mode),
         "input": build_initial_input(
             tenant.business,
             greeting_played_externally=resolve_greeting_fixture(settings, tenant) is not None,
+            mode=settings.prompt_mode,
         ),
         "audio": {"output": {"voice": tenant.voice or settings.realtime_voice_voice}},
         "delegation": {"type": "client"},

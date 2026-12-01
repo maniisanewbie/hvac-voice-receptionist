@@ -361,3 +361,12 @@ See `AGENTS.md` for the architecture spec and project rules.
 ## Sales docs
 
 Call kit, shop list and niche research: [docs/sales/](docs/sales/README.md).
+
+## Prompt modes (product and demo)
+
+One codebase, two system-prompt sets, chosen by `PROMPT_MODE` (default `product`).
+
+- `product`: the real shop receptionist. Prompts are unchanged from before.
+- `demo`: same agent, same safety, truthfulness and tool rules, plus a demo layer. It says once that this is a demo line and no technician will be sent, runs a normal intake for whatever scenario the caller plays, and explains the product only with the listed true facts. It greets live instead of playing the recorded product greeting.
+
+Set it per deployment (an env var, no code change). An unknown value fails at startup. Tests: `tests/test_prompt_modes.py`.

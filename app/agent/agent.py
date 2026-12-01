@@ -10,7 +10,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
 from app.agent.dependencies import AgentDependencies
-from app.agent.prompts import RECEPTIONIST_INSTRUCTIONS, call_context_instructions
+from app.agent.prompts import call_context_instructions, instructions_for
 from app.agent.speech_style import clean_spoken_reply
 from app.agent.tools import RECEPTIONIST_TOOLS
 from app.core.config import Settings
@@ -54,7 +54,7 @@ def create_agent(settings: Settings) -> Agent[AgentDependencies, str]:
     return Agent(
         model,
         name="hvac_receptionist_agent",
-        instructions=RECEPTIONIST_INSTRUCTIONS,
+        instructions=instructions_for(settings.prompt_mode),
         deps_type=AgentDependencies,
         output_type=str,
         tools=RECEPTIONIST_TOOLS,

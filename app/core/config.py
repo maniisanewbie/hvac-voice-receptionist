@@ -154,6 +154,12 @@ class Settings(BaseSettings):
     call_summary_max_output_tokens: int = Field(default=1024, ge=256, le=2048)
     call_state_timeout_seconds: float = Field(default=2.5, ge=0.1, le=5.0)
 
+    # Which system prompts this deployment uses. "product" is the real
+    # receptionist for a shop. "demo" is the same product, same safety and
+    # tool rules, with a prompt layer that tells the caller it is a demo and
+    # lets it explain itself to a prospective shop owner. Same code, one env var.
+    prompt_mode: Literal["product", "demo"] = "product"
+
     # Platform-level Google Calendar for pending appointment requests
     # (per-tenant "calendar" blocks override). A broken credential logs and
     # falls back so calls keep answering; preflight --env flags it.
