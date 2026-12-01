@@ -358,3 +358,6 @@ test does not call OpenAI or Telnyx.
 
 See `AGENTS.md` for the architecture spec and project rules.
 
+## Sales docs
+
+Call kit, shop list and niche research: [docs/sales/](docs/sales/README.md).
