@@ -1,0 +1,17 @@
+name: azure-build
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Login to ACR
+        run: echo "${{ secrets.ACR_PASSWORD }}" | docker login serviceringacr.azurecr.io -u "${{ secrets.ACR_USERNAME }}" --password-stdin
+      - name: Build and push
+        run: |
+          docker build -t serviceringacr.azurecr.io/servicering-hvac:latest .
+          docker push serviceringacr.azurecr.io/servicering-hvac:latest
