@@ -624,7 +624,9 @@ class PhoneCallService:
         bridge_task = asyncio.create_task(bridge.run(emit))
         stop_task = asyncio.create_task(running.stop.wait())
         wrap_task = asyncio.create_task(self._wrap_up_when_due(running, voice))
-        no_start_task = asyncio.create_task(self._watch_no_session_start(running, stalled))
+        no_start_task = asyncio.create_task(
+            self._watch_no_session_start(running, stalled, getattr(voice, "alive", None))
+        )
         progress_task = asyncio.create_task(self._watch_stalled_progress(running, progress))
         fixture_task = asyncio.create_task(self._watch_greeting_fixture(running))
         stalled_task = asyncio.create_task(stalled.wait())
@@ -680,7 +682,12 @@ class PhoneCallService:
                     return_exceptions=True,
                 )
 
-    async def _watch_no_session_start(self, running: _RunningCall, stalled: asyncio.Event) -> None:
+    async def _watch_no_session_start(
+        self,
+        running: _RunningCall,
+        stalled: asyncio.Event,
+        alive: asyncio.Event | None = None,
+    ) -> None:
         """Flag the call when no `session.started` arrives after attachment.
 
         A healthy sideband attachment replays the started event immediately,
@@ -700,7 +707,23 @@ class PhoneCallService:
         if not limit:
             return
         try:
-            await asyncio.wait_for(running.session_started.wait(), limit)
+            if alive is None:
+                await asyncio.wait_for(running.session_started.wait(), limit)
+            else:
+                # The server stopped emitting `session.started` to SIP
+                # sidebands; any server event proves the session is live, so
+                # the watchdog accepts either signal.
+                started_wait = asyncio.create_task(running.session_started.wait())
+                alive_wait = asyncio.create_task(alive.wait())
+                done, pending = await asyncio.wait(
+                    (started_wait, alive_wait),
+                    timeout=limit,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if not done:
+                    raise TimeoutError
         except TimeoutError:
             logger.error(
                 "No session.started within %.1fs for %s; ending the call (stalled session)",

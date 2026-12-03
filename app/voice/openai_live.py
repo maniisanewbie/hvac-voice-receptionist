@@ -327,6 +327,13 @@ def map_server_event(
             # SessionStartedEvent with the real `.type` kept, so match on the
             # literal instead of the class.
             return [SessionEvent(kind="started")]
+        case _ if getattr(event, "type", None) in ("session.started", "session.resumed"):
+            # The Live lifecycle now pauses idle sessions and emits
+            # `session.resumed` when inference wakes (first wake included).
+            # SDKs older than 3.62 parse the unknown type as
+            # SessionStartedEvent with the real `.type` kept, so match on the
+            # literal instead of the class.
+            return [SessionEvent(kind="started")]
         case InputTranscriptDeltaEvent(type="session.input_transcript.delta", delta=delta):
             return [TranscriptEvent(role="user", text=fragmenter.feed("user", delta))]
         case OutputTranscriptDeltaEvent(type="session.output_transcript.delta", delta=delta):
@@ -398,6 +405,8 @@ class _LiveSessionBase:
         self._finalized = False
         self._billed_seconds = 0.0
         self._sent_updates: deque[str] = deque(maxlen=256)
+        # Set on the first server event of any kind (see `_observe`).
+        self.alive = asyncio.Event()
 
     def _update_id(self) -> str:
         event_id = f"update_{uuid4().hex}"
@@ -448,6 +457,10 @@ class _LiveSessionBase:
         )
 
     def _observe(self, event: ServerEvent | ConnectServerEvent) -> None:
+        # Any server event at all proves the session is live: the server no
+        # longer emits `session.started` to SIP sidebands, so the no-start
+        # watchdog keys off this signal instead of that one event type.
+        self.alive.set()
         # Same sideband quirk as map_server_event: check the type literal too.
         if isinstance(event, SessionUsageUpdatedEvent) and event.type == "session.usage.updated":
             self._billed_seconds = event.usage.seconds
