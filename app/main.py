@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 
 from app.agent.agent import check_reasoning_model, create_agent
 from app.api.routes import voice_gate
+from app.api.routes.admin import router as admin_router
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
@@ -208,6 +209,7 @@ def create_app() -> FastAPI:
     # Token-gated read-only owner dashboard; the route itself 404s until
     # OWNER_DASHBOARD_TOKEN is configured, so it is safe to mount everywhere.
     app.include_router(dashboard_router)
+    app.include_router(admin_router)
     app.include_router(clients_router)
     # Optional token gate for the browser voice channel; the login routes
     # 404 unless BROWSER_CHANNEL_TOKEN is set.
