@@ -287,6 +287,15 @@ class PhoneCallService:
             call.session_id,
             call.media_security,
         )
+        # Diagnostics for tenant routing: header names only (values are
+        # untrusted caller metadata), plus the parsed dialed number, which is
+        # our own DID or None.
+        logger.info(
+            "Call %s SIP header names: %s; called_number=%s",
+            call.session_id,
+            sorted({h.name for h in call.sip_headers}),
+            called_number(call.sip_headers),
+        )
         if call.media_security == "rtp":
             logger.warning("Incoming call %s offers unencrypted media (rtp)", call.session_id)
 
