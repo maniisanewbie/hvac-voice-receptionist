@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -40,30 +41,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings.call_state_required and settings.call_state_database_url is None:
         raise RuntimeError("CALL_STATE_REQUIRED needs CALL_STATE_DATABASE_URL")
     if settings.call_state_database_url is not None:
-        from app.agent.state import PostgresCallStateStore
-
-        store = PostgresCallStateStore(settings.call_state_database_url.get_secret_value())
         try:
             async with asyncio.timeout(settings.call_state_timeout_seconds):
-                await store.initialize()
-                from app.reporting.outbox import ReportOutbox
-
-                await ReportOutbox(settings.call_state_database_url.get_secret_value()).initialize()
-                from app.owner_sms_store import OwnerSmsStore
-
-                await OwnerSmsStore(
-                    settings.call_state_database_url.get_secret_value()
-                ).initialize()
-                from app.reporting.emergency import EmergencyAlertStore
-
-                await EmergencyAlertStore(
-                    settings.call_state_database_url.get_secret_value()
-                ).initialize()
+                await _init_durable_stores(settings.call_state_database_url.get_secret_value())
+            app.state.call_state_ready = True
         except Exception as exc:
             # Never claim persistence is active when startup could not initialize it.
             logger.error("Postgres call state unavailable (%s)", type(exc).__name__)
             if settings.call_state_required:
                 raise RuntimeError("Required durable call/report storage is unavailable") from None
+            app.state.call_state_ready = False
+            app.state.call_state_recovery = asyncio.create_task(
+                _postgres_recovery(
+                    app, settings.call_state_database_url.get_secret_value()
+                )
+            )
 
     app.state.tenants = load_tenant_registry(settings)
     app.state.unified_sms_store = None
@@ -110,6 +102,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with asyncio.timeout(settings.call_state_timeout_seconds):
             await OwnerSmsStore(settings.call_state_database_url.get_secret_value()).initialize()
     async with contextlib.AsyncExitStack() as resources:
+        recovery = getattr(app.state, "call_state_recovery", None)
+        if recovery is not None:
+            resources.push_async_callback(_stop_task, recovery)
         if settings.unified_sms_enabled and app.state.unified_sms_store is not None:
             retention_watch = asyncio.create_task(
                 _unified_sms_retention(
@@ -175,6 +170,54 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             worker = OwnerSmsWorker(settings, app.state.tenants)
             resources.push_async_callback(_stop_task, asyncio.create_task(worker.run()))
         yield
+
+
+async def _init_durable_stores(dsn: str) -> None:
+    """Run the idempotent schema initializers for the Postgres-backed stores."""
+    from app.agent.state import PostgresCallStateStore
+    from app.owner_sms_store import OwnerSmsStore
+    from app.reporting.emergency import EmergencyAlertStore
+    from app.reporting.outbox import ReportOutbox
+
+    await PostgresCallStateStore(dsn).initialize()
+    await ReportOutbox(dsn).initialize()
+    await OwnerSmsStore(dsn).initialize()
+    await EmergencyAlertStore(dsn).initialize()
+
+
+async def _postgres_recovery(
+    app: FastAPI,
+    dsn: str,
+    *,
+    first_delay: float = 5.0,
+    max_delay: float = 300.0,
+    deadline_seconds: float = 60 * 60,
+) -> None:
+    """Re-run durable-store setup with backoff until Postgres answers.
+
+    Startup continues without Postgres, so a transient outage would otherwise
+    leave the schema uninitialized until the next deploy. Each round first
+    runs the staged probe so logs show exactly which stage (dns/tcp/tls/auth)
+    fails; the probe logs host and port only, never credentials.
+    """
+    from app.core.db_probe import format_probe, probe_database
+
+    delay = first_delay
+    deadline = time.monotonic() + deadline_seconds
+    while time.monotonic() < deadline:
+        await asyncio.sleep(delay)
+        target, results = await probe_database(dsn)
+        logger.warning("%s", format_probe(target, results))
+        try:
+            await _init_durable_stores(dsn)
+        except Exception as exc:
+            logger.warning("Postgres call state still unavailable (%s)", type(exc).__name__)
+            delay = min(delay * 2, max_delay)
+            continue
+        app.state.call_state_ready = True
+        logger.info("Postgres call state recovered; durable stores initialized")
+        return
+    logger.error("Postgres call state recovery gave up after %.0f minutes", deadline_seconds / 60)
 
 
 async def _unified_sms_retention(store, days: int) -> None:
