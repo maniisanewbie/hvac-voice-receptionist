@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Annotated, Literal
@@ -33,6 +34,19 @@ _URI_SCHEME = re.compile(r"^(sips?|tel):", re.IGNORECASE)
 def _blank_to_none(value: object) -> object:
     if isinstance(value, str) and not value.strip():
         return None
+    return value
+
+
+def _resolve_env_secret(value: object) -> object:
+    """Resolve "env:VAR_NAME" references from the process environment.
+
+    Keeps real tenant secrets out of the committed tenants file; missing or
+    blank environment values resolve to None (tenant falls back to the
+    platform-level setting).
+    """
+    if isinstance(value, str) and value.startswith("env:"):
+        env_value = os.environ.get(value[4:], "")
+        return env_value if env_value.strip() else None
     return value
 
 
@@ -194,7 +208,7 @@ class Tenant(BaseModel):
     @field_validator("openai_api_key", "openai_webhook_secret", mode="before")
     @classmethod
     def _blank_secret_to_none(cls, value: object) -> object:
-        return _blank_to_none(value)
+        return _resolve_env_secret(_blank_to_none(value))
 
     @field_validator("reporting", "calendar", mode="before")
     @classmethod

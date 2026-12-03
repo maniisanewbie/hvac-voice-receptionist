@@ -71,3 +71,19 @@ def test_timeouts_reject_negative_and_nonfinite_values() -> None:
                 Settings(**{field: value})
         assert getattr(Settings(**{field: 0}), field) == 0
 
+
+
+def test_tenant_secret_env_reference(monkeypatch):
+    from app.tenants.models import Tenant
+
+    monkeypatch.setenv("CLIENT_OPENAI_API_KEY", "sk-test-client-key")
+    tenant = Tenant.model_validate(
+        {
+            "id": "client",
+            "business": {"name": "Shop"},
+            "openai_api_key": "env:CLIENT_OPENAI_API_KEY",
+            "openai_webhook_secret": "env:MISSING_SECRET_VAR",
+        }
+    )
+    assert tenant.openai_api_key.get_secret_value() == "sk-test-client-key"
+    assert tenant.openai_webhook_secret is None
