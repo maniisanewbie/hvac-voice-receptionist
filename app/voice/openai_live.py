@@ -320,6 +320,13 @@ def map_server_event(
     match event:
         case SessionStartedEvent(type="session.started"):
             return [SessionEvent(kind="started")]
+        case _ if getattr(event, "type", None) in ("session.started", "session.resumed"):
+            # The Live lifecycle now pauses idle sessions and emits
+            # `session.resumed` when inference wakes (first wake included).
+            # SDKs older than 3.62 parse the unknown type as
+            # SessionStartedEvent with the real `.type` kept, so match on the
+            # literal instead of the class.
+            return [SessionEvent(kind="started")]
         case InputTranscriptDeltaEvent(type="session.input_transcript.delta", delta=delta):
             return [TranscriptEvent(role="user", text=fragmenter.feed("user", delta))]
         case OutputTranscriptDeltaEvent(type="session.output_transcript.delta", delta=delta):

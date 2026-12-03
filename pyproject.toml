@@ -9,7 +9,7 @@ dependencies = [
     "fastapi>=0.142.2",
     "google-auth>=2.40.0",
     "httpx>=0.28.1",
-    "openai[realtime]>=3.42.0",
+    "openai[realtime]==3.62.2",
     "psycopg[binary]>=3.2,<4",
     "pydantic-ai>=2.52.0",
     "pydantic-settings>=2.15.0",
