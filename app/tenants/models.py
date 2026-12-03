@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -113,6 +114,44 @@ CalendarConfig = Annotated[LocalCalendarConfig | GoogleCalendarConfig, Field(dis
 """The tenant's work calendar for appointment requests: `local` or `google`."""
 
 
+DEFAULT_TRIAL_ENDED_MESSAGE = (
+    "Thanks for calling. This line's trial period has ended. "
+    "Please contact the shop owner directly."
+)
+
+
+class TrialConfig(BaseModel):
+    """Free-trial limits for one tenant; absent means no trial cap.
+
+    Usage is the tenant's billed seconds since `started_at`. Once usage
+    reaches `max_minutes`, or the clock passes `ends_at`, new calls hear
+    `ended_message` and hang up instead of starting an agent session.
+    `max_call_seconds` additionally caps each individual call during the
+    trial. The caps are never extended.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    started_at: datetime
+    ends_at: datetime
+    max_minutes: float = Field(gt=0)
+    max_call_seconds: float = Field(gt=0)
+    ended_message: str = DEFAULT_TRIAL_ENDED_MESSAGE
+
+    @field_validator("started_at", "ends_at")
+    @classmethod
+    def _aware_datetimes(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("trial timestamps must carry a timezone offset")
+        return value
+
+    @model_validator(mode="after")
+    def _ends_after_start(self):
+        if self.ends_at <= self.started_at:
+            raise ValueError("trial ends_at must be after started_at")
+        return self
+
+
 class Tenant(BaseModel):
     """One HVAC company: business persona plus routing and credentials.
 
@@ -149,6 +188,7 @@ class Tenant(BaseModel):
     openai_webhook_secret: SecretStr | None = None
     reporting: ReportingConfig | None = None
     calendar: CalendarConfig | None = None
+    trial: TrialConfig | None = None
 
     @field_validator("dashboard_password_hash")
     @classmethod
@@ -196,7 +236,7 @@ class Tenant(BaseModel):
     def _blank_secret_to_none(cls, value: object) -> object:
         return _blank_to_none(value)
 
-    @field_validator("reporting", "calendar", mode="before")
+    @field_validator("reporting", "calendar", "trial", mode="before")
     @classmethod
     def _blank_config_to_none(cls, value: object) -> object:
         return _blank_to_none(value)

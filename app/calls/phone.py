@@ -18,6 +18,7 @@ import contextlib
 import logging
 import time
 from collections import deque
+from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -28,6 +29,7 @@ from pydantic import SecretStr
 from app.agent.dependencies import AgentDependencies
 from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
 from app.calls.summary import log_call_summary
+from app.calls.trial import decide_trial_call, tenant_trial_usage_seconds
 from app.reporting.report import report_call, reporter_for
 from app.scheduling.calendar import calendar_for
 from app.telephony.call import CallContext, SipCallControl
@@ -66,6 +68,8 @@ TEARDOWN_TIMEOUT_SECONDS = 20.0
 SIP_NOT_FOUND = 404
 SIP_TEMPORARILY_UNAVAILABLE = 480
 SIP_BUSY_HERE = 486
+# Longest the trial-ended call stays up after its message is spoken.
+TRIAL_ENDED_MAX_SECONDS = 20.0
 
 SIDEBAND_REATTACH_ATTEMPTS = 2
 # Backoff before each reattach attempt. The wait races the call's stop event,
@@ -137,6 +141,7 @@ EndReason = Literal[
     "accept_unknown",
     "not_owner",
     "attach_failed",
+    "trial_ended",
 ]
 
 
@@ -170,6 +175,9 @@ class _RunningCall:
         # server's `fixture.played` never arrives.
         self.fixture_sent = asyncio.Event()
         self.greeting_fixture_seconds = 0.0
+        # Per-call duration cap from trial admission; None uses the global
+        # phone_max_call_seconds. Never extended once set.
+        self.max_call_seconds: float | None = None
         # Same per-call reasoning as greeting_sent: the wrap-up instruction
         # must fire exactly once, even across a reattach.
         self.wrap_up_sent = False
@@ -341,7 +349,43 @@ class PhoneCallService:
         if not resolved.coverage.covers(resolved.business.timezone):
             self._track(self._reject(resolved, call.session_id, resolved.coverage.rejection_code))
             return True
-        max_seconds = self._settings.phone_max_call_seconds
+        trial_cap: float | None = None
+        if resolved.trial is not None:
+            used: float | None = None
+            try:
+                used = await tenant_trial_usage_seconds(
+                    self._settings, resolved.id, resolved.trial.started_at
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Trial usage lookup failed for tenant %s (%s); the per-call "
+                    "cap still applies",
+                    resolved.id,
+                    type(exc).__name__,
+                )
+            decision = decide_trial_call(
+                trial=resolved.trial,
+                used_seconds=used,
+                now=datetime.now(timezone.utc),
+                settings_max_seconds=self._settings.phone_max_call_seconds,
+                min_viable_seconds=self._settings.phone_min_viable_call_seconds,
+            )
+            if not decision.allowed:
+                running = _RunningCall(resolved, call.session_id)
+                self._active[call.session_id] = running
+                logger.info(
+                    "Trial admission denied for call %s (%s)",
+                    call.session_id,
+                    decision.reason,
+                )
+                self._track(
+                    self._run_trial_ended(running, call, resolved.trial.ended_message)
+                )
+                return True
+            trial_cap = decision.call_cap_seconds
+        max_seconds = (
+            trial_cap if trial_cap is not None else self._settings.phone_max_call_seconds
+        )
         min_viable = self._settings.phone_min_viable_call_seconds
         if max_seconds and max_seconds < min_viable:
             # Accept + attach latency can consume a cap this small before the
@@ -367,6 +411,7 @@ class PhoneCallService:
             return True
 
         running = _RunningCall(resolved, call.session_id)
+        running.max_call_seconds = trial_cap
         self._active[call.session_id] = running
         logger.info("Routing call %s to tenant %s (%s)", call.session_id, resolved.id, route)
         self._track(self._run_call(running, call))
@@ -632,7 +677,7 @@ class PhoneCallService:
         fixture_task = asyncio.create_task(self._watch_greeting_fixture(running))
         stalled_task = asyncio.create_task(stalled.wait())
         try:
-            max_seconds = self._settings.phone_max_call_seconds
+            max_seconds = running.max_call_seconds or self._settings.phone_max_call_seconds
             timeout = (
                 max(0.0, max_seconds - (time.monotonic() - running.started_at))
                 if max_seconds
@@ -793,7 +838,7 @@ class PhoneCallService:
         the configured window is larger than the whole budget the instruction
         fires as soon as the greeting has gone out.
         """
-        max_seconds = self._settings.phone_max_call_seconds
+        max_seconds = running.max_call_seconds or self._settings.phone_max_call_seconds
         window = self._settings.phone_wrap_up_seconds
         if not max_seconds or not window or running.wrap_up_sent:
             return
@@ -824,6 +869,54 @@ class PhoneCallService:
             if state != "failed":
                 return
         await control.hang_up()
+
+    async def _run_trial_ended(
+        self, running: _RunningCall, call: CallContext, message: str
+    ) -> None:
+        """Accept the call, speak the trial-ended message, hang up. No agent session."""
+        try:
+            await asyncio.wait_for(self._accept(call), timeout=15.0)
+        except Exception as exc:
+            logger.warning("Trial-ended call %s accept failed: %s", call.session_id, exc)
+            await self._teardown(
+                running,
+                None,
+                None,
+                end_reason="accept_unknown"
+                if isinstance(exc, TimeoutError)
+                else "accept_failed",
+                billed_seconds=0.0,
+            )
+            return
+        deps = None
+        try:
+            deps = await self._build_dependencies(running)
+        except Exception as exc:
+            logger.warning(
+                "Trial-ended call %s dependencies failed (%s); default voice",
+                call.session_id,
+                type(exc).__name__,
+            )
+        voice = await self._bridge.open_voice(running, deps)
+        if voice is not None:
+            try:
+                await voice.send_greeting(
+                    message, event_id=f"trial-ended-{call.session_id}"
+                )
+                deadline = time.monotonic() + TRIAL_ENDED_MAX_SECONDS
+                while (
+                    not running.end.is_set()
+                    and not running.greeting_done.is_set()
+                    and time.monotonic() < deadline
+                ):
+                    await asyncio.sleep(0.5)
+            except Exception as exc:
+                logger.warning(
+                    "Trial-ended call %s greeting failed (%s)",
+                    call.session_id,
+                    type(exc).__name__,
+                )
+        await self._teardown(running, deps, voice, end_reason="trial_ended", billed_seconds=0.0)
 
     async def _teardown(
         self,
