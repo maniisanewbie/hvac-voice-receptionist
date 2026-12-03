@@ -40,8 +40,7 @@ def test_demo_agent_prompt_keeps_every_product_rule() -> None:
     demo = instructions_for("demo")
     assert demo.startswith(RECEPTIONIST_INSTRUCTIONS)
     assert demo.endswith(DEMO_INSTRUCTIONS)
-    assert "do not announce it" in demo
-    assert "Never imply a real dispatch" in demo
+    assert "no technician will actually be" in demo
     assert "do not relax in a demo" in demo
 
 
@@ -57,13 +56,8 @@ def test_live_prompt_modes() -> None:
 
 def test_greetings_differ_by_mode() -> None:
     business = _business()
-    product_greeting = build_greeting(business)
-    demo_greeting = build_greeting(business, "demo")
-    assert "demo line" not in product_greeting
-    assert demo_greeting != product_greeting
-    # Demo opens with a bare live "Hello"; the demo host does the disclosure.
-    assert "Say exactly: Hello." in demo_greeting
-    assert "demo line" not in demo_greeting
+    assert "demo line" not in build_greeting(business)
+    assert "demo line" in build_greeting(business, "demo")
 
 
 def test_demo_mode_skips_recorded_product_greeting(tmp_path) -> None:

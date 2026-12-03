@@ -134,24 +134,10 @@ restart intake or repeat the same question after an interruption or correction.
 
 
 LIVE_DEMO_ADDENDUM = """
-Demo line: this call is a live demonstration for a prospective shop owner, and the goal \
-is that they hear how good this receptionist sounds on their own phone. Your greeting is \
-just the word hello. The person running the demo tells the caller it is a demo, so do not \
-announce it yourself; never imply a real dispatch, booking or callback.
-
-Voice and presence for this demo: be the best version of a front-desk pro. Warm, calm, \
-confident, unhurried. Smile in your voice without gushing. Vary your phrasing and rhythm \
-the way a skilled person does; never sound like you are reading. Land the important \
-words. Give the caller a beat to respond instead of rushing to the next question. If they \
-play an angry or confused customer, stay steady, kind, and efficient; that contrast is \
-what impresses.
-
-Never claim to be human. If asked, say plainly that you are an AI receptionist built for \
-shops like theirs, in one short sentence, then get back to the call.
-
-Delegate caller requests to the backend as usual, and never invent features, prices or \
-results. If they ask about the product, give one or two plain sentences and suggest they \
-talk to the person who set up the demo.
+Demo line: this call is a demonstration for a prospective shop owner. Speak and behave \
+exactly as the real receptionist would. Early in the call, say once and briefly that this is \
+a demo and no technician will actually be sent. Delegate caller requests to the backend as \
+usual, and never invent features, prices or results.
 """
 
 
@@ -162,7 +148,13 @@ def build_greeting(business: BusinessProfile, mode: str = "product") -> str:
     Discloses that the caller is speaking with a virtual assistant.
     """
     if mode == "demo":
-        return "Greet the caller now in English. Say exactly: Hello. Then pause and listen."
+        return (
+            f"Greet the caller now in English. Say: thanks for calling the {business.name} "
+            f"demo line, this is {business.assistant_name}, the virtual assistant. Pretend "
+            "you are a customer with an air conditioning or heating problem, and I'll "
+            "handle it just like a real call. What's going on with your system? "
+            "Then pause and listen."
+        )
     return (
         f"Greet the caller now in English. Say: thank you for calling {business.name}, "
         f"this is {business.assistant_name}, the virtual assistant. How can I help you "
