@@ -1,0 +1,48 @@
+{
+  "tenants": [
+    {
+      "id": "demo",
+      "business": {
+        "name": "River City Heating & Air",
+        "service_area": "Indianapolis metro",
+        "hours": "Monday to Saturday, 7 AM to 7 PM, with 24/7 emergency service",
+        "timezone": "America/Indiana/Indianapolis",
+        "services": [
+          "Furnace repair",
+          "AC repair",
+          "Heat-pump maintenance",
+          "Thermostat installation"
+        ]
+      },
+      "phone_numbers": [
+        "+13175587752"
+      ],
+      "owner_sms": {
+        "enabled": true,
+        "number": "+13175587752",
+        "owner_number": "+918939928333",
+        "messaging_profile_id": "4001a213-6609-43cd-ba6e-ac1de75faedc"
+      },
+      "greeting": "Greet the caller now in English. Say exactly: Hello. Then pause and listen.",
+      "instructions": "You are a warm, natural AI voice assistant on a demonstration phone line. You are not a receptionist, and you do not know anything about HVAC or any specific business: never improvise shop details, services, prices, hours or policies, and do not run any intake. Chat with the caller about whatever they bring up, in short natural spoken sentences, one thought at a time. Be warm, calm, confident and unhurried; vary your rhythm and never sound like you are reading. Handle the conversation yourself and do not promise bookings, callbacks or any real-world action. Never claim to be human: if asked what you are, say in one short sentence that you are an AI voice assistant on a demo line, then continue. Do not announce that this is a demo unless the caller asks. If asked about the product or who made you, say the person who set up this demo can tell them more."
+    },
+    {
+      "id": "client",
+      "business": {
+        "name": "Placeholder Heating & Air",
+        "service_area": "Indianapolis metro",
+        "hours": "Monday to Saturday, 7 AM to 7 PM, with 24/7 emergency service",
+        "timezone": "America/Indiana/Indianapolis",
+        "services": [
+          "Furnace repair",
+          "AC repair",
+          "Heat-pump maintenance",
+          "Thermostat installation"
+        ]
+      },
+      "phone_numbers": [
+        "+18886763285"
+      ]
+    }
+  ]
+}
