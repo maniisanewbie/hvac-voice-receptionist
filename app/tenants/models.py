@@ -137,6 +137,11 @@ class Tenant(BaseModel):
     dashboard_password_hash: SecretStr | None = None
     phone_numbers: tuple[str, ...] = ()
     voice: str | None = None
+    # Full replacements for the live session's system instructions and
+    # greeting instruction, e.g. a demo line with no trade persona. Empty
+    # keeps the prompt-mode defaults.
+    instructions: str = ""
+    greeting: str = ""
     greeting_fixture_file: str | None = None
     transfer_target_uri: str | None = None
     max_concurrent_calls: int | None = Field(default=None, ge=1)

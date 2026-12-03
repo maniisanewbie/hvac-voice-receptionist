@@ -180,6 +180,7 @@ def build_initial_input(
     *,
     greeting_played_externally: bool = False,
     mode: str = "product",
+    greeting_override: str = "",
 ) -> list[InitialItemParam]:
     """Make the greeting available at startup, before sideband attachment.
 
@@ -188,7 +189,7 @@ def build_initial_input(
     text = (
         build_greeting_played_notice(business)
         if greeting_played_externally
-        else build_greeting(business, mode)
+        else greeting_override or build_greeting(business, mode)
     )
     return [
         {
@@ -273,11 +274,13 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
         "type": "live",
         "store": True,
         "model": settings.realtime_voice_model,
-        "instructions": build_live_instructions(tenant.business, settings.prompt_mode),
+        "instructions": tenant.instructions
+        or build_live_instructions(tenant.business, settings.prompt_mode),
         "input": build_initial_input(
             tenant.business,
             greeting_played_externally=resolve_greeting_fixture(settings, tenant) is not None,
             mode=settings.prompt_mode,
+            greeting_override=tenant.greeting,
         ),
         "audio": {"output": {"voice": tenant.voice or settings.realtime_voice_voice}},
         "delegation": {"type": "client"},
