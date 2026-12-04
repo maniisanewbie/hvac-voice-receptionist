@@ -20,7 +20,9 @@ import hmac
 import html
 import logging
 import os
+from datetime import datetime, timezone
 from urllib.parse import parse_qsl
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -96,8 +98,39 @@ async def _postgres_up(settings: Settings) -> bool:
         return False
 
 
-def _render_numbers(tenants: list[Tenant]) -> str:
+# Rough per-minute estimate for the trial display (OpenAI realtime + Telnyx +
+# backend share), NOT an invoice figure.
+TRIAL_COST_PER_MIN_USD = 0.067
+
+
+def _trial_cell(tenant: Tenant, calls: list[CallReport], now: datetime) -> str:
+    if tenant.trial is None:
+        return "none"
+    trial = tenant.trial
+    started = trial.started_at
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    used_seconds = sum(
+        c.billed_seconds or 0.0
+        for c in calls
+        if c.tenant_id == tenant.id
+        and (c.ended_at if c.ended_at.tzinfo else c.ended_at.replace(tzinfo=timezone.utc))
+        >= started
+    )
+    used_min = used_seconds / 60.0
+    tz = ZoneInfo(str(tenant.business.timezone))
+    ends_local = trial.ends_at.astimezone(tz).strftime("%b %d %H:%M %Z")
+    est_cost = used_min * TRIAL_COST_PER_MIN_USD
+    state = "ended" if now >= trial.ends_at or used_min >= trial.max_minutes else "active"
+    return (
+        f"{state}: {used_min:.1f}/{trial.max_minutes:.0f} min, ends {ends_local}, "
+        f"~${est_cost:.2f} est"
+    )
+
+
+def _render_numbers(tenants: list[Tenant], calls: list[CallReport]) -> str:
     rows = []
+    now = datetime.now(timezone.utc)
     for tenant in tenants:
         numbers = ", ".join(tenant.phone_numbers) or "none"
         sms = tenant.owner_sms
@@ -113,12 +146,15 @@ def _render_numbers(tenants: list[Tenant]) -> str:
             f"<td>{_e(sms_state)}</td>"
             f"<td>{_e(tenant.voice or 'default')}</td>"
             f"<td>{_e(persona)}</td>"
+            f"<td>{_e(_trial_cell(tenant, calls, now))}</td>"
             "</tr>"
         )
     return (
         "<table><thead><tr><th>Tenant</th><th>Client</th><th>Numbers</th>"
-        "<th>Owner SMS</th><th>Voice</th><th>Persona</th></tr></thead>"
+        "<th>Owner SMS</th><th>Voice</th><th>Persona</th><th>Trial</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
+        "<p class='muted'>Trial est = trial minutes x $"
+        f"{TRIAL_COST_PER_MIN_USD}/min, an estimate from call records, not an invoice.</p>"
     )
 
 
@@ -212,7 +248,7 @@ pre {{ white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }}
 <h1>ServiceRing admin</h1>
 <p class="muted">Read-only. Data as of page load.</p>
 <h2>Numbers and clients</h2>
-{_render_numbers(tenants)}
+{_render_numbers(tenants, calls)}
 <h2>Jobs (pending appointment requests, {len(all_pending)})</h2>
 {jobs_block}
 <h2>Health</h2>
