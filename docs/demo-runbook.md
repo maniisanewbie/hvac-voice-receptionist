@@ -17,11 +17,11 @@
 4. Verify: az containerapp logs show -n servicering-hvac3 -g servicering-rg --tail 30 (startup complete, durable stores initialized)
 (No secret shortcut: TENANTS_JSON env is legacy/unused; tenant config ships in the image.)
 
-## B. Trial switch-on (client tenant, needs his OK)
-- Branch demo-trial-prep has the trial block on the client tenant: max_minutes 30, max_call_seconds 300.
-- Before merging, set started_at = switch-on time, ends_at = switch-on + 2 days (both with tz offset). The committed values (Jan 2026) are deliberate placeholders: deployed as-is the trial reads as expired and calls fail closed.
-- Cost ceiling per trial: 30 min x $0.067/min = $2.01 (toll-free rate incl. OpenAI).
+## B. Trial on the client tenant (LIVE since Dec 4 12:54 IST, user OK 12:53)
+- 30 total trial minutes (tenant-wide, all callers, counted from Dec 4 07:24 UTC), 5-min per-call cap, window ends Dec 6 07:24 UTC.
+- Cost ceiling: 30 min x $0.067/min = $2.01 (toll-free rate incl. OpenAI).
 - New calls after the cap/window hear: "Thanks for calling. This line's trial period has ended."
+- To extend or end a trial: edit the trial block (started_at/ends_at/max_minutes), push to main, redeploy.
 
 ## C. Rollback (returns to pre-Dec-4 state)
 az containerapp update -n servicering-hvac3 -g servicering-rg \
