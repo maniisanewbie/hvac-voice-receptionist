@@ -46,7 +46,13 @@
       ],
       "voice": "cedar",
       "openai_api_key": "env:CLIENT_OPENAI_API_KEY",
-      "openai_webhook_secret": "env:CLIENT_OPENAI_WEBHOOK_SECRET"
+      "openai_webhook_secret": "env:CLIENT_OPENAI_WEBHOOK_SECRET",
+      "trial": {
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "ends_at": "2026-01-03T00:00:00+00:00",
+        "max_minutes": 30,
+        "max_call_seconds": 300
+      }
     }
   ]
 }
