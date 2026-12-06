@@ -66,6 +66,20 @@ class Settings(BaseSettings):
     realtime_voice_model: str = "gpt-live-1"
     realtime_voice_voice: str = "gleam"
     realtime_voice_idle_timeout_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
+    # Turn detection for the realtime session's audio input. The API
+    # defaults to server_vad already; setting the knobs explicitly makes the
+    # interruption latency tunable per deployment instead of inheriting
+    # whatever the provider default is. Lower silence values answer faster;
+    # higher values tolerate mid-sentence pauses better.
+    realtime_turn_detection_type: Literal["server_vad", "semantic_vad"] = "server_vad"
+    realtime_turn_detection_threshold: float = Field(
+        default=0.5, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    realtime_turn_detection_prefix_padding_ms: int = Field(default=300, ge=0)
+    realtime_turn_detection_silence_ms: int = Field(default=500, ge=0)
+    # Voice provider registry id (app.voice.provider). Only "openai" exists
+    # today; the registry is the single choke point for adding another.
+    voice_provider: str = "openai"
     openai_webhook_secret: SecretStr | None = None
 
     tenants_file: Path | None = None
@@ -89,6 +103,15 @@ class Settings(BaseSettings):
     # operator racing the greeting. Unset keeps the sink a pure ack.
     telnyx_api_key: SecretStr | None = None
     telnyx_loopback_playback_url: str | None = None
+
+    # Inbound call recording (Telnyx Call Control). Off by default: Telnyx
+    # bills recording storage, so it is enabled deliberately. When on and a
+    # telnyx_api_key is configured, the /webhooks/telnyx sink starts
+    # recording on each answered leg; recordings land in Telnyx storage and
+    # surface on call.recording.saved webhooks.
+    recording_enabled: bool = False
+    recording_channels: Literal["single", "dual"] = "dual"
+    recording_format: Literal["wav", "mp3"] = "mp3"
 
     # Browser voice channel safeguards. Unset/zero keeps local development
     # open; set them before exposing a keyed deployment publicly. The token

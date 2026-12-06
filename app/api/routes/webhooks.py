@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from app.calls.phone import PhoneCallService
 from app.core.config import Settings, get_settings
 from app.telephony.loopback import start_loopback_playback
+from app.telephony.recording import parse_recording_saved, start_call_recording
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +74,20 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
     `TELNYX_LOOPBACK_PLAYBACK_URL` configured, a `call.answered` event also
     starts playback of the prepared caller clip on that leg, anchored to the
     webhook so no operator timing is needed. Unset keeps this a pure ack.
+
+    Call recording: with `RECORDING_ENABLED` and `TELNYX_API_KEY` set, a
+    `call.answered` event also starts recording on that leg (default-off;
+    Telnyx bills recording storage). `call.recording.saved` events are
+    parsed and logged; recordings are retrieved from Telnyx storage.
     """
     event_type = "unknown"
     call_control_id: str | None = None
+    payload: dict | None = None
     try:
-        payload = await request.json()
-        if isinstance(payload, dict):
-            data = payload.get("data")
+        body = await request.json()
+        if isinstance(body, dict):
+            payload = body
+            data = body.get("data")
             if isinstance(data, dict):
                 record = data.get("event_type")
                 if isinstance(record, str) and record:
@@ -102,6 +110,24 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
                 call_control_id,
                 api_key=api_key.get_secret_value(),
                 media_url=media_url,
+            )
+        # Inbound call recording: default-off, and only with a Telnyx API
+        # key configured. Never blocks the ack; recordings land in Telnyx
+        # storage and surface as call.recording.saved events below.
+        if settings.recording_enabled and api_key is not None:
+            await start_call_recording(
+                call_control_id,
+                api_key=api_key.get_secret_value(),
+                channels=settings.recording_channels,
+                recording_format=settings.recording_format,
+            )
+    if event_type == "call.recording.saved" and payload is not None:
+        saved = parse_recording_saved(payload)
+        if saved is not None:
+            logger.info(
+                "Call recording saved (duration_ms=%s, url=%s)",
+                saved.duration_millis,
+                "yes" if saved.recording_url else "no",
             )
     return JSONResponse({"status": "ok"}, status_code=200)
 

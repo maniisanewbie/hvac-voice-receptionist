@@ -51,6 +51,7 @@ from app.business.profile import BusinessProfile
 from app.core.config import Settings
 from app.tenants.models import Tenant, openai_api_key_for
 from app.voice.audio import SAMPLE_RATE
+from app.voice.provider import get_voice_provider, resolve_model, resolve_voice
 from app.voice.session import (
     AudioOutputEvent,
     DelegationRequestEvent,
@@ -253,15 +254,41 @@ def resolve_greeting_fixture(settings: Settings, tenant: Tenant) -> str | None:
     return base64.b64encode(data).decode("ascii")
 
 
+def build_turn_detection(settings: Settings) -> dict:
+    """Turn-detection config for the session's ``audio.input``.
+
+    GPT-live defaults to server_vad already; sending the knobs explicitly
+    makes the answer latency tunable per deployment (silence_duration_ms is
+    the main lever for the pause before the assistant replies). semantic_vad
+    takes no vad knobs, so they are omitted for that type.
+    """
+    detection: dict = {
+        "type": settings.realtime_turn_detection_type,
+        "interrupt_response": True,
+        "create_response": True,
+    }
+    if settings.realtime_turn_detection_type == "server_vad":
+        detection.update(
+            {
+                "threshold": settings.realtime_turn_detection_threshold,
+                "prefix_padding_ms": settings.realtime_turn_detection_prefix_padding_ms,
+                "silence_duration_ms": settings.realtime_turn_detection_silence_ms,
+            }
+        )
+    return detection
+
+
 def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigParam:
     """Build the session.start configuration for a primary GPT-Live session."""
+    get_voice_provider(settings.voice_provider)  # fail fast on unknown ids
     return {
-        "model": settings.realtime_voice_model,
+        "model": resolve_model(settings),
         "instructions": build_live_instructions(tenant.business, settings.prompt_mode),
         "input": build_initial_input(tenant.business, mode=settings.prompt_mode),
         "audio": {
             "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
-            "output": {"voice": tenant.voice or settings.realtime_voice_voice},
+            "input": {"turn_detection": build_turn_detection(settings)},
+            "output": {"voice": resolve_voice(settings, tenant)},
         },
         "delegation": {"type": "client"},
     }
@@ -273,10 +300,11 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
     No `audio.format`: with SIP the media format is negotiated between the
     carrier and OpenAI (TLS/SRTP), not set by the accepting server.
     """
+    get_voice_provider(settings.voice_provider)  # fail fast on unknown ids
     return {
         "type": "live",
         "store": True,
-        "model": settings.realtime_voice_model,
+        "model": resolve_model(settings),
         "instructions": tenant.instructions
         or build_live_instructions(tenant.business, settings.prompt_mode),
         "input": build_initial_input(
@@ -285,7 +313,10 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
             mode=settings.prompt_mode,
             greeting_override=tenant.greeting,
         ),
-        "audio": {"output": {"voice": tenant.voice or settings.realtime_voice_voice}},
+        "audio": {
+            "input": {"turn_detection": build_turn_detection(settings)},
+            "output": {"voice": resolve_voice(settings, tenant)},
+        },
         "delegation": {"type": "client"},
     }
 
