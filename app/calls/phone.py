@@ -18,14 +18,15 @@ import contextlib
 import logging
 import time
 from collections import deque
-from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from openai import APIConnectionError, APIStatusError
 from pydantic import SecretStr
 
+from app.agent.agent import restore_call_state
 from app.agent.dependencies import AgentDependencies
 from app.agent.tools.receptionist import prefetch_availability
 from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
@@ -376,7 +377,7 @@ class PhoneCallService:
             decision = decide_trial_call(
                 trial=resolved.trial,
                 used_seconds=used,
-                now=datetime.now(timezone.utc),
+                now=datetime.now(UTC),
                 settings_max_seconds=self._settings.phone_max_call_seconds,
                 min_viable_seconds=self._settings.phone_min_viable_call_seconds,
             )
@@ -519,6 +520,7 @@ class PhoneCallService:
                 unified_store=self._unified_store,
             )
             self._track(prefetch_availability(deps))
+            self._track(restore_call_state(deps))
             if self._unified_store is not None:
                 try:
                     async with asyncio.timeout(self._settings.call_state_timeout_seconds):

@@ -93,6 +93,32 @@ def trim_history(messages: list[ModelMessage], limit: int = MAX_HISTORY_MESSAGES
         del messages[0]
 
 
+async def restore_call_state(dependencies: AgentDependencies) -> None:
+    """Load any saved intake for this call once; safe to call early (call start).
+
+    Preloading at call start moves the Postgres read off the first delegated
+    turn, where the caller would otherwise wait for it.
+    """
+    from app.agent.state import PostgresCallStateStore, state_key
+
+    conversation = dependencies.conversation
+    dsn = dependencies.settings.call_state_database_url
+    store = PostgresCallStateStore(dsn.get_secret_value()) if dsn else None
+    if store is None or conversation.state_loaded:
+        return
+    call = dependencies.call
+    timeout = dependencies.settings.call_state_timeout_seconds
+    try:
+        with conversation.timings.measure("state_restore"):
+            async with asyncio.timeout(timeout):
+                restored = await store.load(call.tenant_id, state_key(call))
+        if restored is not None and dependencies.intake == type(restored)():
+            dependencies.intake = restored
+    except Exception as exc:
+        logger.warning("Call state restore failed (%s)", type(exc).__name__)
+    conversation.state_loaded = True
+
+
 async def process_user_message(message: str, dependencies: AgentDependencies) -> str:
     """Route a delegation request through the reasoning agent.
 
@@ -101,22 +127,7 @@ async def process_user_message(message: str, dependencies: AgentDependencies) ->
     """
     conversation = dependencies.conversation
     async with conversation.lock:
-        from app.agent.state import PostgresCallStateStore, state_key
-
-        dsn = dependencies.settings.call_state_database_url
-        store = PostgresCallStateStore(dsn.get_secret_value()) if dsn else None
-        call = dependencies.call
-        timeout = dependencies.settings.call_state_timeout_seconds
-        if store is not None and not conversation.state_loaded:
-            try:
-                with conversation.timings.measure("state_restore"):
-                    async with asyncio.timeout(timeout):
-                        restored = await store.load(call.tenant_id, state_key(call))
-                if restored is not None and dependencies.intake == type(restored)():
-                    dependencies.intake = restored
-            except Exception as exc:
-                logger.warning("Call state restore failed (%s)", type(exc).__name__)
-            conversation.state_loaded = True
+        await restore_call_state(dependencies)
         try:
             with conversation.timings.measure("backend_reasoning_and_tools"):
                 async with asyncio.timeout(AGENT_TIMEOUT_SECONDS):
@@ -129,6 +140,12 @@ async def process_user_message(message: str, dependencies: AgentDependencies) ->
             trim_history(conversation.messages)
         finally:
             conversation.state_persisted = False
+            from app.agent.state import PostgresCallStateStore, state_key
+
+            dsn = dependencies.settings.call_state_database_url
+            store = PostgresCallStateStore(dsn.get_secret_value()) if dsn else None
+            call = dependencies.call
+            timeout = dependencies.settings.call_state_timeout_seconds
             if store is not None:
                 # Persist in the background so the caller's reply is not gated
                 # on the state-store round trip. Saves stay ordered per call.

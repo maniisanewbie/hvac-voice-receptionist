@@ -36,7 +36,7 @@ AGENT_TIMEOUT_FALLBACK = (
 # silence. A client delegation may receive several commentary updates:
 # https://developers.openai.com/api/docs/guides/live-delegation
 HOLD_MESSAGE = "One moment while I take care of that."
-HOLD_AFTER_SECONDS = 4.0
+HOLD_AFTER_SECONDS = 2.0
 
 ROLE_LABELS = {"user": "Caller", "assistant": "Assistant"}
 MAX_TRANSCRIPT_SEGMENTS = 30
