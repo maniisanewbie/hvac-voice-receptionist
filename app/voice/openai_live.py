@@ -254,6 +254,12 @@ def resolve_greeting_fixture(settings: Settings, tenant: Tenant) -> str | None:
     return base64.b64encode(data).decode("ascii")
 
 
+# Delay before the Live model speaks an automatic acknowledgement for a
+# delegated turn. The API default (0) requests an ack immediately, which
+# double-speaks on fast turns; the API maximum is 800 ms.
+DELEGATION_ACK_DELAY_MS = 700
+
+
 def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigParam:
     """Build the session.start configuration for a primary GPT-Live session."""
     get_voice_provider(settings.voice_provider)  # fail fast on unknown ids
@@ -265,7 +271,7 @@ def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigPar
             "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
             "output": {"voice": resolve_voice(settings, tenant)},
         },
-        "delegation": {"type": "client"},
+        "delegation": {"type": "client", "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS},
     }
 
 
@@ -291,7 +297,7 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
         "audio": {
             "output": {"voice": resolve_voice(settings, tenant)},
         },
-        "delegation": {"type": "client"},
+        "delegation": {"type": "client", "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS},
     }
 
 

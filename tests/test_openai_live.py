@@ -23,6 +23,7 @@ from app.core.config import Settings
 from app.tenants.models import Tenant
 from app.voice.audio import SAMPLE_RATE
 from app.voice.openai_live import (
+    DELEGATION_ACK_DELAY_MS,
     OpenAILiveSidebandSession,
     OpenAILiveVoiceSession,
     TranscriptFragmenter,
@@ -65,7 +66,15 @@ def test_build_session_config() -> None:
     assert config["audio"]["format"] == {"type": "audio/pcm", "rate": SAMPLE_RATE}
     assert config["audio"]["format"]["rate"] == 24000
     assert config["audio"]["output"]["voice"] == settings.realtime_voice_voice
-    assert config["delegation"] == {"type": "client"}
+    assert config["delegation"] == {
+        "type": "client",
+        "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS,
+    }
+
+
+def test_delegation_ack_delay_within_api_bounds() -> None:
+    # The Live API accepts 0-800 ms for acknowledgement_delay_ms.
+    assert 0 < DELEGATION_ACK_DELAY_MS <= 800
 
 
 def session_resource() -> dict:
@@ -275,7 +284,10 @@ def test_build_sip_accept_session() -> None:
     )
     assert session["audio"]["output"]["voice"] == "cedar"
     assert "format" not in session["audio"]
-    assert session["delegation"] == {"type": "client"}
+    assert session["delegation"] == {
+        "type": "client",
+        "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS,
+    }
 
 
 def test_map_fixture_events() -> None:

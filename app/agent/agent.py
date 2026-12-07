@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 
+import httpx
 from openai import AsyncOpenAI
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
@@ -44,7 +45,15 @@ def _build_model(settings: Settings) -> tuple[Model, ModelSettings]:
     openai_settings = OpenAIResponsesModelSettings(openai_store=False)
     if settings.openai_reasoning_effort is not None:
         openai_settings["openai_reasoning_effort"] = settings.openai_reasoning_effort
-    provider = OpenAIProvider(api_key=api_key.get_secret_value())
+    # Keep the TLS session to api.openai.com warm: httpx expires idle
+    # keep-alive connections after 5 s by default, and backend turns within
+    # a call sit further apart than that, so every delegation would re-do
+    # the TCP+TLS handshake. The client lives as long as the process.
+    http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(120.0, connect=10.0),
+        limits=httpx.Limits(keepalive_expiry=120.0),
+    )
+    provider = OpenAIProvider(api_key=api_key.get_secret_value(), http_client=http_client)
     model = OpenAIResponsesModel(settings.openai_reasoning_model, provider=provider)
     return model, openai_settings
 

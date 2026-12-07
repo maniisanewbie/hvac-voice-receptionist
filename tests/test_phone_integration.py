@@ -30,6 +30,7 @@ from app.calls.phone import REATTACH_INSTRUCTION
 from app.core.config import Settings
 from app.main import create_app
 from app.telephony.openai_sip import OpenAISipProvider
+from app.voice.openai_live import DELEGATION_ACK_DELAY_MS
 from tests.test_openai_sip import SECRET, sign
 from tests.test_phone_calls import incoming_payload, wait_call
 
@@ -171,7 +172,10 @@ async def test_signed_phone_call_over_real_sdk_websocket(
                 assert path == "/v1/live/sessions/live_integration/accept"
                 session = payload["session"]
                 assert session["type"] == "live"
-                assert session["delegation"] == {"type": "client"}
+                assert session["delegation"] == {
+                    "type": "client",
+                    "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS,
+                }
                 assert "format" not in session["audio"]
                 greeting = session["input"][0]
                 assert greeting["role"] == "developer"
