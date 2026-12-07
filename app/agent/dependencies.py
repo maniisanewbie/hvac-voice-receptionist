@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING
 
-from app.agent.intake import CallIntake
+from app.agent.intake import AppointmentSlot, CallIntake
 from app.core.alert_routes import EmergencyRouting
 from app.core.timing import TimingRecorder
 from app.reporting.report import CallReporter, NoCallReporter
@@ -21,6 +22,16 @@ if TYPE_CHECKING:
 
 
 @dataclass
+class AvailabilityCache:
+    """Fresh availability snapshot for one call, filled by prefetch at call start."""
+
+    start: datetime
+    end: datetime
+    slots: list[AppointmentSlot]
+    fetched_monotonic: float
+
+
+@dataclass
 class ConversationState:
     """Per-call conversation history shared across agent turns."""
 
@@ -31,6 +42,7 @@ class ConversationState:
     state_save_task: asyncio.Task[None] | None = None
     timings: TimingRecorder = field(default_factory=TimingRecorder)
     delegation_replies: dict[str, str] = field(default_factory=dict)
+    availability_cache: AvailabilityCache | None = None
 
 
 @dataclass

@@ -27,6 +27,7 @@ from openai import APIConnectionError, APIStatusError
 from pydantic import SecretStr
 
 from app.agent.dependencies import AgentDependencies
+from app.agent.tools.receptionist import prefetch_availability
 from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
 from app.calls.summary import log_call_summary
 from app.calls.trial import decide_trial_call, tenant_trial_usage_seconds
@@ -517,6 +518,7 @@ class PhoneCallService:
                 reporter=reporter_for(tenant, self._settings),
                 unified_store=self._unified_store,
             )
+            self._track(prefetch_availability(deps))
             if self._unified_store is not None:
                 try:
                     async with asyncio.timeout(self._settings.call_state_timeout_seconds):
