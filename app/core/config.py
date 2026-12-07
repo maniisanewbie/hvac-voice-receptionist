@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     realtime_voice_model: str = "gpt-live-1"
     realtime_voice_voice: str = "gleam"
     realtime_voice_idle_timeout_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
+    # OpenAI-side session storage on SIP accepts. When true, OpenAI keeps the
+    # call recording and conversation for 30 days (downloadable, forkable);
+    # when false no call content is retained. Default off per the user's
+    # choice (Dec 7), matching Telnyx call recording being switched off.
+    realtime_store_sessions: bool = False
     # Voice provider registry id (app.voice.provider). Only "openai" exists
     # today; the registry is the single choke point for adding another.
     voice_provider: str = "openai"

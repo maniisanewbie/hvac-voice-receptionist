@@ -284,7 +284,7 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
     get_voice_provider(settings.voice_provider)  # fail fast on unknown ids
     return {
         "type": "live",
-        "store": True,
+        "store": settings.realtime_store_sessions,
         "model": resolve_model(settings),
         "instructions": tenant.instructions
         or build_live_instructions(tenant.business, settings.prompt_mode),
@@ -352,9 +352,23 @@ def map_server_event(
             # literal instead of the class.
             return [SessionEvent(kind="started")]
         case InputTranscriptDeltaEvent(type="session.input_transcript.delta", delta=delta):
-            return [TranscriptEvent(role="user", text=fragmenter.feed("user", delta))]
+            return [
+                TranscriptEvent(
+                    role="user",
+                    text=fragmenter.feed("user", delta),
+                    start_ms=getattr(event, "start_ms", None),
+                    end_ms=getattr(event, "end_ms", None),
+                )
+            ]
         case OutputTranscriptDeltaEvent(type="session.output_transcript.delta", delta=delta):
-            return [TranscriptEvent(role="assistant", text=fragmenter.feed("assistant", delta))]
+            return [
+                TranscriptEvent(
+                    role="assistant",
+                    text=fragmenter.feed("assistant", delta),
+                    start_ms=getattr(event, "start_ms", None),
+                    end_ms=getattr(event, "end_ms", None),
+                )
+            ]
         case OutputAudioDeltaEvent(type="session.output_audio.delta", delta=delta):
             return [AudioOutputEvent(data=base64.b64decode(delta))]
         case OutputAudioFixturePlayingEvent(type="session.output_audio.fixture.playing"):
@@ -364,7 +378,12 @@ def map_server_event(
         case DelegationCreatedEvent(type="session.delegation.created", delegation=delegation) if (
             delegation.target == "client"
         ):
-            return [DelegationRequestEvent(delegation_id=delegation.id)]
+            return [
+                DelegationRequestEvent(
+                    delegation_id=delegation.id,
+                    offset_ms=getattr(event, "offset_ms", None),
+                )
+            ]
         case ErrorEvent(type="error", error=error):
             return [SessionEvent(kind="error", detail=f"{error.code}: {error.message}")]
         case SessionUsageUpdatedEvent(type="session.usage.updated", usage=usage):

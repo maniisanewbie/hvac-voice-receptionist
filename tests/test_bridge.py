@@ -1,4 +1,5 @@
 import asyncio
+import time
 from collections.abc import AsyncIterator
 
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
@@ -511,3 +512,49 @@ async def test_failed_response_replayed_without_rerunning_backend():
     assert second_voice.responses == [("Saved answer", "d-failed")]
     assert "d-failed" not in pending and "d-failed" in seen
     assert not deps.conversation.delegation_replies
+
+
+async def test_covered_delegation_offset_skips_settle_wait() -> None:
+    def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="Answer.")])
+
+    deps, model = make_deps(model_fn)
+    voice = FakeVoiceSession()
+    # A long settle window would stall the turn for seconds if the coverage
+    # check did not short-circuit it.
+    bridge = VoiceAgentBridge(voice, deps, settle_seconds=5, max_settle_seconds=5)
+    started = time.monotonic()
+    with deps.agent.override(model=model):
+        await collect(
+            bridge,
+            voice,
+            [
+                TranscriptEvent(
+                    role="user", text="My furnace is out", start_ms=0, end_ms=1200
+                ),
+                DelegationRequestEvent(delegation_id="d1", offset_ms=1200),
+            ],
+        )
+    assert time.monotonic() - started < 1
+    assert voice.responses == [("Answer.", "d1")]
+
+
+async def test_short_coverage_falls_back_to_settle_wait() -> None:
+    def model_fn(messages: list, info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="Answer.")])
+
+    deps, model = make_deps(model_fn)
+    voice = FakeVoiceSession()
+    bridge = VoiceAgentBridge(voice, deps, settle_seconds=0.2, max_settle_seconds=2)
+    started = time.monotonic()
+    with deps.agent.override(model=model):
+        await collect(
+            bridge,
+            voice,
+            [
+                TranscriptEvent(role="user", text="My furnace", start_ms=0, end_ms=500),
+                DelegationRequestEvent(delegation_id="d1", offset_ms=1200),
+            ],
+        )
+    assert time.monotonic() - started >= 0.2
+    assert voice.responses == [("Answer.", "d1")]

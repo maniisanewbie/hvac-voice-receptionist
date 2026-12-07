@@ -95,7 +95,7 @@ def test_map_input_transcript_delta() -> None:
         end_ms=1,
     )
     assert map_server_event(event, TranscriptFragmenter()) == [
-        TranscriptEvent(role="user", text="Hello")
+        TranscriptEvent(role="user", text="Hello", start_ms=0, end_ms=1)
     ]
 
 
@@ -108,7 +108,7 @@ def test_map_output_transcript_delta() -> None:
         end_ms=1,
     )
     assert map_server_event(event, TranscriptFragmenter()) == [
-        TranscriptEvent(role="assistant", text="Hi there")
+        TranscriptEvent(role="assistant", text="Hi there", start_ms=0, end_ms=1)
     ]
 
 
@@ -130,7 +130,7 @@ def test_transcript_spacing_fix() -> None:
     )
     map_server_event(first, fragmenter)
     (result,) = map_server_event(second, fragmenter)
-    assert result == TranscriptEvent(role="user", text=" Thanks")
+    assert result == TranscriptEvent(role="user", text=" Thanks", start_ms=1, end_ms=2)
 
 
 def test_map_output_audio_delta() -> None:
@@ -149,7 +149,7 @@ def test_map_client_delegation() -> None:
         delegation={"id": "d1", "target": "client", "type": "delegation"},
     )
     assert map_server_event(event, TranscriptFragmenter()) == [
-        DelegationRequestEvent(delegation_id="d1")
+        DelegationRequestEvent(delegation_id="d1", offset_ms=0)
     ]
 
 
@@ -288,6 +288,13 @@ def test_build_sip_accept_session() -> None:
         "type": "client",
         "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS,
     }
+
+
+def test_sip_accept_store_defaults_off_and_honours_override() -> None:
+    settings = make_settings()
+    assert build_sip_accept_session(settings, make_tenant(settings))["store"] is False
+    stored = Settings(realtime_voice_api_key="test", realtime_store_sessions=True)
+    assert build_sip_accept_session(stored, make_tenant(stored))["store"] is True
 
 
 def test_map_fixture_events() -> None:
@@ -517,8 +524,8 @@ async def test_sideband_events_maps_and_drops_misparsed() -> None:
     mapped = [event async for event in session.events()]
 
     assert mapped == [
-        TranscriptEvent(role="user", text="My AC broke"),
-        DelegationRequestEvent(delegation_id="d1"),
+        TranscriptEvent(role="user", text="My AC broke", start_ms=0, end_ms=1),
+        DelegationRequestEvent(delegation_id="d1", offset_ms=0),
     ]
 
 
