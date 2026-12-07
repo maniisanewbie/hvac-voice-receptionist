@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 
 from openai import AsyncOpenAI
@@ -120,13 +121,24 @@ async def process_user_message(message: str, dependencies: AgentDependencies) ->
         finally:
             conversation.state_persisted = False
             if store is not None:
-                try:
-                    with conversation.timings.measure("state_save"):
-                        async with asyncio.timeout(timeout):
-                            await store.save(call.tenant_id, state_key(call), dependencies.intake)
-                    conversation.state_persisted = True
-                except Exception as exc:
-                    logger.warning("Call state save failed (%s)", type(exc).__name__)
+                # Persist in the background so the caller's reply is not gated
+                # on the state-store round trip. Saves stay ordered per call.
+                snapshot = dependencies.intake.model_copy(deep=True)
+                previous = conversation.state_save_task
+
+                async def _save_state() -> None:
+                    if previous is not None:
+                        with contextlib.suppress(Exception):
+                            await previous
+                    try:
+                        with conversation.timings.measure("state_save"):
+                            async with asyncio.timeout(timeout):
+                                await store.save(call.tenant_id, state_key(call), snapshot)
+                        conversation.state_persisted = True
+                    except Exception as exc:
+                        logger.warning("Call state save failed (%s)", type(exc).__name__)
+
+                conversation.state_save_task = asyncio.create_task(_save_state())
     return clean_spoken_reply(result.output)
 
 

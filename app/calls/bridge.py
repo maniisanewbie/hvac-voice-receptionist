@@ -56,8 +56,8 @@ class VoiceAgentBridge:
         voice: VoiceSession,
         deps: AgentDependencies,
         *,
-        settle_seconds: float = 0.3,
-        max_settle_seconds: float = 1.5,
+        settle_seconds: float = 0.15,
+        max_settle_seconds: float = 0.8,
         idle_timeout_seconds: float = 0.0,
         max_session_seconds: float = 0.0,
         hold_after_seconds: float = HOLD_AFTER_SECONDS,
@@ -326,3 +326,13 @@ class VoiceAgentBridge:
                 task.cancel()
             with contextlib.suppress(Exception):
                 await asyncio.gather(*tasks, return_exceptions=True)
+            # Land any background state save before the session fully closes.
+            save = (
+                self._deps.conversation.state_save_task
+                if self._deps is not None
+                else None
+            )
+            if save is not None:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                        await save

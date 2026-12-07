@@ -23,7 +23,7 @@ def test_build_turn_detection_defaults() -> None:
         "create_response": True,
         "threshold": 0.5,
         "prefix_padding_ms": 300,
-        "silence_duration_ms": 500,
+        "silence_duration_ms": 400,
     }
 
 
@@ -55,7 +55,7 @@ def test_session_builders_include_turn_detection(build) -> None:
     config = build(settings, make_tenant(settings))
     turn_detection = config["audio"]["input"]["turn_detection"]
     assert turn_detection["type"] == "server_vad"
-    assert turn_detection["silence_duration_ms"] == 500
+    assert turn_detection["silence_duration_ms"] == 400
 
 
 def test_session_config_keeps_pcm_format_with_turn_detection() -> None:

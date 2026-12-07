@@ -76,7 +76,7 @@ class Settings(BaseSettings):
         default=0.5, ge=0.0, le=1.0, allow_inf_nan=False
     )
     realtime_turn_detection_prefix_padding_ms: int = Field(default=300, ge=0)
-    realtime_turn_detection_silence_ms: int = Field(default=500, ge=0)
+    realtime_turn_detection_silence_ms: int = Field(default=400, ge=0)
     # Voice provider registry id (app.voice.provider). Only "openai" exists
     # today; the registry is the single choke point for adding another.
     voice_provider: str = "openai"

@@ -28,6 +28,7 @@ class ConversationState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     state_loaded: bool = False
     state_persisted: bool = False
+    state_save_task: asyncio.Task[None] | None = None
     timings: TimingRecorder = field(default_factory=TimingRecorder)
     delegation_replies: dict[str, str] = field(default_factory=dict)
 
