@@ -102,6 +102,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with asyncio.timeout(settings.call_state_timeout_seconds):
             await OwnerSmsStore(settings.call_state_database_url.get_secret_value()).initialize()
     async with contextlib.AsyncExitStack() as resources:
+        if settings.call_state_database_url is not None:
+            from app.agent.state import close_pools
+
+            resources.push_async_callback(close_pools)
         recovery = getattr(app.state, "call_state_recovery", None)
         if recovery is not None:
             resources.push_async_callback(_stop_task, recovery)
