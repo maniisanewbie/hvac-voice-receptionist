@@ -710,7 +710,7 @@ def test_conversational_style_reaches_both_transports(builder) -> None:
     assert config["model"] == "gpt-live-1"
     assert config["audio"]["output"]["voice"] == "gleam"
     for required in (
-        "normal conversational pace",
+        "brisk conversational pace",
         "Use contractions",
         "Backchannel policy: None.",
         "Never fill a backend wait",
