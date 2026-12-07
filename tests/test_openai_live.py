@@ -718,8 +718,10 @@ def test_conversational_style_reaches_both_transports(builder) -> None:
         "Stop speaking when the caller interrupts",
         "Keep necessary number and address confirmations",
         "all safety instructions, numbers, qualifications, and pending-versus-confirmed wording",
-        "Delegate before giving an answer that depends on backend work",
-        "Do not ask again for details already recorded",
+        "delegate at commit points",
+        "State availability or a booking only when a backend result supplied it",
+        "Do not ask again for details you already confirmed",
+        "collecting the caller's name, callback number, service address, and what is wrong",
     ):
         assert required in instructions
     assert "unhurried pace" not in instructions
