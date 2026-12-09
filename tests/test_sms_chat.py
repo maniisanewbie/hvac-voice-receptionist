@@ -1686,3 +1686,49 @@ async def test_a_purge_whose_audit_row_fails_says_the_deletion_stands():
     assert await store.contact(tenant.id, OWNER) is None or not (
         await store.contact(tenant.id, OWNER)
     ).facts
+
+
+async def test_an_admin_opt_out_lands_in_the_consent_ledger():
+    """The ledger is the compliance record; a human flipping the switch must show there."""
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    store = InMemoryContactMemoryStore()
+    consent = InMemoryConsentStore()
+    admin = MemoryAdminService(store, InMemoryMemoryAdminStore(), consent)
+    tenant = shop()
+    await admin.set_opt_out(tenant.id, OWNER, True, actor="mani", note="asked by phone")
+    row = await consent.get(tenant.id, OWNER)
+    assert row is not None and row.opted_out is True
+    assert row.history[-1]["event"] == "stop" and "mani" in row.history[-1]["note"]
+    await admin.set_opt_out(tenant.id, OWNER, False, actor="mani", note="said it was fine")
+    row = await consent.get(tenant.id, OWNER)
+    assert row.opted_out is False and row.history[-1]["event"] == "start"
+    assert [item["event"] for item in row.history] == ["stop", "start"]
+
+
+async def test_flipping_the_switch_to_its_current_state_does_not_touch_the_ledger():
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    store = InMemoryContactMemoryStore()
+    consent = InMemoryConsentStore()
+    admin = MemoryAdminService(store, InMemoryMemoryAdminStore(), consent)
+    tenant = shop()
+    await admin.set_opt_out(tenant.id, OWNER, False, actor="mani")
+    assert await consent.get(tenant.id, OWNER) is None
+
+
+async def test_a_failed_ledger_write_says_the_switch_still_moved():
+    class BrokenConsent:
+        async def record(self, *args, **kwargs):
+            raise RuntimeError("ledger down")
+
+    store = InMemoryContactMemoryStore()
+    admin = MemoryAdminService(store, InMemoryMemoryAdminStore(), BrokenConsent())
+    tenant = shop()
+    try:
+        await admin.set_opt_out(tenant.id, OWNER, True, actor="mani")
+    except Exception as exc:
+        assert "consent ledger could not be updated" in str(exc)
+    else:  # pragma: no cover - the call must raise
+        raise AssertionError("a failed ledger write must be reported")
+    assert (await store.contact(tenant.id, OWNER)).opted_out is True

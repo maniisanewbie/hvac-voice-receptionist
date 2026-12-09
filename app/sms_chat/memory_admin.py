@@ -548,6 +548,23 @@ class MemoryAdminService:
             ),
             restore,
         )
+        # The ledger is the compliance record, so a person flipping the switch has to
+        # appear in it. Without this the page shows a subscribed contact beside a
+        # ledger whose last entry is a STOP, and the two disagree about reality.
+        if self.consent is not None and was_opted_out != opted_out:
+            try:
+                await self.consent.record(
+                    tenant_id,
+                    phone,
+                    "stop" if opted_out else "start",
+                    note=f"admin {validate_actor(actor)}: {note}",
+                )
+            except Exception:
+                logger.error("Opt-out switch changed but the consent ledger write failed")
+                raise MemoryAdminError(
+                    "The switch changed and the change log recorded it, but the consent "
+                    "ledger could not be updated. Tell the owner."
+                ) from None
 
     # -- jobs ---------------------------------------------------------------
     async def edit_job(
