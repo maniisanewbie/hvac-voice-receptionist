@@ -1096,7 +1096,7 @@ def test_receipt_for_an_unknown_message_is_accepted_quietly():
 
 
 def test_resubscribing_a_contact_needs_its_own_typed_confirmation():
-    client, service, store, tenant = make_client()
+    client, _service, store, tenant = make_client()
     asyncio.run(store.upsert_contact(tenant.id, OWNER, "customer"))
     asyncio.run(store.set_opted_out(tenant.id, OWNER, True))
     base = {
@@ -1142,7 +1142,9 @@ def test_every_editable_field_is_escaped_on_the_page():
             {"direction": "inbound", "text": XSS}, datetime.now(UTC),
         )
     )
-    asyncio.run(service.edit_thread_message(tenant.id, OWNER, "xss-1", XSS, actor="admin", note=XSS))
+    asyncio.run(
+        service.edit_thread_message(tenant.id, OWNER, "xss-1", XSS, actor="admin", note=XSS)
+    )
     request, _ = asyncio.run(
         store.ensure_request(
             tenant.id, OWNER, "AC not cooling", source="sms", external_id="xss-req"
@@ -1161,7 +1163,13 @@ def test_a_wrong_form_token_is_refused_and_changes_nothing():
     response = post(
         client,
         "/admin/context/shop",
-        {"tenant_id": tenant.id, "field": "hours", "value": "8-5", "action": "set", "csrf": "123.abc"},
+        {
+            "tenant_id": tenant.id,
+            "field": "hours",
+            "value": "8-5",
+            "action": "set",
+            "csrf": "123.abc",
+        },
     )
     assert response.status_code == 403
     assert asyncio.run(service.shop_memory(tenant.id)).fields == {}
