@@ -1576,3 +1576,113 @@ async def test_the_reported_status_is_what_happened_not_what_was_attempted():
     )
     failed = await send(live, tenant, "STOP", event_id="status-3")
     assert failed.status == "failed"
+
+
+def test_the_postgres_store_can_purge_its_log():
+    """The service purges log rows through the store; the durable store must do it.
+
+    Without this the purge button deleted a contact and then raised AttributeError,
+    leaving the deletion done and unlogged.
+    """
+    from app.sms_chat.memory_admin import PostgresMemoryAdminStore
+
+    class Cursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        async def fetchall(self):
+            return self._rows
+
+    class Conn:
+        def __init__(self):
+            self.calls = []
+
+        async def execute(self, sql, params=None):
+            self.calls.append((sql, params))
+            return Cursor([("c1",), ("c2",)])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    conn = Conn()
+
+    async def connect(dsn, **kwargs):
+        return conn
+
+    store = PostgresMemoryAdminStore("postgresql://unused", connect=connect)
+    removed = asyncio.run(store.purge_log("shop-a", OWNER))
+    assert removed == 2
+    sql, params = conn.calls[0]
+    assert "DELETE FROM sms_memory_changes" in sql
+    assert params == ("shop-a", OWNER)
+
+
+async def test_purge_deletes_a_thread_longer_than_one_page():
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    store = InMemoryContactMemoryStore()
+    consent = InMemoryConsentStore()
+    admin = MemoryAdminService(store, InMemoryMemoryAdminStore(), consent)
+    tenant = shop()
+    for index in range(520):
+        await store.add_event(
+            tenant.id,
+            OWNER,
+            f"bulk-{index}",
+            "message",
+            "sms",
+            {"text": f"m{index}"},
+            datetime.now(UTC),
+        )
+    removed = await admin.purge_contact(tenant.id, OWNER, actor="mani")
+    assert removed["messages"] == 520
+    assert await store.timeline(tenant.id, OWNER, limit=10) == []
+
+
+async def test_pause_logs_the_state_it_moved_from():
+    _agent, _store, admin, _admin_store = make_agent()
+    tenant = shop()
+    await admin.set_paused(tenant.id, True, actor="mani")
+    log = await admin.changelog(tenant.id, limit=5)
+    assert log[0].field == "agent_paused"
+    assert log[0].old_value == "replying" and log[0].new_value == "paused"
+
+
+async def test_deleting_a_message_logs_the_text_it_destroyed():
+    _agent, store, admin, _admin_store = make_agent()
+    tenant = shop()
+    await store.add_event(
+        tenant.id,
+        OWNER,
+        "del-1",
+        "message",
+        "sms",
+        {"text": "call me at the shop"},
+        datetime.now(UTC),
+    )
+    await admin.delete_thread_message(tenant.id, OWNER, "del-1", actor="mani")
+    log = await admin.changelog(tenant.id, limit=5)
+    assert log[0].field == "del-1" and log[0].old_value == "call me at the shop"
+
+
+async def test_a_purge_whose_audit_row_fails_says_the_deletion_stands():
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    store = InMemoryContactMemoryStore()
+    admin_store = InMemoryMemoryAdminStore()
+    admin = MemoryAdminService(store, admin_store, InMemoryConsentStore())
+    tenant = shop()
+    await store.update_facts(tenant.id, OWNER, {"name": "Dana"})
+    admin_store.fail_log = True
+    try:
+        await admin.purge_contact(tenant.id, OWNER, actor="mani")
+    except Exception as exc:
+        assert "deletion stands" in str(exc)
+    else:  # pragma: no cover - the call must raise
+        raise AssertionError("purge should have reported the failed audit row")
+    assert await store.contact(tenant.id, OWNER) is None or not (
+        await store.contact(tenant.id, OWNER)
+    ).facts

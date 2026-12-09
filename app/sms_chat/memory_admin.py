@@ -352,6 +352,15 @@ class PostgresMemoryAdminStore:
                 ),
             )
 
+    async def purge_log(self, tenant_id: str, subject: str) -> int:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM sms_memory_changes WHERE tenant=%s AND subject=%s RETURNING change_id",
+                (tenant_id, subject),
+            )
+            rows = await cursor.fetchall()
+        return len(rows)
+
     async def changelog(self, tenant_id: str, limit: int = 50) -> list[ChangeRecord]:
         if not 1 <= limit <= MAX_LOG_ROWS:
             raise ValidationFailure(f"Log limit must be 1-{MAX_LOG_ROWS}.")
@@ -601,8 +610,7 @@ class MemoryAdminService:
             raise ValidationFailure("That message was not found for this shop.")
 
         async def restore() -> None:
-            if previous:
-                await self.memory.edit_event_text(tenant_id, event_id, previous)
+            await self.memory.edit_event_text(tenant_id, event_id, previous)
 
         await self._record_or_restore(
             _change(tenant_id, "thread", phone, event_id, "set", previous, text, actor, note),
@@ -634,7 +642,17 @@ class MemoryAdminService:
             )
 
         await self._record_or_restore(
-            _change(tenant_id, "thread", phone, event_id, "delete", "message", "", actor, note),
+            _change(
+                tenant_id,
+                "thread",
+                phone,
+                event_id,
+                "delete",
+                str(event.payload.get("text", "")),
+                "",
+                actor,
+                note,
+            ),
             restore,
         )
 
@@ -660,7 +678,7 @@ class MemoryAdminService:
                 "",
                 "agent_paused",
                 "set",
-                "" if paused else "paused",
+                "paused" if was_paused else "replying",
                 "paused" if paused else "replying",
                 actor,
                 note,
@@ -684,38 +702,47 @@ class MemoryAdminService:
             for field in list(contact.facts):
                 await self.memory.delete_fact(tenant_id, phone, field)
                 removed["facts"] += 1
-        for event in await self.memory.timeline(tenant_id, phone, limit=500):
-            if await self.memory.delete_event(tenant_id, event.event_id):
-                removed["messages"] += 1
+        for _ in range(50):  # page through the whole thread, not just the first 500
+            events = await self.memory.timeline(tenant_id, phone, limit=500)
+            if not events:
+                break
+            deleted = 0
+            for event in events:
+                if await self.memory.delete_event(tenant_id, event.event_id):
+                    deleted += 1
+            removed["messages"] += deleted
+            if deleted == 0:  # nothing removed this pass: stop rather than spin
+                break
         if self.consent is not None:
             await self.consent.purge(tenant_id, phone)
             removed["consent"] = 1
         removed["log"] = await self.admin.purge_log(tenant_id, phone)
-        await self.admin.record(
-            _change(
-                tenant_id,
-                "contact",
-                phone,
-                "purge",
-                "delete",
-                f"facts {removed['facts']}, messages {removed['messages']}, "
-                f"consent records {removed['consent']}",
-                "",
-                actor,
-                note,
+        try:
+            await self.admin.record(
+                _change(
+                    tenant_id,
+                    "contact",
+                    phone,
+                    "purge",
+                    "delete",
+                    f"facts {removed['facts']}, messages {removed['messages']}, "
+                    f"consent records {removed['consent']}",
+                    "",
+                    actor,
+                    note,
+                )
             )
-        )
+        except Exception:
+            # The deletion is irreversible and has already happened. Reporting a
+            # plain failure would invite the operator to retry a purge that did work.
+            logger.error("Purge of a contact finished but its audit row failed")
+            raise MemoryAdminError(
+                "The contact was deleted, but the audit row could not be written. "
+                "The deletion stands; tell the owner."
+            ) from None
         return removed
 
     # -- log ----------------------------------------------------------------
     async def changelog(self, tenant_id: str, limit: int = 50) -> list[ChangeRecord]:
         return await self.admin.changelog(tenant_id, limit=limit)
 
-    async def purge_log(self, tenant_id: str, subject: str) -> int:
-        async with await self._connection() as conn:
-            cursor = await conn.execute(
-                "DELETE FROM sms_memory_changes WHERE tenant=%s AND subject=%s RETURNING change_id",
-                (tenant_id, subject),
-            )
-            rows = await cursor.fetchall()
-        return len(rows)
