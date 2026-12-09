@@ -170,12 +170,19 @@ class PostgresConsentStore:
         async with await self._connection() as conn:
             await conn.execute(SCHEMA)
 
-    async def _read(self, conn: Any, tenant_id: str, phone: str) -> ConsentRecord | None:
-        cursor = await conn.execute(
+    async def _read(
+        self, conn: Any, tenant_id: str, phone: str, *, for_update: bool = False
+    ) -> ConsentRecord | None:
+        # A writer must lock the row before rebuilding the history, otherwise
+        # two events arriving at once (a STOP and a START, or the same STOP
+        # twice) both read the old history and the second one erases the first.
+        sql = (
             "SELECT tenant,phone,opt_in_source,opt_in_wording,opt_in_at,opted_out,history,"
-            "updated_at FROM sms_consent WHERE tenant=%s AND phone=%s",
-            (tenant_id, phone),
+            "updated_at FROM sms_consent WHERE tenant=%s AND phone=%s"
         )
+        if for_update:
+            sql += " FOR UPDATE"
+        cursor = await conn.execute(sql, (tenant_id, phone))
         row = await cursor.fetchone()
         if row is None:
             return None
@@ -199,7 +206,7 @@ class PostgresConsentStore:
                     "INSERT INTO sms_consent (tenant,phone) VALUES (%s,%s) ON CONFLICT DO NOTHING",
                     (tenant_id, phone),
                 )
-                current = await self._read(conn, tenant_id, phone)
+                current = await self._read(conn, tenant_id, phone, for_update=True)
                 record = (current or ConsentRecord(tenant_id=tenant_id, phone=phone)).add(
                     event, note=note
                 )
@@ -219,9 +226,9 @@ class PostgresConsentStore:
                     "INSERT INTO sms_consent (tenant,phone) VALUES (%s,%s) ON CONFLICT DO NOTHING",
                     (tenant_id, phone),
                 )
-                current = await self._read(conn, tenant_id, phone) or ConsentRecord(
-                    tenant_id=tenant_id, phone=phone
-                )
+                current = await self._read(
+                    conn, tenant_id, phone, for_update=True
+                ) or ConsentRecord(tenant_id=tenant_id, phone=phone)
                 history = list(current.history)
                 history.append(
                     {

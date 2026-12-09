@@ -125,3 +125,41 @@ def test_a_duplicate_that_cannot_be_read_back_still_raises():
                 external_id="msg-1",
             )
         )
+
+
+def consent_row(history):
+    now = datetime.now(UTC)
+    return ("shop-a", "+15550000001", "web form", "wording", now, False, history, now)
+
+
+def test_consent_writes_lock_the_row_before_rebuilding_the_history():
+    """Two events at once must not erase each other from the ledger."""
+    from app.sms_chat.consent import PostgresConsentStore
+
+    first = FakeConnection([None, consent_row([]), None])
+    store = PostgresConsentStore("postgresql://example/db", connect=_connector(first))
+
+    record = asyncio.run(store.record("shop-a", "+15550000001", "stop"))
+
+    assert record.opted_out is True
+    selects = [sql for sql in first.executed if sql.startswith("SELECT")]
+    assert selects and selects[0].endswith("FOR UPDATE")
+
+
+def test_consent_opt_in_locks_the_row_too():
+    from app.sms_chat.consent import PostgresConsentStore
+
+    first = FakeConnection([None, consent_row([]), None, consent_row([{"event": "opt_in"}])])
+    store = PostgresConsentStore("postgresql://example/db", connect=_connector(first))
+
+    asyncio.run(store.record_opt_in("shop-a", "+15550000001", source="web", wording="text"))
+
+    selects = [sql for sql in first.executed if sql.startswith("SELECT")]
+    assert selects and selects[0].endswith("FOR UPDATE")
+
+
+def _connector(connection):
+    async def connect(*args, **kwargs):
+        return connection
+
+    return connect
