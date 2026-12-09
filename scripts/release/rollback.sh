@@ -12,7 +12,7 @@ APP="${APP:-servicering-hvac3}"
 GROUP="${GROUP:-servicering-rg}"
 REGISTRY="${REGISTRY:-serviceringacr.azurecr.io}"
 IMAGE="${REGISTRY}/servicering-hvac"
-LAST_GOOD="${LAST_GOOD:-1e8f24a}"   # verified live and healthy on 8 Dec 2026
+LAST_GOOD="${LAST_GOOD:-b1f8cab}"   # previous release, verified live and healthy 10 Dec 2026
 TARGET="${1:-$LAST_GOOD}"
 HEALTH_URL="${HEALTH_URL:-https://servicering-hvac3.gentlebeach-c40c14f7.koreacentral.azurecontainerapps.io/health}"
 

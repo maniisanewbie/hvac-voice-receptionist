@@ -130,6 +130,13 @@ def _outbound_event_id(event_id: str) -> str:
     return "out:" + hashlib.sha256(event_id.encode()).hexdigest()[:32]
 
 
+def _reported(no_reply_status: str, reply: str, delivered: str) -> str:
+    """Say what actually happened to the reply, not what was attempted."""
+    if not reply:
+        return no_reply_status
+    return "replied" if delivered == "accepted" else delivered
+
+
 class SmsChatAgent:
     def __init__(
         self,
@@ -245,18 +252,23 @@ class SmsChatAgent:
             await self.store.set_opted_out(tenant.id, phone, True)
             await self._consent(tenant.id, phone, "stop")
             reply = "" if already else STOP_REPLY
+            delivered = ""
             if reply:
-                await self._deliver(tenant, phone, reply, event_id)
+                delivered = await self._deliver(tenant, phone, reply, event_id)
             return ChatResult(
                 reply=reply,
-                status="replied" if reply else "opted_out",
+                status=_reported("opted_out", reply, delivered),
                 opted_out=True,
             )
         if keyword in START_WORDS:
             await self.store.set_opted_out(tenant.id, phone, False)
             await self._consent(tenant.id, phone, "start")
-            await self._deliver(tenant, phone, START_REPLY, event_id)
-            return ChatResult(reply=START_REPLY, status="replied", opted_out=False)
+            delivered = await self._deliver(tenant, phone, START_REPLY, event_id)
+            return ChatResult(
+                reply=START_REPLY,
+                status=_reported("ignored", START_REPLY, delivered),
+                opted_out=False,
+            )
 
         contact = await self.store.contact(tenant.id, phone)
         if contact is not None and contact.opted_out:

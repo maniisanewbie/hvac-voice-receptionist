@@ -1,5 +1,22 @@
 # ServiceRing demo runbook (Mike demo, Sat Dec 5 ~4 AM IST)
 
+> **Historical.** Written for the Dec 5 demo. Sections A-C describe that day and
+> some of it is now out of date (the trial window ended Dec 6; the old
+> `--remove-env-vars` rollback is superseded). For how the app runs today, read
+> "Current state" first and treat the rest as a record.
+
+## Current state (as of Dec 10)
+- Live app: `servicering-hvac3`, resource group `servicering-rg`, koreacentral.
+- Image tag is the commit id (`servicering-hvac:<sha7>`), never `latest`. Deploy is
+  image-only: `az containerapp update -n servicering-hvac3 -g servicering-rg --image ...`
+  Do not edit env vars in the portal Containers blade; it blanks secret values.
+- Rollback: `scripts/release/rollback.sh` (one command, walks the tag ladder and
+  health-checks). `LAST_GOOD` in that script is the last tag known healthy.
+- SMS reply path ships OFF: `SMS_CHAT_AUTO_REPLY` unset (defaults off) and
+  `SMS_CHAT_DRY_RUN` unset (defaults on, so nothing is texted).
+- Health: `GET /health` returns 200; check it after every deploy.
+- Chat transcript dry run, no network, $0: `python -m app.sms_chat.dryrun --demo`
+
 ## Numbers
 - +1 (888) 676-3285 = client line (real receptionist intake, cedar voice, gpt-live-1.1)
 - +1 (317) 558-7752 = demo line (River City casual AI persona)
@@ -23,8 +40,13 @@
 - New calls after the cap/window hear: "Thanks for calling. This line's trial period has ended."
 - To extend or end a trial: edit the trial block (started_at/ends_at/max_minutes), push to main, redeploy.
 
-## C. Rollback (returns to pre-Dec-4 state)
-az containerapp update -n servicering-hvac3 -g servicering-rg \
-  --image serviceringacr.azurecr.io/servicering-hvac:785a218 \
-  --remove-env-vars REALTIME_VOICE_MODEL
-(Code default model is gpt-live-1; :785a218 = last pre-merge image.)
+## C. Rollback
+Use the script, not a hand-typed command:
+```
+scripts/release/rollback.sh            # rolls back one step on the ladder
+scripts/release/rollback.sh <sha7>     # rolls back to a specific image tag
+```
+It updates the image only, then polls `/health`. The old hand-typed variant
+(`--remove-env-vars REALTIME_VOICE_MODEL` alongside `--image`) is retired: env
+edits on a live container app are how secret values get blanked by accident.
+:785a218 remains the last pre-Dec-4 image if you ever need it by name.

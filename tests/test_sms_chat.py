@@ -1553,3 +1553,26 @@ def test_the_same_phone_in_two_shops_stays_separate_through_the_admin():
     asyncio.run(service.edit_contact_fact("shop-b", OWNER, "name", "Lee"))
     assert asyncio.run(store.contact(tenant.id, OWNER)).facts["name"] == "Dana"
     assert asyncio.run(store.contact("shop-b", OWNER)).facts["name"] == "Lee"
+
+
+async def test_the_reported_status_is_what_happened_not_what_was_attempted():
+    """A dry run or a failed send must never be reported as a reply sent."""
+    agent, _store, _admin, _admin_store = make_agent()
+    tenant = shop()
+    stopped = await send(agent, tenant, "STOP", event_id="status-1")
+    assert stopped.status == "dry_run"
+    started = await send(agent, tenant, "START", event_id="status-2")
+    assert started.status == "dry_run"
+
+    async def failing_send(tenant, phone, reply, key):
+        return "failed"
+
+    store = InMemoryContactMemoryStore()
+    live = SmsChatAgent(
+        settings(sms_chat_auto_reply=True, sms_chat_dry_run=False),
+        store,
+        model=OfflineChatModel(),
+        send=failing_send,
+    )
+    failed = await send(live, tenant, "STOP", event_id="status-3")
+    assert failed.status == "failed"
