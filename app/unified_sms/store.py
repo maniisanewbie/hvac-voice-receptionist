@@ -705,56 +705,80 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         source: str,
         external_id: str | None = None,
     ) -> tuple[StaffRequest, str]:
-        async with await self._connection() as conn:
-            async with conn.transaction():
-                if external_id:
+        try:
+            async with await self._connection() as conn:
+                async with conn.transaction():
+                    if external_id:
+                        cursor = await conn.execute(
+                            "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
+                            "external_id,created_at,updated_at FROM unified_requests "
+                            "WHERE tenant=%s AND source=%s AND external_id=%s",
+                            (tenant_id, source, external_id),
+                        )
+                        row = await cursor.fetchone()
+                        if row:
+                            return _request_from_row(row), "duplicate"
                     cursor = await conn.execute(
                         "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
                         "external_id,created_at,updated_at FROM unified_requests "
-                        "WHERE tenant=%s AND source=%s AND external_id=%s",
-                        (tenant_id, source, external_id),
+                        "WHERE tenant=%s AND phone=%s AND status='pending_staff_review' "
+                        "ORDER BY created_at LIMIT 1 FOR UPDATE",
+                        (tenant_id, phone),
                     )
                     row = await cursor.fetchone()
                     if row:
-                        return _request_from_row(row), "duplicate"
-                cursor = await conn.execute(
-                    "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                    "external_id,created_at,updated_at FROM unified_requests "
-                    "WHERE tenant=%s AND phone=%s AND status='pending_staff_review' "
-                    "ORDER BY created_at LIMIT 1 FOR UPDATE",
-                    (tenant_id, phone),
-                )
-                row = await cursor.fetchone()
-                if row:
-                    request = _request_from_row(row)
+                        request = _request_from_row(row)
+                        await conn.execute(
+                            "UPDATE unified_requests SET updated_at=CURRENT_TIMESTAMP "
+                            "WHERE tenant=%s AND request_id=%s",
+                            (tenant_id, request.request_id),
+                        )
+                        return request, "reused"
+                    request_id = uuid4().hex
+                    ref = _request_ref()
                     await conn.execute(
-                        "UPDATE unified_requests SET updated_at=CURRENT_TIMESTAMP "
-                        "WHERE tenant=%s AND request_id=%s",
-                        (tenant_id, request.request_id),
+                        "INSERT INTO unified_requests "
+                        "(tenant,request_id,ref,phone,description,urgency,status,"
+                        "source,external_id) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                        (
+                            tenant_id,
+                            request_id,
+                            ref,
+                            phone,
+                            description.strip()[:1000] or "Staff review requested.",
+                            urgency,
+                            "pending_staff_review",
+                            source,
+                            external_id,
+                        ),
                     )
-                    return request, "reused"
-                request_id = uuid4().hex
-                ref = _request_ref()
-                await conn.execute(
-                    "INSERT INTO unified_requests "
-                    "(tenant,request_id,ref,phone,description,urgency,status,source,external_id) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                    (
-                        tenant_id,
-                        request_id,
-                        ref,
-                        phone,
-                        description.strip()[:1000] or "Staff review requested.",
-                        urgency,
-                        "pending_staff_review",
-                        source,
-                        external_id,
-                    ),
-                )
+        except psycopg.errors.UniqueViolation:
+            # The same inbound message can arrive twice at once; the second
+            # insert loses the race against the unique constraint. Answer with
+            # the row the winner wrote instead of failing the webhook.
+            if not external_id:
+                raise
+            existing = await self.request_by_external_id(tenant_id, source, external_id)
+            if existing is None:
+                raise
+            return existing, "duplicate"
         request = await self._request(tenant_id, request_id)
         if request is None:
             raise RuntimeError("Unified request missing after insert")
         return request, "created"
+
+    async def request_by_external_id(
+        self, tenant_id: str, source: str, external_id: str
+    ) -> StaffRequest | None:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,created_at,updated_at FROM unified_requests "
+                "WHERE tenant=%s AND source=%s AND external_id=%s",
+                (tenant_id, source, external_id),
+            )
+            row = await cursor.fetchone()
+        return _request_from_row(row) if row else None
 
     async def _request(self, tenant_id: str, request_id: str) -> StaffRequest | None:
         async with await self._connection() as conn:
