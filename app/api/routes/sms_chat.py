@@ -153,10 +153,17 @@ async def sms_chat_webhook(request: Request) -> JSONResponse:
     if not stored:
         # A retry means our first answer never landed. The row is already stored, so
         # returning "duplicate" would leave the customer in permanent silence. If no
-        # reply was ever recorded for this text, answer it now.
+        # reply was ever recorded for this text, answer it now, and answer again when
+        # the recorded reply says its send failed: nothing reached the customer, so a
+        # second attempt cannot text them twice.
         answered = await store.event_by_id(tenant.id, _outbound_event_id(event_id))
-        if answered is None:
-            logger.info("SMS chat retry: answering a text that was stored but never answered")
+        send_failed = answered is not None and str(answered.payload.get("status") or "") == "failed"
+        if answered is None or send_failed:
+            logger.info(
+                "SMS chat retry: the earlier answer failed to send; answering again"
+                if send_failed
+                else "SMS chat retry: answering a text that was stored but never answered"
+            )
             task = asyncio.create_task(_answer(request.app, tenant, phone, text.strip(), event_id))
             _TASKS.add(task)
             task.add_done_callback(_TASKS.discard)

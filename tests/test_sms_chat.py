@@ -715,7 +715,7 @@ def test_offline_dryrun_runs_without_network(capsys):
 # -- signed webhook ---------------------------------------------------------
 
 
-def make_webhook_client():
+def make_webhook_client(*, send=None, auto_reply=False):
     import base64
     import json as jsonlib
     import time as time_module
@@ -735,11 +735,19 @@ def make_webhook_client():
     public_b64 = base64.b64encode(public).decode()
     store = InMemoryContactMemoryStore()
     consent = InMemoryConsentStore()
-    agent = SmsChatAgent(settings(), store, model=OfflineChatModel(), consent=consent)
+    agent = SmsChatAgent(
+        settings(sms_chat_auto_reply=auto_reply),
+        store,
+        model=OfflineChatModel(),
+        consent=consent,
+        send=send,
+    )
     tenant = shop()
     app = FastAPI()
     app.state.settings = settings(
-        sms_chat_enabled=True, unified_sms_public_key=public_b64, sms_chat_auto_reply=False
+        sms_chat_enabled=True,
+        unified_sms_public_key=public_b64,
+        sms_chat_auto_reply=auto_reply,
     )
     app.state.tenants = InMemoryTenantRegistry([tenant])
     app.state.unified_sms_store = store
@@ -2011,3 +2019,73 @@ def test_the_consent_ledger_shows_who_changed_it_and_why():
     assert "admin mani: client asked to come back by phone" in body
     assert "Reply STOP to opt out" in body
     assert "&middot; stop" in body and "&middot; start" in body
+
+
+def test_a_retry_answers_again_when_the_earlier_send_failed():
+    """A reply whose send failed is not an answer: a retry must try again."""
+    from app.sms_chat.agent import _outbound_event_id
+
+    _agent, store, _admin, _admin_store = make_agent()
+    tenant = shop()
+    attempts = {"n": 0}
+    sent: list[str] = []
+
+    async def flaky_send(tenant, phone, reply, key):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("provider down")
+        sent.append(reply)
+        return "accepted"
+
+    agent = SmsChatAgent(
+        settings(sms_chat_auto_reply=True, sms_chat_dry_run=False),
+        store,
+        model=OfflineChatModel(),
+        send=flaky_send,
+    )
+
+    async def build():
+        await agent.handle(tenant, sender=OWNER, text="are you open?", event_id="e-fail")
+        await agent.process(tenant, sender=OWNER, text="are you open?", event_id="e-fail")
+        return await store.event_by_id(tenant.id, _outbound_event_id("e-fail"))
+
+    event = asyncio.run(build())
+    assert attempts["n"] == 2 and sent, "the second attempt must actually send"
+    assert event.payload["status"] == "accepted"
+
+
+def test_the_webhook_retries_after_a_failed_send_and_not_after_a_good_one():
+    from app.sms_chat.agent import _outbound_event_id
+
+    client, store, tenant, signed = make_webhook_client()
+    request = signed(inbound_event("wh-decide", text="are you open?"))
+    payload = {
+        "direction": "inbound",
+        "from": OWNER,
+        "to": "+18885550100",
+        "text": "are you open?",
+    }
+
+    async def seed(status: str):
+        await store.add_event(tenant.id, OWNER, "wh-decide", "message", "sms", payload)
+        await store.add_event(
+            tenant.id,
+            OWNER,
+            _outbound_event_id("wh-decide"),
+            "message",
+            "sms",
+            {"direction": "outbound", "to": OWNER, "text": "yes we are", "status": status},
+        )
+
+    asyncio.run(seed("failed"))
+    retried = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert retried.json().get("retried") is True
+
+    asyncio.run(store.delete_event(tenant.id, _outbound_event_id("wh-decide")))
+    asyncio.run(seed("accepted"))
+    duplicate = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert duplicate.json().get("duplicate") is True

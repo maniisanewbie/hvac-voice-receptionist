@@ -71,6 +71,16 @@ class AdminMemoryOpsMixin:
         async with self._lock:
             return self._events.pop((tenant_id, event_id), None) is not None
 
+    async def set_event_status(self, tenant_id: str, event_id: str, status: str) -> bool:
+        async with self._lock:
+            event = self._events.get((tenant_id, event_id))
+            if event is None:
+                return False
+            payload = dict(event.payload)
+            payload["status"] = status
+            self._events[(tenant_id, event_id)] = event.model_copy(update={"payload": payload})
+            return True
+
     async def apply_receipt(self, tenant_id: str, provider_id: str, status: str) -> bool:
         async with self._lock:
             for key, event in self._events.items():
@@ -146,6 +156,15 @@ class PostgresAdminMemoryOpsMixin:
                 "UPDATE unified_events SET payload = payload || %s "
                 "WHERE tenant=%s AND event_id=%s RETURNING event_id",
                 (Jsonb({"text": text, "admin_edited": True}), tenant_id, event_id),
+            )
+            return await cursor.fetchone() is not None
+
+    async def set_event_status(self, tenant_id: str, event_id: str, status: str) -> bool:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "UPDATE unified_events SET payload = payload || %s "
+                "WHERE tenant=%s AND event_id=%s RETURNING event_id",
+                (Jsonb({"status": status}), tenant_id, event_id),
             )
             return await cursor.fetchone() is not None
 

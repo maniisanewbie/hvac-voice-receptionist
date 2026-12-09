@@ -105,7 +105,7 @@ async def run(lines: list[str], *, sender: str = SENDER) -> int:
         print(f"  memory: facts={facts} opted_out={opted_out} ledger={last}")
         if result.reply:
             replies += 1
-    print(f"\n{replies} replies, 0 network calls, $0.00")
+    print(f"\n{replies} replies composed, none sent, 0 network calls, $0.00")
     return 0
 
 

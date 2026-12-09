@@ -394,4 +394,14 @@ class SmsChatAgent:
                 "provider_id": provider_id,
             },
         )
+        # A second attempt reuses the same outbound row, so add_event reports a
+        # duplicate and leaves the old status in place. Record what this attempt
+        # actually did, or the page keeps showing "failed" for a reply that went
+        # out.
+        setter = getattr(self.store, "set_event_status", None)
+        if setter is not None:
+            try:
+                await setter(tenant.id, _outbound_event_id(event_id), status)
+            except Exception as exc:  # the reply matters more than the label
+                logger.warning("Outbound status update failed (%s)", type(exc).__name__)
         return status
