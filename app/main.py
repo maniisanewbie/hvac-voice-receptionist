@@ -13,6 +13,7 @@ from app.agent.agent import check_reasoning_model, create_agent
 from app.api.routes import voice_gate
 from app.api.routes.admin import router as admin_router
 from app.api.routes.admin_context import router as admin_context_router
+from app.api.routes.sms_chat import router as sms_chat_router
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
@@ -234,6 +235,7 @@ async def _build_sms_chat(app, settings, unified_store) -> None:
         MemoryAdminService,
         PostgresMemoryAdminStore,
     )
+    from app.sms_chat.consent import InMemoryConsentStore, PostgresConsentStore
     from app.sms_chat.model import OfflineChatModel
 
     dsn = (
@@ -245,7 +247,10 @@ async def _build_sms_chat(app, settings, unified_store) -> None:
     admin_store = PostgresMemoryAdminStore(dsn) if durable else InMemoryMemoryAdminStore()
     async with asyncio.timeout(settings.call_state_timeout_seconds):
         await admin_store.initialize()
-    service = MemoryAdminService(unified_store, admin_store)
+    consent_store = PostgresConsentStore(dsn) if durable else InMemoryConsentStore()
+    async with asyncio.timeout(settings.call_state_timeout_seconds):
+        await consent_store.initialize()
+    service = MemoryAdminService(unified_store, admin_store, consent_store)
     model = OfflineChatModel()
     if settings.sms_chat_enabled and settings.realtime_voice_api_key is not None:
         from openai import AsyncOpenAI
@@ -261,8 +266,9 @@ async def _build_sms_chat(app, settings, unified_store) -> None:
             client, settings.sms_chat_model or settings.openai_reasoning_model
         )
     app.state.sms_chat_admin = service
+    app.state.sms_chat_consent = consent_store
     app.state.sms_chat_agent = SmsChatAgent(
-        settings, unified_store, model=model, memory_admin=service
+        settings, unified_store, model=model, memory_admin=service, consent=consent_store
     )
 
 
@@ -300,6 +306,7 @@ def create_app() -> FastAPI:
     app.include_router(dashboard_router)
     app.include_router(admin_router)
     app.include_router(admin_context_router)
+    app.include_router(sms_chat_router)
     app.include_router(clients_router)
     # Optional token gate for the browser voice channel; the login routes
     # 404 unless BROWSER_CHANNEL_TOKEN is set.

@@ -54,7 +54,12 @@ def demo_tenant() -> Tenant:
             "service_area": "Round Rock and north Austin",
             "services": ["AC repair", "furnace repair"],
         },
-        owner_sms={"enabled": True, "number": "+18885550100", "owner_number": SENDER},
+        owner_sms={
+            "enabled": True,
+            "number": "+18885550100",
+            "owner_number": SENDER,
+            "messaging_profile_id": "dryrun-profile",
+        },
     )
 
 

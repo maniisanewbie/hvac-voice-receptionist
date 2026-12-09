@@ -119,6 +119,8 @@ class MemoryAdminStore(Protocol):
 
     async def changelog(self, tenant_id: str, limit: int = 50) -> list[ChangeRecord]: ...
 
+    async def purge_log(self, tenant_id: str, subject: str) -> int: ...
+
 
 def _change(
     tenant_id: str,
@@ -195,9 +197,7 @@ class InMemoryMemoryAdminStore:
             self._fields[tenant_id] = fields
             self._versions[tenant_id] = current_version + 1
             self._updated[tenant_id] = utc_now()
-            change = _change(
-                tenant_id, "shop", "", field, action, old_value, value, actor, note
-            )
+            change = _change(tenant_id, "shop", "", field, action, old_value, value, actor, note)
             if self.fail_log:
                 raise MemoryAdminError("Change log unavailable; the edit was not saved.")
             self._log.setdefault(tenant_id, []).append(change)
@@ -220,6 +220,14 @@ class InMemoryMemoryAdminStore:
         async with self._lock:
             rows = list(self._log.get(tenant_id, []))
         return list(reversed(rows))[:limit]
+
+    async def purge_log(self, tenant_id: str, subject: str) -> int:
+        async with self._lock:
+            rows = self._log.get(tenant_id, [])
+            keep = [row for row in rows if row.subject != subject]
+            removed = len(rows) - len(keep)
+            self._log[tenant_id] = keep
+            return removed
 
 
 class PostgresMemoryAdminStore:
@@ -367,9 +375,10 @@ class PostgresMemoryAdminStore:
 class MemoryAdminService:
     """The only writer the admin page uses. Rolls back when a log write fails."""
 
-    def __init__(self, memory: Any, admin: MemoryAdminStore) -> None:
+    def __init__(self, memory: Any, admin: MemoryAdminStore, consent: Any = None) -> None:
         self.memory = memory
         self.admin = admin
+        self.consent = consent
 
     # -- shop ---------------------------------------------------------------
     async def shop_memory(self, tenant_id: str) -> ShopMemory:
@@ -428,7 +437,7 @@ class MemoryAdminService:
         field = validate_field(field)
         value = validate_value(value)
         contact = await self.memory.contact(tenant_id, phone)
-        old_value = (contact.facts.get(field, "") if contact else "")
+        old_value = contact.facts.get(field, "") if contact else ""
         await self.memory.update_facts(tenant_id, phone, {field: value})
         change = _change(tenant_id, "contact", phone, field, "set", old_value, value, actor, note)
         try:
@@ -570,6 +579,53 @@ class MemoryAdminService:
             )
         )
 
+    # -- purge ---------------------------------------------------------------
+    async def purge_contact(
+        self,
+        tenant_id: str,
+        phone: str,
+        *,
+        actor: str = "admin",
+        note: str = "",
+    ) -> dict[str, int]:
+        """Delete a sender everywhere: facts, thread, consent row, change log."""
+        contact = await self.memory.contact(tenant_id, phone)
+        removed = {"facts": 0, "messages": 0, "consent": 0, "log": 0}
+        if contact is not None:
+            for field in list(contact.facts):
+                await self.memory.delete_fact(tenant_id, phone, field)
+                removed["facts"] += 1
+        for event in await self.memory.timeline(tenant_id, phone, limit=500):
+            if await self.memory.delete_event(tenant_id, event.event_id):
+                removed["messages"] += 1
+        if self.consent is not None:
+            await self.consent.purge(tenant_id, phone)
+            removed["consent"] = 1
+        removed["log"] = await self.admin.purge_log(tenant_id, phone)
+        await self.admin.record(
+            _change(
+                tenant_id,
+                "contact",
+                phone,
+                "purge",
+                "delete",
+                f"facts {removed['facts']}, messages {removed['messages']}",
+                "",
+                actor,
+                note,
+            )
+        )
+        return removed
+
     # -- log ----------------------------------------------------------------
     async def changelog(self, tenant_id: str, limit: int = 50) -> list[ChangeRecord]:
         return await self.admin.changelog(tenant_id, limit=limit)
+
+    async def purge_log(self, tenant_id: str, subject: str) -> int:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM sms_memory_changes WHERE tenant=%s AND subject=%s RETURNING change_id",
+                (tenant_id, subject),
+            )
+            rows = await cursor.fetchall()
+        return len(rows)

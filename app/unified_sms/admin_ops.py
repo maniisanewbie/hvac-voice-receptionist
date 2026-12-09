@@ -51,9 +51,7 @@ class AdminMemoryOpsMixin:
         async with self._lock:
             for key, request in self._requests.items():
                 if request.tenant_id == tenant_id and request.ref.casefold() == wanted:
-                    updated = request.model_copy(
-                        update={"status": HIDDEN, "updated_at": utc_now()}
-                    )
+                    updated = request.model_copy(update={"status": HIDDEN, "updated_at": utc_now()})
                     self._requests[key] = updated
                     return updated
         return None
@@ -72,6 +70,20 @@ class AdminMemoryOpsMixin:
     async def delete_event(self, tenant_id: str, event_id: str) -> bool:
         async with self._lock:
             return self._events.pop((tenant_id, event_id), None) is not None
+
+    async def apply_receipt(self, tenant_id: str, provider_id: str, status: str) -> bool:
+        async with self._lock:
+            for key, event in self._events.items():
+                if key[0] != tenant_id:
+                    continue
+                if event.payload.get("provider_id") != provider_id:
+                    continue
+                payload = dict(event.payload)
+                payload["status"] = status
+                payload["receipt_at"] = utc_now().isoformat()
+                self._events[key] = event.model_copy(update={"payload": payload})
+                return True
+        return False
 
 
 class PostgresAdminMemoryOpsMixin:
@@ -142,5 +154,18 @@ class PostgresAdminMemoryOpsMixin:
             cursor = await conn.execute(
                 "DELETE FROM unified_events WHERE tenant=%s AND event_id=%s RETURNING event_id",
                 (tenant_id, event_id),
+            )
+            return await cursor.fetchone() is not None
+
+    async def apply_receipt(self, tenant_id: str, provider_id: str, status: str) -> bool:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "UPDATE unified_events SET payload = payload || %s "
+                "WHERE tenant=%s AND payload->>'provider_id'=%s RETURNING event_id",
+                (
+                    Jsonb({"status": status, "receipt_at": utc_now().isoformat()}),
+                    tenant_id,
+                    provider_id,
+                ),
             )
             return await cursor.fetchone() is not None

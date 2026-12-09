@@ -13,7 +13,6 @@ typed confirmation for every delete.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 import logging
@@ -51,8 +50,33 @@ def _e(value: Any) -> str:
     return escape("" if value is None else str(value), quote=True)
 
 
-def _csrf(token: str) -> str:
-    return hmac.new(token.encode(), b"admin-context-csrf", hashlib.sha256).hexdigest()[:24]
+FORM_TTL_SECONDS = 1800
+
+
+def _csrf(token: str, ts: int | None = None) -> str:
+    """Form token = timestamp plus an HMAC of that timestamp under the session.
+
+    Binding the timestamp makes a form both CSRF-proof and stale-proof: an old
+    tab cannot overwrite a newer edit.
+    """
+    stamp = int(time.time()) if ts is None else int(ts)
+    mac = hmac.new(
+        token.encode(), f"admin-context-csrf|{stamp}".encode(), hashlib.sha256
+    ).hexdigest()[:24]
+    return f"{stamp}.{mac}"
+
+
+def _csrf_ok(token: str, supplied: str, *, now: float | None = None) -> bool:
+    try:
+        stamp_text, mac = supplied.split(".", 1)
+        stamp = int(stamp_text)
+    except (AttributeError, ValueError):
+        return False
+    current = time.time() if now is None else now
+    if abs(current - stamp) > FORM_TTL_SECONDS:
+        return False
+    expected = _csrf(token, stamp).split(".", 1)[1]
+    return hmac.compare_digest(mac, expected)
 
 
 def _rate_ok(key: str, limit: int) -> bool:
@@ -84,6 +108,7 @@ def _session(request: Request) -> tuple[str, str]:
     if expected is None:
         raise HTTPException(status_code=404)
     if not _is_authenticated(request, expected):
+        logger.warning("memory admin refused: no valid session cookie")
         raise HTTPException(status_code=403)
     token = request.cookies.get(COOKIE_NAME) or ""
     if not token:
@@ -91,6 +116,7 @@ def _session(request: Request) -> tuple[str, str]:
         if authorization.lower().startswith("bearer "):
             token = authorization[7:].strip()
     if not hmac.compare_digest(token, expected):
+        logger.warning("memory admin refused: token mismatch")
         raise HTTPException(status_code=403)
     return token, _csrf(token)
 
@@ -146,6 +172,17 @@ button.danger { border-color:#7a2b2b; color:#ffb4b4; }
 .grow { flex:1 1 14rem; }
 code { background:#0b0f14; padding:.05rem .25rem; border-radius:.25rem; }
 summary { cursor:pointer; }
+code { white-space:nowrap; }
+@media (max-width: 520px) {
+  table, tbody, tr, td { display:block; width:100%; box-sizing:border-box; }
+  tr { border-bottom:1px solid #232a33; padding:.4rem 0; }
+  th { display:none; }
+  td { border:0; padding:.15rem 0; }
+  td[data-label]::before { content: attr(data-label) ": "; color:#8b949e; }
+  .row { display:block; }
+  .row > * { width:100%; box-sizing:border-box; margin:.2rem 0; }
+  button { width:100%; }
+}
 """
 
 
@@ -194,8 +231,9 @@ def _contact_section(
         return '<h2>Clients and threads</h2><p class="muted">No contacts stored yet.</p>'
     blocks = []
     for contact in contacts:
-        facts = "".join(
-            f"""<tr><td><code>{_e(field)}</code></td><td>
+        facts = (
+            "".join(
+                f"""<tr><td><code>{_e(field)}</code></td><td>
 <form method="post" action="/admin/context/contact" class="row">
 <input type="hidden" name="csrf" value="{_e(csrf)}">
 <input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
@@ -207,24 +245,29 @@ def _contact_section(
 <input type="text" name="confirm" placeholder="type DELETE" size="12">
 <button class="danger" name="action" value="delete_fact" type="submit">Delete</button>
 </form></td></tr>"""
-            for field in sorted(contact.facts)
-        ) or '<tr><td colspan="2" class="muted">No facts stored.</td></tr>'
-        messages = "".join(
-            f"""<tr><td class="muted">{_e(event.occurred_at)}<br>{_e(event.kind)}</td><td>
+                for field in sorted(contact.facts)
+            )
+            or '<tr><td colspan="2" class="muted">No facts stored.</td></tr>'
+        )
+        messages = (
+            "".join(
+                f"""<tr><td class="muted">{_e(event.occurred_at)}<br>{_e(event.kind)}</td><td>
 <form method="post" action="/admin/context/thread" class="row">
 <input type="hidden" name="csrf" value="{_e(csrf)}">
 <input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
 <input type="hidden" name="phone" value="{_e(contact.phone)}">
 <input type="hidden" name="event_id" value="{_e(event.event_id)}">
 <input class="grow" type="text" name="text"
-  value="{_e(event.payload.get('text', ''))}" maxlength="500">
+  value="{_e(event.payload.get("text", ""))}" maxlength="500">
 <input type="text" name="note" placeholder="reason" maxlength="200">
 <button name="action" value="edit" type="submit">Save</button>
 <input type="text" name="confirm" placeholder="type DELETE" size="12">
 <button class="danger" name="action" value="delete" type="submit">Delete</button>
 </form></td></tr>"""
-            for event in threads.get(contact.phone, [])
-        ) or '<tr><td colspan="2" class="muted">No messages stored.</td></tr>'
+                for event in threads.get(contact.phone, [])
+            )
+            or '<tr><td colspan="2" class="muted">No messages stored.</td></tr>'
+        )
         state = "opted out" if contact.opted_out else "subscribed"
         flip = "subscribe" if contact.opted_out else "optout"
         label = "Mark subscribed" if contact.opted_out else "Mark opted out"
@@ -254,7 +297,39 @@ def _contact_section(
 <table>{messages}</table>
 </details>"""
         )
-    return f'<h2>Clients and threads ({len(contacts)})</h2>{"".join(blocks)}'
+    return f"<h2>Clients and threads ({len(contacts)})</h2>{''.join(blocks)}"
+
+
+def _consent_section(tenant: Tenant, rows: list[Any], csrf: str) -> str:
+    if not rows:
+        return (
+            '<h2>Consent ledger</h2><p class="muted">No consent records yet. '
+            "A record appears the first time a client texts in.</p>"
+        )
+    body = "".join(
+        f'<tr><td data-label="Number">{_e(row.phone)}</td>'
+        f'<td data-label="State">{_e("opted out" if row.opted_out else "subscribed")}</td>'
+        f'<td data-label="Opt-in source">{_e(row.opt_in_source or "not recorded")}</td>'
+        f'<td data-label="Wording shown">{_e(row.opt_in_wording or "")}</td>'
+        f'<td data-label="Opted in">{_e(row.opt_in_at or "")}</td>'
+        f'<td data-label="Events">{_e(len(row.history))}</td>'
+        f'<td><form method="post" action="/admin/context/purge" class="row">'
+        f'<input type="hidden" name="csrf" value="{_e(csrf)}">'
+        f'<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">'
+        f'<input type="hidden" name="phone" value="{_e(row.phone)}">'
+        f'<input type="text" name="note" placeholder="reason" maxlength="200">'
+        f'<input type="text" name="confirm" placeholder="type DELETE" size="12">'
+        f'<button class="danger" name="action" value="purge" type="submit">'
+        f"Delete client</button></form></td></tr>"
+        for row in rows
+    )
+    return (
+        '<h2>Consent ledger</h2><div class="card"><table>'
+        "<tr><th>Number</th><th>State</th><th>Opt-in source</th><th>Wording shown</th>"
+        f"<th>Opted in</th><th>Events</th><th>Delete</th></tr>{body}</table>"
+        '<p class="muted">Kept five years, as the record-keeping rule requires. Deleting a '
+        "client removes facts, thread, consent row and change-log rows together.</p></div>"
+    )
 
 
 def _job_section(tenant: Tenant, requests: list[Any], csrf: str) -> str:
@@ -278,7 +353,7 @@ def _job_section(tenant: Tenant, requests: list[Any], csrf: str) -> str:
         rows = '<tr><td colspan="2" class="muted">No jobs stored.</td></tr>'
     return (
         '<h2>Jobs and orders</h2><div class="card"><table>'
-        f'<tr><th>Ref</th><th>Description</th></tr>{rows}</table>'
+        f"<tr><th>Ref</th><th>Description</th></tr>{rows}</table>"
         '<p class="muted">Hiding keeps the record and takes it out of the AI\'s open jobs. '
         "The change log keeps the reason.</p></div>"
     )
@@ -301,13 +376,16 @@ def _settings_section(tenant: Tenant, paused: bool, csrf: str) -> str:
 
 
 def _log_section(records: list[Any]) -> str:
-    rows = "".join(
-        f"<tr><td class='muted'>{_e(record.created_at)}</td><td>{_e(record.scope)}</td>"
-        f"<td>{_e(record.subject)}</td><td><code>{_e(record.field)}</code></td>"
-        f"<td>{_e(record.action)}</td><td>{_e(record.old_value)} &rarr; "
-        f"{_e(record.new_value)}</td><td>{_e(record.actor)}</td><td>{_e(record.note)}</td></tr>"
-        for record in records
-    ) or '<tr><td colspan="8" class="muted">No changes logged yet.</td></tr>'
+    rows = (
+        "".join(
+            f"<tr><td class='muted'>{_e(record.created_at)}</td><td>{_e(record.scope)}</td>"
+            f"<td>{_e(record.subject)}</td><td><code>{_e(record.field)}</code></td>"
+            f"<td>{_e(record.action)}</td><td>{_e(record.old_value)} &rarr; "
+            f"{_e(record.new_value)}</td><td>{_e(record.actor)}</td><td>{_e(record.note)}</td></tr>"
+            for record in records
+        )
+        or '<tr><td colspan="8" class="muted">No changes logged yet.</td></tr>'
+    )
     return (
         '<h2>Change log</h2><div class="card"><table>'
         "<tr><th>When</th><th>Part</th><th>Subject</th><th>Field</th><th>Action</th>"
@@ -325,6 +403,7 @@ def _page(
     requests: list[Any],
     paused: bool,
     records: list[Any],
+    consent: list[Any],
     csrf: str,
     message: str = "",
     error: str = "",
@@ -356,6 +435,7 @@ def _page(
 <p class="muted">Shop <code>{_e(tenant.id)}</code> &middot; checked {_e(datetime.now(UTC))}</p>
 {_shop_section(memory, csrf, tenant.id)}
 {_contact_section(tenant, contacts, threads, csrf)}
+{_consent_section(tenant, consent, csrf)}
 {_job_section(tenant, requests, csrf)}
 {_settings_section(tenant, paused, csrf)}
 {_log_section(records)}
@@ -382,7 +462,9 @@ async def _render(request: Request, tenant: Tenant, *, message: str = "", error:
     requests = await store.requests(tenant.id, limit=50) if store else []
     paused = await store.is_paused(tenant.id) if store else False
     records = await service.changelog(tenant.id, limit=_LOG_LIMIT)
-    token, csrf = _session(request)
+    consent_store = getattr(request.app.state, "sms_chat_consent", None)
+    consent = await consent_store.list(tenant.id, limit=50) if consent_store else []
+    _token, csrf = _session(request)
     return _page(
         await _tenants(request),
         tenant,
@@ -392,6 +474,7 @@ async def _render(request: Request, tenant: Tenant, *, message: str = "", error:
         requests=requests,
         paused=paused,
         records=records,
+        consent=consent,
         csrf=csrf,
         message=message,
         error=error,
@@ -432,14 +515,15 @@ async def admin_context_log(request: Request) -> JSONResponse:
 
 
 async def _guard(request: Request) -> tuple[dict[str, str], Any]:
-    token, csrf = _session(request)
+    token, _csrf_value = _session(request)
     if not _same_origin(request):
         raise HTTPException(status_code=403, detail="Cross-origin write refused")
     if not _rate_ok(f"write:{_client(request)}", WRITE_LIMIT):
         raise HTTPException(status_code=429, detail="Too many edits; wait a minute")
     form = await _form(request)
     supplied = form.get("csrf", "")
-    if not supplied or not hmac.compare_digest(supplied, csrf):
+    if not supplied or not _csrf_ok(token, supplied):
+        logger.warning("memory admin refused: stale or missing form token")
         raise HTTPException(status_code=403, detail="Stale or missing form token")
     return form, await _service(request)
 
@@ -480,7 +564,11 @@ async def admin_context_shop(request: Request) -> RedirectResponse:
             )
             return f"Deleted shop field {field}."
         await service.edit_shop(
-            tenant.id, field, form.get("value", ""), expected_version=expected, actor=actor,
+            tenant.id,
+            field,
+            form.get("value", ""),
+            expected_version=expected,
+            actor=actor,
             note=note,
         )
         return f"Saved shop field {field}."
@@ -519,9 +607,7 @@ async def admin_context_thread(request: Request) -> RedirectResponse:
         event_id = form.get("event_id", "")
         if form.get("action") == "delete":
             _require_confirm(form)
-            await service.delete_thread_message(
-                tenant.id, phone, event_id, actor=actor, note=note
-            )
+            await service.delete_thread_message(tenant.id, phone, event_id, actor=actor, note=note)
             return "Deleted message from the thread."
         await service.edit_thread_message(
             tenant.id, phone, event_id, form.get("text", ""), actor=actor, note=note
@@ -539,9 +625,7 @@ async def admin_context_job(request: Request) -> RedirectResponse:
             _require_confirm(form)
             await service.hide_job(tenant.id, ref, actor=actor, note=note)
             return f"Job {ref} hidden."
-        await service.edit_job(
-            tenant.id, ref, form.get("description", ""), actor=actor, note=note
-        )
+        await service.edit_job(tenant.id, ref, form.get("description", ""), actor=actor, note=note)
         return f"Job {ref} saved."
 
     return await _handle(request, action)
@@ -555,3 +639,24 @@ async def admin_context_settings(request: Request) -> RedirectResponse:
         return "AI replies paused." if paused else "AI replies resumed."
 
     return await _handle(request, action)
+
+
+@router.post("/admin/context/purge", include_in_schema=False)
+async def admin_context_purge(request: Request) -> RedirectResponse:
+    async def action(tenant, form, service, actor, note):
+        _require_confirm(form)
+        phone = form.get("phone", "")
+        removed = await service.purge_contact(tenant.id, phone, actor=actor, note=note)
+        return (
+            f"Deleted {phone}: {removed['facts']} facts, {removed['messages']} messages, "
+            f"consent row, {removed['log']} log rows."
+        )
+
+    return await _handle(request, action)
+
+
+@router.post("/admin/context/logout", include_in_schema=False)
+async def admin_context_logout() -> RedirectResponse:
+    response = RedirectResponse(url="/admin/context", status_code=303)
+    response.delete_cookie(COOKIE_NAME)
+    return response

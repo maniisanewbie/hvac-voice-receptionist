@@ -45,9 +45,7 @@ class OfflineChatModel:
         text = message.strip().lower()
         shop = context.field("name") or "the shop"
         if re.search(r"\b(hi|hello|hey|good morning|good afternoon)\b", text):
-            return _clean(
-                f"Hi, this is {shop}. Ask me about your jobs, hours or service area."
-            )
+            return _clean(f"Hi, this is {shop}. Ask me about your jobs, hours or service area.")
         if re.search(r"\b(thanks|thank you|cheers)\b", text):
             return "Any time."
         if re.search(r"\b(hours|open|close|closing|opening)\b", text):
@@ -83,8 +81,7 @@ class OfflineChatModel:
             return "I do not have a name on file for this number."
         if re.search(r"\b(book|schedule|appointment|dispatch|send someone)\b", text):
             return (
-                "I can pass this to the shop as a request. Nothing is booked until "
-                "staff confirm."
+                "I can pass this to the shop as a request. Nothing is booked until staff confirm."
             )
         notes = context.field("notes")
         if notes and any(word in text for word in ("note", "remember", "know")):

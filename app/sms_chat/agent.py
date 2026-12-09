@@ -19,14 +19,16 @@ import asyncio
 import hashlib
 import logging
 import re
-from datetime import UTC, datetime
-from typing import Any, Awaitable, Callable, Protocol
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
 
 from app.core.phone import normalize_e164
 from app.reporting.sms_text import sms_text
 from app.sms_chat.context import build_chat_context
 from app.sms_chat.model import MAX_REPLY_CHARS, OfflineChatModel
 from app.sms_chat.models import ChatResult
+from app.sms_chat.send import message_key, send_chat_sms
 from app.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
@@ -49,10 +51,25 @@ STOP_WORDS = frozenset(
 START_WORDS = frozenset({"START", "UNSTOP"})
 STOP_REPLY = "You are opted out of ServiceRing texts for this shop. Reply START to resume."
 START_REPLY = "Texts resumed for this shop. Reply STOP to opt out."
+HELP_REPLY = (
+    "ServiceRing texts for your shop: job updates and answers from the shop. "
+    "Reply STOP to opt out. Msg and data rates may apply."
+)
 FALLBACK_REPLY = (
     "I have your message and saved it to your thread. I cannot answer that from the "
     "shop record, so the shop will confirm."
 )
+
+ESCALATION_RE = re.compile(
+    r"\b(complaint|complain|refund|lawyer|legal|sue|charged twice|overcharged|"
+    r"gas smell|smell gas|carbon monoxide|smoke|burning|sparking|fire|injur)\w*",
+    re.IGNORECASE,
+)
+ESCALATION_REPLY = (
+    "I have passed this to the shop and saved it to your thread. The shop will "
+    "confirm directly. Reply STOP to opt out."
+)
+RATE_LIMIT_PER_HOUR = 12
 
 NAME_RE = re.compile(
     r"\b(?:my name is|name is|this is)\s+([a-z][a-z' -]{0,58}?)"
@@ -111,12 +128,14 @@ class SmsChatAgent:
         model: Any = None,
         send: SendFn | None = None,
         memory_admin: Any = None,
+        consent: Any = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.model = model or OfflineChatModel()
         self.send = send
         self.memory_admin = memory_admin
+        self.consent = consent
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     # -- settings -----------------------------------------------------------
@@ -188,12 +207,33 @@ class SmsChatAgent:
             )
             if not first:
                 return ChatResult(status="duplicate", duplicate=True)
+            return await self._process(tenant, phone, body, event_id)
 
+    async def process(
+        self,
+        tenant: Tenant,
+        *,
+        sender: str,
+        text: str,
+        event_id: str,
+        occurred_at: datetime | None = None,
+    ) -> ChatResult:
+        """Answer an inbound text whose row is already stored (webhook path)."""
+        phone = normalize_e164(sender, allow_missing_plus=True)
+        body = (text or "").strip()
+        if phone is None or not body:
+            return ChatResult(status="ignored")
+        async with self._lock(tenant.id, phone):
+            return await self._process(tenant, phone, body, event_id)
+
+    async def _process(self, tenant: Tenant, phone: str, body: str, event_id: str) -> ChatResult:
+        if True:
             keyword = body.upper()
             if keyword in STOP_WORDS:
                 contact = await self.store.contact(tenant.id, phone)
                 already = bool(contact and contact.opted_out)
                 await self.store.set_opted_out(tenant.id, phone, True)
+                await self._consent(tenant.id, phone, "stop")
                 reply = "" if already else STOP_REPLY
                 if reply:
                     await self._deliver(tenant, phone, reply, event_id)
@@ -204,6 +244,7 @@ class SmsChatAgent:
                 )
             if keyword in START_WORDS:
                 await self.store.set_opted_out(tenant.id, phone, False)
+                await self._consent(tenant.id, phone, "start")
                 await self._deliver(tenant, phone, START_REPLY, event_id)
                 return ChatResult(reply=START_REPLY, status="replied", opted_out=False)
 
@@ -213,7 +254,21 @@ class SmsChatAgent:
             if await self.store.is_paused(tenant.id):
                 return ChatResult(status="ignored")
 
+            if keyword in {"HELP", "INFO"}:
+                await self._consent(tenant.id, phone, "help")
+                await self._deliver(tenant, phone, HELP_REPLY, event_id)
+                return ChatResult(reply=HELP_REPLY, status="dry_run")
+
+            if await self._over_rate_limit(tenant, phone):
+                return ChatResult(status="ignored")
+
             await self._remember(tenant, phone, body)
+            if ESCALATION_RE.search(body):
+                status = await self._deliver(tenant, phone, ESCALATION_REPLY, event_id)
+                return ChatResult(
+                    reply=ESCALATION_REPLY,
+                    status="replied" if status == "accepted" else status,
+                )
             reply = await self._reply(tenant, phone, body)
             status = await self._deliver(tenant, phone, reply, event_id)
             return ChatResult(
@@ -223,6 +278,26 @@ class SmsChatAgent:
             )
 
     # -- steps --------------------------------------------------------------
+    async def _consent(self, tenant_id: str, phone: str, event: str) -> None:
+        if self.consent is None:
+            return
+        try:
+            await self.consent.record(tenant_id, phone, event)
+        except Exception as exc:  # consent bookkeeping must not block the reply
+            logger.warning("Consent ledger write failed (%s)", type(exc).__name__)
+
+    async def _over_rate_limit(self, tenant: Tenant, phone: str) -> bool:
+        events = await self.store.timeline(tenant.id, phone, limit=200)
+        cutoff = datetime.now(UTC) - timedelta(hours=1)
+        recent = [
+            event
+            for event in events
+            if event.kind == "message"
+            and event.payload.get("direction") == "inbound"
+            and event.occurred_at >= cutoff
+        ]
+        return len(recent) > RATE_LIMIT_PER_HOUR
+
     async def _remember(self, tenant: Tenant, phone: str, body: str) -> None:
         await self.store.upsert_contact(tenant.id, phone, "customer")
         facts = extract_facts(body)
@@ -263,13 +338,15 @@ class SmsChatAgent:
             return FALLBACK_REPLY
         return sms_text(answer, self.max_reply, missing=FALLBACK_REPLY)
 
-    async def _deliver(
-        self, tenant: Tenant, phone: str, reply: str, event_id: str
-    ) -> str:
+    async def _deliver(self, tenant: Tenant, phone: str, reply: str, event_id: str) -> str:
         status = "dry_run"
-        if self.auto_reply and not self.dry_run and self.send is not None:
+        key = message_key(_outbound_event_id(event_id))
+        provider_id = ""
+        if self.auto_reply and not self.dry_run and self.send is None:
+            status, provider_id = await send_chat_sms(self.settings, tenant, phone, reply, key)
+        elif self.auto_reply and not self.dry_run and self.send is not None:
             try:
-                status = await self.send(tenant, phone, reply, _outbound_event_id(event_id))
+                status = await self.send(tenant, phone, reply, key)
             except Exception as exc:
                 logger.warning("SMS chat send failed (%s)", type(exc).__name__)
                 status = "failed"
@@ -287,6 +364,7 @@ class SmsChatAgent:
                 "to": phone,
                 "text": reply,
                 "status": status,
+                "provider_id": provider_id,
             },
         )
         return status

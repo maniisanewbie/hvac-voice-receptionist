@@ -1,5 +1,5 @@
 """Trial cap: admission decisions, config validation, usage lookup."""
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -11,7 +11,7 @@ from app.core.config import Settings
 from app.reporting.report import CallReport
 from app.tenants.models import DEFAULT_TRIAL_ENDED_MESSAGE, TrialConfig
 
-START = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+START = datetime(2026, 12, 3, 9, 0, tzinfo=UTC)
 NOW = START + timedelta(hours=3)
 
 

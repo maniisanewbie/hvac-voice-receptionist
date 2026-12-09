@@ -154,7 +154,7 @@ class Settings(BaseSettings):
     sms_chat_auto_reply: bool = False
     sms_chat_dry_run: bool = True
     sms_chat_timeout_seconds: float = Field(default=8, ge=0.1, le=15)
-    sms_chat_max_reply_chars: int = Field(default=600, ge=80, le=900)
+    sms_chat_max_reply_chars: int = Field(default=306, ge=80, le=900)
     sms_chat_context_max_chars: int = Field(default=4000, ge=500, le=8000)
     # Separate SMS key and two off/dry-run gates. Never reuse the voice key.
     emergency_sms_enabled: bool = False

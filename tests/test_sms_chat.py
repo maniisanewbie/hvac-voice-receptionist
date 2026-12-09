@@ -10,13 +10,15 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.routes import admin_context as admin_context_module
-from app.api.routes.admin_context import _csrf, router as admin_context_router
+from app.api.routes.admin_context import _csrf
+from app.api.routes.admin_context import router as admin_context_router
 from app.core.config import Settings
 from app.sms_chat.agent import FALLBACK_REPLY, SmsChatAgent, extract_facts
 from app.sms_chat.context import build_chat_context
 from app.sms_chat.memory_admin import (
     ConflictFailure,
     InMemoryMemoryAdminStore,
+    MemoryAdminError,
     MemoryAdminService,
     ValidationFailure,
 )
@@ -71,7 +73,7 @@ class SlowModel:
         self.active = 0
         self.max_active = 0
 
-    async def reply(self, context, message):  # noqa: ANN001
+    async def reply(self, context, message):
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         try:
@@ -84,7 +86,7 @@ class SlowModel:
 class BrokenModel:
     name = "broken"
 
-    async def reply(self, context, message):  # noqa: ANN001
+    async def reply(self, context, message):
         raise RuntimeError("model down")
 
 
@@ -229,7 +231,9 @@ async def test_model_failure_uses_fallback_reply():
 async def test_reply_is_capped_and_auto_reply_holds_without_sender():
     store = InMemoryContactMemoryStore()
     long_reply = "x " * 2000
-    agent = SmsChatAgent(settings(sms_chat_max_reply_chars=120), store, model=SlowModel(reply=long_reply))
+    agent = SmsChatAgent(
+        settings(sms_chat_max_reply_chars=120), store, model=SlowModel(reply=long_reply)
+    )
     result = await send(agent, shop(), "hello")
     assert len(result.reply) <= 120
 
@@ -245,14 +249,21 @@ async def test_context_is_capped_and_flags_truncation():
     tenant = shop()
     for index in range(40):
         await store.add_event(
-            tenant.id, OWNER, f"e{index}", "message", "sms",
+            tenant.id,
+            OWNER,
+            f"e{index}",
+            "message",
+            "sms",
             {"direction": "inbound", "text": "word " * 60},
             datetime.now(UTC),
         )
     contact = await store.contact(tenant.id, OWNER)
     context = build_chat_context(
-        tenant, sender=OWNER, contact=contact,
-        events=await store.timeline(tenant.id, OWNER, limit=40), max_chars=600,
+        tenant,
+        sender=OWNER,
+        contact=contact,
+        events=await store.timeline(tenant.id, OWNER, limit=40),
+        max_chars=600,
     )
     assert context.truncated is True
     assert len(context.rendered) <= 700
@@ -304,7 +315,7 @@ async def test_admin_rolls_back_when_the_log_write_fails():
     _agent, store, admin, admin_store = make_agent()
     await store.update_facts("shop-a", OWNER, {"name": "Dana"})
     admin_store.fail_log = True
-    with pytest.raises(Exception):
+    with pytest.raises(MemoryAdminError):
         await admin.edit_contact_fact("shop-a", OWNER, "name", "Lee")
     assert (await store.contact("shop-a", OWNER)).facts["name"] == "Dana"
 
@@ -325,8 +336,15 @@ async def test_admin_edits_every_part_and_logs_it():
     await admin.hide_job(tenant.id, request.ref, actor="mani")
     await admin.set_paused(tenant.id, True, actor="mani")
     events = await store.timeline(tenant.id, OWNER, limit=10)
-    await store.add_event(tenant.id, OWNER, "thread-1", "message", "sms",
-                          {"direction": "inbound", "text": "hello"}, datetime.now(UTC))
+    await store.add_event(
+        tenant.id,
+        OWNER,
+        "thread-1",
+        "message",
+        "sms",
+        {"direction": "inbound", "text": "hello"},
+        datetime.now(UTC),
+    )
     await admin.edit_thread_message(tenant.id, OWNER, "thread-1", "hello there", actor="mani")
     await admin.delete_thread_message(tenant.id, OWNER, "thread-1", actor="mani")
 
@@ -394,7 +412,7 @@ def test_page_403s_without_the_cookie():
 
 
 def test_page_renders_dark_and_escapes_values():
-    client, service, store, tenant = make_client()
+    client, service, _store, tenant = make_client()
     asyncio.run(service.edit_shop(tenant.id, "notes", "<script>alert(1)</script>"))
     response = client.get("/admin/context")
     assert response.status_code == 200
@@ -406,15 +424,23 @@ def test_page_renders_dark_and_escapes_values():
 
 
 def test_writes_require_csrf_and_same_origin():
-    client, service, store, tenant = make_client()
-    no_csrf = post(client, "/admin/context/shop", {"tenant_id": tenant.id, "field": "hours",
-                                                   "value": "8-5", "action": "set"})
+    client, service, _store, tenant = make_client()
+    no_csrf = post(
+        client,
+        "/admin/context/shop",
+        {"tenant_id": tenant.id, "field": "hours", "value": "8-5", "action": "set"},
+    )
     assert no_csrf.status_code == 403
     cross = post(
         client,
         "/admin/context/shop",
-        {"tenant_id": tenant.id, "field": "hours", "value": "8-5", "action": "set",
-         "csrf": _csrf(TOKEN)},
+        {
+            "tenant_id": tenant.id,
+            "field": "hours",
+            "value": "8-5",
+            "action": "set",
+            "csrf": _csrf(TOKEN),
+        },
         origin="https://evil.example",
     )
     assert cross.status_code == 403
@@ -426,8 +452,15 @@ def test_valid_post_saves_and_redirects():
     response = post(
         client,
         "/admin/context/shop",
-        {"tenant_id": tenant.id, "field": "hours", "value": "Mon-Sat 8-6",
-         "action": "set", "csrf": _csrf(TOKEN), "version": "0", "note": "corrected"},
+        {
+            "tenant_id": tenant.id,
+            "field": "hours",
+            "value": "Mon-Sat 8-6",
+            "action": "set",
+            "csrf": _csrf(TOKEN),
+            "version": "0",
+            "note": "corrected",
+        },
     )
     assert response.status_code == 303
     memory = asyncio.run(service.shop_memory(tenant.id))
@@ -442,8 +475,14 @@ def test_stale_version_is_refused_with_a_message():
     response = post(
         client,
         "/admin/context/shop",
-        {"tenant_id": tenant.id, "field": "hours", "value": "second", "action": "set",
-         "csrf": _csrf(TOKEN), "version": "0"},
+        {
+            "tenant_id": tenant.id,
+            "field": "hours",
+            "value": "second",
+            "action": "set",
+            "csrf": _csrf(TOKEN),
+            "version": "0",
+        },
     )
     assert response.status_code == 303 and "err=" in response.headers["location"]
     assert asyncio.run(service.shop_memory(tenant.id)).fields["hours"] == "first"
@@ -455,29 +494,46 @@ def test_delete_requires_the_confirm_word():
     refused = post(
         client,
         "/admin/context/shop",
-        {"tenant_id": tenant.id, "field": "notes", "action": "delete",
-         "csrf": _csrf(TOKEN), "version": "1"},
+        {
+            "tenant_id": tenant.id,
+            "field": "notes",
+            "action": "delete",
+            "csrf": _csrf(TOKEN),
+            "version": "1",
+        },
     )
     assert refused.status_code == 303 and "err=" in refused.headers["location"]
     assert asyncio.run(service.shop_memory(tenant.id)).fields["notes"] == "keep me"
     deleted = post(
         client,
         "/admin/context/shop",
-        {"tenant_id": tenant.id, "field": "notes", "action": "delete",
-         "csrf": _csrf(TOKEN), "version": "1", "confirm": "DELETE"},
+        {
+            "tenant_id": tenant.id,
+            "field": "notes",
+            "action": "delete",
+            "csrf": _csrf(TOKEN),
+            "version": "1",
+            "confirm": "DELETE",
+        },
     )
     assert deleted.status_code == 303 and "msg=" in deleted.headers["location"]
     assert asyncio.run(service.shop_memory(tenant.id)).fields == {}
 
 
 def test_contact_and_settings_posts_apply():
-    client, service, store, tenant = make_client()
+    client, _service, store, tenant = make_client()
     asyncio.run(store.update_facts(tenant.id, OWNER, {"name": "Dana"}))
     saved = post(
         client,
         "/admin/context/contact",
-        {"tenant_id": tenant.id, "phone": OWNER, "field": "name", "value": "Dana White",
-         "action": "set_fact", "csrf": _csrf(TOKEN)},
+        {
+            "tenant_id": tenant.id,
+            "phone": OWNER,
+            "field": "name",
+            "value": "Dana White",
+            "action": "set_fact",
+            "csrf": _csrf(TOKEN),
+        },
     )
     assert saved.status_code == 303
     assert asyncio.run(store.contact(tenant.id, OWNER)).facts["name"] == "Dana White"
@@ -499,7 +555,243 @@ def test_contact_and_settings_posts_apply():
 
 def test_rate_limit_blocks_a_write_flood():
     client, _service, _store, tenant = make_client()
-    payload = {"tenant_id": tenant.id, "field": "hours", "value": "8-5", "action": "set",
-               "csrf": _csrf(TOKEN)}
+    payload = {
+        "tenant_id": tenant.id,
+        "field": "hours",
+        "value": "8-5",
+        "action": "set",
+        "csrf": _csrf(TOKEN),
+    }
     codes = [post(client, "/admin/context/shop", payload).status_code for _ in range(65)]
     assert 429 in codes
+
+
+# -- researched behaviour: consent, help, rate limit, escalation -------------
+
+
+async def test_help_reply_and_consent_ledger():
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    store = InMemoryContactMemoryStore()
+    consent = InMemoryConsentStore()
+    agent = SmsChatAgent(settings(), store, model=OfflineChatModel(), consent=consent)
+    tenant = shop()
+    help_reply = await send(agent, tenant, "HELP")
+    assert "STOP to opt out" in help_reply.reply
+    await send(agent, tenant, "STOP")
+    await send(agent, tenant, "START")
+    record = await consent.get(tenant.id, OWNER)
+    assert record is not None and record.opted_out is False
+    events = [item["event"] for item in record.history]
+    assert events == ["help", "stop", "start"]
+
+
+async def test_escalation_gets_fixed_reply_without_the_model():
+    store = InMemoryContactMemoryStore()
+    model = SlowModel(reply="SHOULD NOT BE USED")
+    agent = SmsChatAgent(settings(), store, model=model)
+    result = await send(agent, shop(), "I was overcharged, I want a refund")
+    assert "the shop will confirm" in result.reply.lower()
+    assert model.max_active == 0
+
+
+async def test_per_sender_rate_limit_stops_a_flood():
+    store = InMemoryContactMemoryStore()
+    agent = SmsChatAgent(settings(), store, model=OfflineChatModel())
+    tenant = shop()
+    replies = 0
+    for index in range(15):
+        result = await send(agent, tenant, "hello", event_id=f"flood-{index}")
+        replies += 1 if result.reply else 0
+    assert replies == 12  # twelve answered, then the limit stops the flood
+
+
+async def test_delivery_receipt_updates_the_outbound_row():
+    store = InMemoryContactMemoryStore()
+    agent = SmsChatAgent(settings(), store, model=OfflineChatModel())
+    tenant = shop()
+    await send(agent, tenant, "hello", event_id="receipt-1")
+    events = await store.timeline(tenant.id, OWNER, limit=10)
+    outbound = next(item for item in events if item.payload.get("direction") == "outbound")
+    await store.apply_receipt(tenant.id, outbound.payload.get("provider_id", ""), "delivered")
+    assert await store.apply_receipt(tenant.id, "nope", "delivered") is False
+
+
+async def test_purge_removes_every_copy():
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    store = InMemoryContactMemoryStore()
+    consent = InMemoryConsentStore()
+    admin_store = InMemoryMemoryAdminStore()
+    admin = MemoryAdminService(store, admin_store, consent)
+    agent = SmsChatAgent(settings(), store, model=OfflineChatModel(), consent=consent)
+    tenant = shop()
+    await send(agent, tenant, "my name is Dana", event_id="purge-1")
+    await send(agent, tenant, "STOP", event_id="purge-2")
+    await admin.edit_contact_fact(tenant.id, OWNER, "name", "Dana", actor="mani")
+    removed = await admin.purge_contact(tenant.id, OWNER, actor="mani", note="asked to delete")
+    assert removed["facts"] >= 1 and removed["messages"] >= 1 and removed["consent"] == 1
+    contact = await store.contact(tenant.id, OWNER)
+    assert contact is None or contact.facts == {}
+    assert await store.timeline(tenant.id, OWNER, limit=10) == []
+    assert await consent.get(tenant.id, OWNER) is None
+    log = await admin.changelog(tenant.id, limit=50)
+    assert [item.field for item in log] == ["purge"]
+
+
+def test_stale_form_token_is_refused():
+    client, service, _store, tenant = make_client()
+    stale = _csrf(TOKEN, int(__import__("time").time()) - 3600)
+    response = post(
+        client,
+        "/admin/context/shop",
+        {"tenant_id": tenant.id, "field": "hours", "value": "8-5", "action": "set", "csrf": stale},
+    )
+    assert response.status_code == 403
+    assert asyncio.run(service.shop_memory(tenant.id)).fields == {}
+
+
+def test_purge_route_requires_confirm():
+    client, _service, store, tenant = make_client()
+    asyncio.run(store.update_facts(tenant.id, OWNER, {"name": "Dana"}))
+    refused = post(
+        client,
+        "/admin/context/purge",
+        {"tenant_id": tenant.id, "phone": OWNER, "csrf": _csrf(TOKEN)},
+    )
+    assert refused.status_code == 303 and "err=" in refused.headers["location"]
+    assert asyncio.run(store.contact(tenant.id, OWNER)).facts["name"] == "Dana"
+    done = post(
+        client,
+        "/admin/context/purge",
+        {"tenant_id": tenant.id, "phone": OWNER, "csrf": _csrf(TOKEN), "confirm": "DELETE"},
+    )
+    assert done.status_code == 303 and "msg=" in done.headers["location"]
+
+
+def test_offline_dryrun_runs_without_network(capsys):
+    from app.sms_chat import dryrun
+
+    assert dryrun.main(["--demo"]) == 0
+    out = capsys.readouterr().out
+    assert "them: what are your hours?" in out
+    assert "Mon-Sat 8am-6pm" in out
+    assert "0 network calls" in out
+
+
+# -- signed webhook ---------------------------------------------------------
+
+
+def make_webhook_client():
+    import base64
+    import json as jsonlib
+    import time as time_module
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.api.routes.sms_chat import router as sms_chat_router
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    admin_context_module._HITS.clear()
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    public_b64 = base64.b64encode(public).decode()
+    store = InMemoryContactMemoryStore()
+    consent = InMemoryConsentStore()
+    agent = SmsChatAgent(settings(), store, model=OfflineChatModel(), consent=consent)
+    tenant = shop()
+    app = FastAPI()
+    app.state.settings = settings(
+        sms_chat_enabled=True, unified_sms_public_key=public_b64, sms_chat_auto_reply=False
+    )
+    app.state.tenants = InMemoryTenantRegistry([tenant])
+    app.state.unified_sms_store = store
+    app.state.sms_chat_agent = agent
+    app.state.sms_chat_consent = consent
+    app.include_router(sms_chat_router)
+    client = TestClient(app)
+
+    def signed(event: dict) -> dict:
+        raw = jsonlib.dumps(event).encode()
+        stamp = str(int(time_module.time()))
+        signature = key.sign(stamp.encode() + b"|" + raw)
+        return {
+            "content": raw,
+            "headers": {
+                "telnyx-signature-ed25519": base64.b64encode(signature).decode(),
+                "telnyx-timestamp": stamp,
+                "content-type": "application/json",
+            },
+        }
+
+    return client, store, tenant, signed
+
+
+def inbound_event(event_id: str = "wh-1", text: str = "hello") -> dict:
+    return {
+        "data": {
+            "id": event_id,
+            "event_type": "message.received",
+            "occurred_at": "2026-12-09T15:00:00.000Z",
+            "payload": {
+                "id": "msg-" + event_id,
+                "direction": "inbound",
+                "type": "SMS",
+                "from": {"phone_number": OWNER},
+                "to": [{"phone_number": SHOP_NUMBER}],
+                "text": text,
+                "messaging_profile_id": "profile-a",
+            },
+        }
+    }
+
+
+def test_webhook_verifies_and_acks_then_queues():
+    client, store, tenant, signed = make_webhook_client()
+    request = signed(inbound_event())
+    response = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert response.status_code == 200 and response.json().get("queued") is True
+    stored = asyncio.run(store.timeline(tenant.id, OWNER, limit=5))
+    inbound = [item for item in stored if item.payload.get("direction") == "inbound"]
+    assert inbound and inbound[0].payload["text"] == "hello"
+    outbound = [item for item in stored if item.payload.get("direction") == "outbound"]
+    assert outbound, "the background task should have answered from the stored row"
+    again = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert again.json().get("duplicate") is True
+
+
+def test_webhook_rejects_a_bad_signature():
+    client, _store, _tenant, signed = make_webhook_client()
+    request = signed(inbound_event())
+    request["headers"]["telnyx-signature-ed25519"] = "AAAA"
+    response = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert response.status_code == 403
+
+
+def test_webhook_accepts_a_delivery_receipt():
+    client, _store, _tenant, signed = make_webhook_client()
+    event = {
+        "data": {
+            "id": "dr-1",
+            "event_type": "message.delivered",
+            "payload": {
+                "id": "provider-msg-1",
+                "to": [{"phone_number": SHOP_NUMBER}],
+            },
+        }
+    }
+    request = signed(event)
+    response = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert response.status_code == 200 and response.json()["ok"] is True

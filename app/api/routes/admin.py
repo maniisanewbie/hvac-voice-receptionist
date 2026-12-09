@@ -17,10 +17,9 @@ Read-only: no mutation routes.
 
 import asyncio
 import hmac
-import html
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
@@ -109,12 +108,12 @@ def _trial_cell(tenant: Tenant, calls: list[CallReport], now: datetime) -> str:
     trial = tenant.trial
     started = trial.started_at
     if started.tzinfo is None:
-        started = started.replace(tzinfo=timezone.utc)
+        started = started.replace(tzinfo=UTC)
     used_seconds = sum(
         c.billed_seconds or 0.0
         for c in calls
         if c.tenant_id == tenant.id
-        and (c.ended_at if c.ended_at.tzinfo else c.ended_at.replace(tzinfo=timezone.utc))
+        and (c.ended_at if c.ended_at.tzinfo else c.ended_at.replace(tzinfo=UTC))
         >= started
     )
     used_min = used_seconds / 60.0
@@ -130,7 +129,7 @@ def _trial_cell(tenant: Tenant, calls: list[CallReport], now: datetime) -> str:
 
 def _render_numbers(tenants: list[Tenant], calls: list[CallReport]) -> str:
     rows = []
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for tenant in tenants:
         numbers = ", ".join(tenant.phone_numbers) or "none"
         sms = tenant.owner_sms
