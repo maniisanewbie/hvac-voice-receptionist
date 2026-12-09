@@ -1224,3 +1224,135 @@ def test_the_subscribe_confirmation_box_only_appears_when_it_is_needed():
     opted_out = client.get("/admin/context").text
     assert "type SUBSCRIBE to re-subscribe" in opted_out
     assert "Mark subscribed" in opted_out
+
+
+# -- concurrency: admin edits and replies on the same thread ----------------
+
+
+async def test_admin_edit_during_a_reply_keeps_both():
+    store = InMemoryContactMemoryStore()
+    admin = MemoryAdminService(store, InMemoryMemoryAdminStore())
+    agent = SmsChatAgent(settings(), store, model=SlowModel(delay=0.05), memory_admin=admin)
+    tenant = shop()
+    reply = asyncio.create_task(
+        agent.handle(
+            tenant,
+            sender=OWNER,
+            text="what are your hours?",
+            event_id="concurrent-1",
+            occurred_at=datetime.now(UTC),
+        )
+    )
+    await asyncio.sleep(0.01)
+    await admin.edit_contact_fact(tenant.id, OWNER, "name", "Dana", actor="mani")
+    result = await reply
+    assert result.reply == "ok"
+    contact = await store.contact(tenant.id, OWNER)
+    assert contact is not None and contact.facts.get("name") == "Dana"
+    outbound = [
+        event
+        for event in await store.timeline(tenant.id, OWNER, limit=20)
+        if event.payload.get("direction") == "outbound"
+    ]
+    assert len(outbound) == 1
+
+
+async def test_pausing_during_a_reply_lets_it_finish_and_stops_the_next():
+    store = InMemoryContactMemoryStore()
+    admin = MemoryAdminService(store, InMemoryMemoryAdminStore())
+    agent = SmsChatAgent(settings(), store, model=SlowModel(delay=0.05), memory_admin=admin)
+    tenant = shop()
+    in_flight = asyncio.create_task(
+        agent.handle(
+            tenant,
+            sender=OWNER,
+            text="first",
+            event_id="pause-race-1",
+            occurred_at=datetime.now(UTC),
+        )
+    )
+    await asyncio.sleep(0.01)
+    await admin.set_paused(tenant.id, True, actor="mani")
+    first = await in_flight
+    assert first.reply == "ok"
+
+    second = await send(agent, tenant, "second", event_id="pause-race-2")
+    assert second.status == "ignored" and not second.reply
+
+
+async def test_two_shops_with_the_same_caller_number_keep_separate_memory():
+    store = InMemoryContactMemoryStore()
+    agent = SmsChatAgent(settings(), store, model=OfflineChatModel())
+    first = shop("shop-a")
+    second = shop("shop-b")
+    await send(agent, first, "my name is Dana", event_id="iso-1")
+    await send(agent, second, "my name is Lee", event_id="iso-2")
+    a = await store.contact(first.id, OWNER)
+    b = await store.contact(second.id, OWNER)
+    assert a.facts["name"] == "Dana"
+    assert b.facts["name"] == "Lee"
+    assert len(await store.timeline(first.id, OWNER, limit=10)) == 2
+    assert len(await store.timeline(second.id, OWNER, limit=10)) == 2
+
+
+# -- same-origin check behind the ingress -----------------------------------
+
+
+def test_a_proxied_form_post_from_the_admin_is_accepted():
+    """Host is the internal address; X-Forwarded-Host carries the public one."""
+    client, service, _store, tenant = make_client()
+    response = client.post(
+        "/admin/context/shop",
+        data={
+            "tenant_id": tenant.id,
+            "field": "hours",
+            "value": "8-5",
+            "action": "set",
+            "csrf": _csrf(TOKEN),
+        },
+        headers={
+            "origin": "https://shop.example.com",
+            "host": "10.0.0.7:8000",
+            "x-forwarded-host": "shop.example.com",
+        },
+    )
+    assert response.status_code == 303
+    assert asyncio.run(service.shop_memory(tenant.id)).fields["hours"] == "8-5"
+
+
+def test_a_foreign_origin_is_still_refused_behind_the_ingress():
+    client, service, _store, tenant = make_client()
+    response = client.post(
+        "/admin/context/shop",
+        data={
+            "tenant_id": tenant.id,
+            "field": "hours",
+            "value": "8-5",
+            "action": "set",
+            "csrf": _csrf(TOKEN),
+        },
+        headers={
+            "origin": "https://evil.example",
+            "host": "10.0.0.7:8000",
+            "x-forwarded-host": "shop.example.com",
+        },
+    )
+    assert response.status_code == 403
+    assert asyncio.run(service.shop_memory(tenant.id)).fields == {}
+
+
+def test_an_origin_with_a_port_matches_the_forwarded_host():
+    from starlette.requests import Request
+
+    from app.api.origin import same_origin
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "headers": [
+            (b"origin", b"https://shop.example.com:443"),
+            (b"host", b"10.0.0.7:8000"),
+            (b"x-forwarded-host", b"shop.example.com"),
+        ],
+    }
+    assert same_origin(Request(scope)) is True

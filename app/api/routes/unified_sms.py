@@ -12,6 +12,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+from app.api.origin import same_origin
 from app.api.routes.owner_sms import verified
 from app.core.phone import normalize_e164
 from app.tenants.models import Tenant
@@ -38,11 +39,7 @@ def _authenticated(request: Request) -> bool:
 
 
 def _same_origin(request: Request) -> bool:
-    origin = request.headers.get("origin")
-    if not origin:
-        return True
-    host = request.headers.get("host", "")
-    return origin in {f"https://{host}", f"http://{host}"}
+    return same_origin(request)
 
 
 async def _sms_tenants(request: Request) -> list[Tenant]:

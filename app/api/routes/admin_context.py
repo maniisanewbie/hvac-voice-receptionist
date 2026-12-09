@@ -26,6 +26,7 @@ from urllib.parse import parse_qsl, quote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+from app.api.origin import same_origin
 from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated
 from app.sms_chat.memory_admin import (
     ConflictFailure,
@@ -125,11 +126,7 @@ def _client(request: Request) -> str:
 
 
 def _same_origin(request: Request) -> bool:
-    origin = request.headers.get("origin")
-    if not origin:
-        return True
-    host = request.headers.get("host", "")
-    return origin in {f"https://{host}", f"http://{host}"}
+    return same_origin(request)
 
 
 def _session(request: Request) -> tuple[str, str]:
