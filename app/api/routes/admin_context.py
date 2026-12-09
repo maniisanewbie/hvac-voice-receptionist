@@ -42,6 +42,9 @@ READ_LIMIT = 120
 WRITE_LIMIT = 60
 WINDOW_SECONDS = 60
 CONFIRM_WORD = "DELETE"
+# Re-subscribing someone who texted STOP can put the shop on the wrong side of
+# the consent rules, so it takes a typed confirmation of its own.
+CONFIRM_SUBSCRIBE_WORD = "SUBSCRIBE"
 _LOG_LIMIT = 50
 _HITS: dict[str, deque[float]] = defaultdict(deque)
 _MAX_CLIENTS = 2000
@@ -307,6 +310,7 @@ def _contact_section(
 <input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
 <input type="hidden" name="phone" value="{_e(contact.phone)}">
 <input type="text" name="note" placeholder="reason" maxlength="200">
+<input type="text" name="confirm" placeholder="type SUBSCRIBE to re-subscribe" size="26">
 <button name="action" value="{_e(flip)}" type="submit">{_e(label)}</button>
 </form>
 <h3>Facts the AI remembers</h3>
@@ -560,6 +564,13 @@ def _require_confirm(form: dict[str, str]) -> None:
         raise ValidationFailure(f"Type {CONFIRM_WORD} to confirm a delete.")
 
 
+def _require_subscribe_confirm(form: dict[str, str]) -> None:
+    if form.get("confirm", "").strip().upper() != CONFIRM_SUBSCRIBE_WORD:
+        raise ValidationFailure(
+            f"Type {CONFIRM_SUBSCRIBE_WORD} to re-subscribe someone who opted out."
+        )
+
+
 async def _handle(request: Request, action) -> RedirectResponse:
     form, service = await _guard(request)
     tenant_id = form.get("tenant_id", "")
@@ -612,6 +623,7 @@ async def admin_context_contact(request: Request) -> RedirectResponse:
             await service.set_opt_out(tenant.id, phone, True, actor=actor, note=note)
             return "Contact marked opted out."
         if choice == "subscribe":
+            _require_subscribe_confirm(form)
             await service.set_opt_out(tenant.id, phone, False, actor=actor, note=note)
             return "Contact marked subscribed."
         field = form.get("field", "")

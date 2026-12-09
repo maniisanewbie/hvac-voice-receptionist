@@ -1093,3 +1093,34 @@ def test_receipt_for_an_unknown_message_is_accepted_quietly():
         "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
     )
     assert response.status_code == 200 and response.json() == {"ok": True}
+
+
+def test_resubscribing_a_contact_needs_its_own_typed_confirmation():
+    client, service, store, tenant = make_client()
+    asyncio.run(store.upsert_contact(tenant.id, OWNER, "customer"))
+    asyncio.run(store.set_opted_out(tenant.id, OWNER, True))
+    base = {
+        "tenant_id": tenant.id,
+        "phone": OWNER,
+        "action": "subscribe",
+        "csrf": _csrf(TOKEN),
+    }
+    refused = post(client, "/admin/context/contact", base)
+    assert refused.status_code == 303 and "err=" in refused.headers["location"]
+    assert asyncio.run(store.contact(tenant.id, OWNER)).opted_out is True
+
+    allowed = post(client, "/admin/context/contact", {**base, "confirm": "subscribe"})
+    assert allowed.status_code == 303 and "msg=" in allowed.headers["location"]
+    assert asyncio.run(store.contact(tenant.id, OWNER)).opted_out is False
+
+
+def test_opting_someone_out_needs_no_confirmation():
+    client, _service, store, tenant = make_client()
+    asyncio.run(store.upsert_contact(tenant.id, OWNER, "customer"))
+    response = post(
+        client,
+        "/admin/context/contact",
+        {"tenant_id": tenant.id, "phone": OWNER, "action": "optout", "csrf": _csrf(TOKEN)},
+    )
+    assert response.status_code == 303 and "msg=" in response.headers["location"]
+    assert asyncio.run(store.contact(tenant.id, OWNER)).opted_out is True
