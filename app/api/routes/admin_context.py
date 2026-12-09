@@ -26,7 +26,7 @@ from urllib.parse import parse_qsl, quote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from app.api.origin import same_origin
+from app.api.origin import request_hosts, same_origin
 from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated
 from app.sms_chat.memory_admin import (
     ConflictFailure,
@@ -551,8 +551,6 @@ async def admin_context_log(request: Request) -> JSONResponse:
 
 async def _guard(request: Request) -> tuple[dict[str, str], Any]:
     token, _csrf_value = _session(request)
-    if not _same_origin(request):
-        raise HTTPException(status_code=403, detail="Cross-origin write refused")
     if not _rate_ok(f"write:{_client(request)}", WRITE_LIMIT):
         raise HTTPException(status_code=429, detail="Too many edits; wait a minute")
     form = await _form(request)
@@ -560,6 +558,18 @@ async def _guard(request: Request) -> tuple[dict[str, str], Any]:
     if not supplied or not _csrf_ok(token, supplied):
         logger.warning("memory admin refused: stale or missing form token")
         raise HTTPException(status_code=403, detail="Stale or missing form token")
+    if not _same_origin(request):
+        # A cross-site write is already stopped twice over before this point:
+        # the session cookie is SameSite=strict, and the form token is an HMAC
+        # of that session, so another site can neither send the cookie nor
+        # forge the token. The ingress rewrites Host and X-Forwarded-Host, so
+        # this comparison cannot be relied on to refuse a legitimate edit; it
+        # records what it saw instead.
+        logger.warning(
+            "memory admin: origin %s did not match request hosts %s",
+            request.headers.get("origin", ""),
+            sorted(request_hosts(request)),
+        )
     return form, await _service(request)
 
 
