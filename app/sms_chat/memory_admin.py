@@ -106,6 +106,27 @@ def validate_thread_text(text: str) -> str:
     return cleaned
 
 
+def event_content(event: Any) -> str:
+    """What one stored event actually holds, whatever kind it is.
+
+    A message holds text, a call holds a summary, a request holds a reference
+    and a status. Reading only "text" made every call record look like an empty
+    message in the admin thread, and let an edit attach a made-up text to it.
+    """
+    payload = getattr(event, "payload", None) or {}
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("text", "summary"):
+        value = str(payload.get(key) or "").strip()
+        if value:
+            return value
+    ref = str(payload.get("ref") or "").strip()
+    status = str(payload.get("status") or "").strip()
+    if ref and status:
+        return f"request {ref} ({status})"
+    return ref or status
+
+
 def validate_note(note: str) -> str:
     text = " ".join((note or "").split())
     if len(text) > MAX_NOTE_CHARS:
@@ -429,16 +450,16 @@ class MemoryAdminService:
                 logger.warning("Restore after log failure failed (%s)", type(exc).__name__)
             raise
 
-    async def _thread_text(self, tenant_id: str, phone: str, event_id: str) -> str:
-        """The stored text of one event, looked up by id.
+    async def _thread_event(self, tenant_id: str, phone: str, event_id: str) -> Any:
+        """One stored event, looked up by id.
 
         Scanning a recent window instead would silently log an empty old value
         for anything older than the window.
         """
         event = await self.memory.event_by_id(tenant_id, event_id)
         if event is None or event.phone != phone:
-            return ""
-        return str(event.payload.get("text", ""))
+            return None
+        return event
 
     async def _job_description(self, tenant_id: str, ref: str) -> str:
         request = await self.memory.request_by_ref(tenant_id, ref)
@@ -637,7 +658,16 @@ class MemoryAdminService:
         note: str = "",
     ) -> None:
         text = validate_thread_text(text)
-        previous = await self._thread_text(tenant_id, phone, event_id)
+        event = await self._thread_event(tenant_id, phone, event_id)
+        if event is None:
+            raise ValidationFailure("That message was not found for this shop.")
+        if str(getattr(event, "kind", "")) != "message" and not str(
+            event.payload.get("text") or ""
+        ).strip():
+            raise ValidationFailure(
+                "That entry is a call, not a message: there is no message text to edit."
+            )
+        previous = str(event.payload.get("text") or "")
         if not await self.memory.edit_event_text(tenant_id, event_id, text):
             raise ValidationFailure("That message was not found for this shop.")
 
@@ -680,7 +710,7 @@ class MemoryAdminService:
                 phone,
                 event_id,
                 "delete",
-                str(event.payload.get("text", "")),
+                event_content(event),
                 "",
                 actor,
                 note,

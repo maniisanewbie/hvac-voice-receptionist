@@ -29,9 +29,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from app.api.origin import request_hosts, same_origin
 from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated
 from app.sms_chat.memory_admin import (
+    MAX_THREAD_CHARS,
     ConflictFailure,
     MemoryAdminError,
     ValidationFailure,
+    event_content,
 )
 from app.tenants.models import Tenant
 
@@ -251,6 +253,53 @@ tenant profile for the AI and are read on the next call or text.</p>
 </div>"""
 
 
+def _thread_row(event: Any, phone: str, tenant: Tenant, csrf: str) -> str:
+    """One entry of a contact's history, shown as what it actually is.
+
+    A message gets the editable text box. A call or a request has no message
+    text: it shows its own content as plain text and offers only Delete, so an
+    admin never sees a blank "message" and never attaches a made-up text to a
+    call record.
+    """
+    kind = str(getattr(event, "kind", "") or "")
+    content = event_content(event)
+    head = f'<tr><td class="muted">{_e(event.occurred_at)}<br>{_e(kind)}</td><td>'
+    hidden = (
+        f'<input type="hidden" name="csrf" value="{_e(csrf)}">'
+        f'<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">'
+        f'<input type="hidden" name="phone" value="{_e(phone)}">'
+        f'<input type="hidden" name="event_id" value="{_e(event.event_id)}">'
+    )
+    delete_row = (
+        '<input type="text" name="note" placeholder="reason" maxlength="200">'
+        '<input type="text" name="confirm" placeholder="type DELETE" size="12">'
+        '<button class="danger" name="action" value="delete" type="submit">Delete</button>'
+    )
+    if kind == "message":
+        body = (
+            '<form method="post" action="/admin/context/thread" class="row">'
+            f"{hidden}"
+            f'<textarea class="grow" name="text" rows="3" maxlength="{MAX_THREAD_CHARS}">'
+            f"{_e(content)}</textarea>"
+            '<input type="text" name="note" placeholder="reason" maxlength="200">'
+            '<button name="action" value="edit" type="submit">Save</button>'
+            '<input type="text" name="confirm" placeholder="type DELETE" size="12">'
+            '<button class="danger" name="action" value="delete" type="submit">Delete</button>'
+            "</form>"
+        )
+    else:
+        label = kind or "recorded"
+        body = (
+            f'<p class="grow" style="white-space:pre-wrap;margin:0 0 .2rem">'
+            f"{_e(content) or '(nothing recorded)'}</p>"
+            f'<p class="muted" style="margin:0 0 .3rem">'
+            f"Read-only: this is a {_e(label)} entry, not a text message.</p>"
+            '<form method="post" action="/admin/context/thread" class="row">'
+            f"{hidden}{delete_row}</form>"
+        )
+    return f"{head}{body}</td></tr>"
+
+
 def _contact_section(
     tenant: Tenant, contacts: list[Any], threads: dict[str, list[Any]], csrf: str
 ) -> str:
@@ -278,20 +327,7 @@ def _contact_section(
         )
         messages = (
             "".join(
-                f"""<tr><td class="muted">{_e(event.occurred_at)}<br>{_e(event.kind)}</td><td>
-<form method="post" action="/admin/context/thread" class="row">
-<input type="hidden" name="csrf" value="{_e(csrf)}">
-<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
-<input type="hidden" name="phone" value="{_e(contact.phone)}">
-<input type="hidden" name="event_id" value="{_e(event.event_id)}">
-<textarea class="grow" name="text" rows="3" maxlength="1600">{_e(
-  event.payload.get("text", "")
-)}</textarea>
-<input type="text" name="note" placeholder="reason" maxlength="200">
-<button name="action" value="edit" type="submit">Save</button>
-<input type="text" name="confirm" placeholder="type DELETE" size="12">
-<button class="danger" name="action" value="delete" type="submit">Delete</button>
-</form></td></tr>"""
+                _thread_row(event, contact.phone, tenant, csrf)
                 for event in threads.get(contact.phone, [])
             )
             or '<tr><td colspan="2" class="muted">No messages stored.</td></tr>'

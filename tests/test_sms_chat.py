@@ -1864,3 +1864,85 @@ async def test_an_over_long_message_edit_is_refused_with_a_clear_reason():
     else:  # pragma: no cover - the call must raise
         raise AssertionError("an over-long edit must be refused")
     assert (await store.event_by_id(tenant.id, "long-2")).payload["text"] == "short"
+
+
+# -- the thread list shows each entry as what it really is -------------------
+
+
+def test_a_call_entry_in_the_thread_shows_its_summary_and_no_edit_box():
+    """A call record holds a summary, not message text: no blank message box."""
+    client, _service, store, tenant = make_client()
+    asyncio.run(store.upsert_contact(tenant.id, OWNER, "customer"))
+    asyncio.run(
+        store.add_event(
+            tenant.id,
+            OWNER,
+            "call-1",
+            "call",
+            "voice",
+            {
+                "call_id": "c-1",
+                "summary": "Caller asked about a boiler service on Friday",
+                "end_reason": "customer_hangup",
+            },
+            datetime.now(UTC),
+        )
+    )
+    body = client.get("/admin/context").text
+    assert "Caller asked about a boiler service on Friday" in body
+    assert "Read-only: this is a call entry, not a text message." in body
+    assert 'maxlength="1600"' not in body
+    assert 'value="edit"' not in body
+    assert 'value="delete"' in body
+
+
+def test_a_message_entry_in_the_thread_keeps_the_full_edit_box():
+    client, _service, store, tenant = make_client()
+    asyncio.run(store.upsert_contact(tenant.id, OWNER, "customer"))
+    asyncio.run(
+        store.add_event(
+            tenant.id, OWNER, "msg-1", "message", "sms", {"text": "my boiler leaks"},
+            datetime.now(UTC),
+        )
+    )
+    body = client.get("/admin/context").text
+    assert 'maxlength="1600"' in body
+    assert ">my boiler leaks</textarea>" in body
+    assert 'value="edit"' in body
+
+
+def test_editing_a_call_entry_is_refused_instead_of_writing_fake_text():
+    _agent, store, admin, _admin_store = make_agent()
+    tenant = shop()
+
+    async def build():
+        await store.add_event(
+            tenant.id, OWNER, "call-2", "call", "voice", {"summary": "asked about a service"},
+            datetime.now(UTC),
+        )
+        return await store.event_by_id(tenant.id, "call-2")
+
+    asyncio.run(build())
+    with pytest.raises(ValidationFailure) as refused:
+        asyncio.run(admin.edit_thread_message(tenant.id, OWNER, "call-2", "made up text"))
+    assert "not a message" in str(refused.value)
+    event = asyncio.run(store.event_by_id(tenant.id, "call-2"))
+    assert "text" not in event.payload
+    assert event.payload["summary"] == "asked about a service"
+
+
+def test_deleting_a_call_entry_logs_its_summary_as_the_old_value():
+    _agent, store, admin, _admin_store = make_agent()
+    tenant = shop()
+
+    async def build():
+        await store.add_event(
+            tenant.id, OWNER, "call-3", "call", "voice", {"summary": "asked about a service"},
+            datetime.now(UTC),
+        )
+        await admin.delete_thread_message(tenant.id, OWNER, "call-3", actor="mani")
+        return await admin.changelog(tenant.id, limit=5)
+
+    log = asyncio.run(build())
+    assert log[0].scope == "thread" and log[0].action == "delete"
+    assert log[0].old_value == "asked about a service"
