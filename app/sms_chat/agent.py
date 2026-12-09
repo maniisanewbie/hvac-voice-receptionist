@@ -24,9 +24,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from app.core.phone import normalize_e164
-from app.reporting.sms_text import sms_text
 from app.sms_chat.context import build_chat_context
-from app.sms_chat.model import MAX_REPLY_CHARS, OfflineChatModel
+from app.sms_chat.model import MAX_REPLY_CHARS, OfflineChatModel, chat_reply_text
 from app.sms_chat.models import ChatResult
 from app.sms_chat.send import message_key, send_chat_sms
 from app.tenants.models import Tenant
@@ -360,7 +359,7 @@ class SmsChatAgent:
             return FALLBACK_REPLY
         if not answer:
             return FALLBACK_REPLY
-        return sms_text(answer, self.max_reply, missing=FALLBACK_REPLY)
+        return chat_reply_text(answer, self.max_reply, missing=FALLBACK_REPLY)
 
     async def _deliver(self, tenant: Tenant, phone: str, reply: str, event_id: str) -> str:
         status = "dry_run"

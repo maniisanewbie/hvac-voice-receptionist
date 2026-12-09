@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from app.sms_chat.agent import SmsChatAgent
+from app.sms_chat.consent import InMemoryConsentStore
 from app.sms_chat.memory_admin import InMemoryMemoryAdminStore, MemoryAdminService
 from app.sms_chat.model import OfflineChatModel
 from app.tenants.models import Tenant
@@ -72,9 +73,12 @@ def read_script(path: Path | None) -> list[str]:
 async def run(lines: list[str], *, sender: str = SENDER) -> int:
     store = InMemoryContactMemoryStore()
     admin_store = InMemoryMemoryAdminStore()
-    admin = MemoryAdminService(store, admin_store)
+    consent = InMemoryConsentStore()
+    admin = MemoryAdminService(store, admin_store, consent)
     await admin.edit_shop("demo-shop", "notes", "Owner prefers texts before 9am.", actor="dryrun")
-    agent = SmsChatAgent(_Settings(), store, model=OfflineChatModel(), memory_admin=admin)
+    agent = SmsChatAgent(
+        _Settings(), store, model=OfflineChatModel(), memory_admin=admin, consent=consent
+    )
     tenant = demo_tenant()
     replies = 0
     for index, raw in enumerate(lines):
@@ -96,7 +100,9 @@ async def run(lines: list[str], *, sender: str = SENDER) -> int:
         opted_out = bool(contact and contact.opted_out)
         print(f"them: {text}")
         print(f"shop [{result.status}/{result.model}]: {result.reply or '(no reply)'}")
-        print(f"  memory: facts={facts} opted_out={opted_out}")
+        ledger = await consent.get(tenant.id, sender)
+        last = ledger.history[-1]["event"] if ledger and ledger.history else "none"
+        print(f"  memory: facts={facts} opted_out={opted_out} ledger={last}")
         if result.reply:
             replies += 1
     print(f"\n{replies} replies, 0 network calls, $0.00")

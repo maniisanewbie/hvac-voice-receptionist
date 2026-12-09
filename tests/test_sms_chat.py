@@ -83,6 +83,16 @@ class SlowModel:
             self.active -= 1
 
 
+class FixedModel:
+    name = "fixed"
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def reply(self, context, message):
+        return self.text
+
+
 class BrokenModel:
     name = "broken"
 
@@ -1732,3 +1742,46 @@ async def test_a_failed_ledger_write_says_the_switch_still_moved():
     else:  # pragma: no cover - the call must raise
         raise AssertionError("a failed ledger write must be reported")
     assert (await store.contact(tenant.id, OWNER)).opted_out is True
+
+
+def test_a_chat_reply_keeps_the_characters_that_change_its_meaning():
+    """The report formatter turns "It's $250" into "It s 250"; a chat reply must not."""
+    from app.sms_chat.model import chat_reply_text
+
+    assert (
+        chat_reply_text("It's $250 for the visit.", 600, missing="x") == "It's $250 for the visit."
+    )
+    assert chat_reply_text("Use ref #12 @ 50% off", 600, missing="x") == "Use ref #12 @ 50% off"
+    assert chat_reply_text("\u201cquoted\u201d and it\u2019s fine", 600, missing="x") == (
+        '"quoted" and it\'s fine'
+    )
+    assert chat_reply_text("  lots   of\nspace  ", 600, missing="x") == "lots of space"
+    assert chat_reply_text("ok \U0001f44d done", 600, missing="x") == "ok done"
+    assert chat_reply_text("   ", 600, missing="fallback") == "fallback"
+
+
+def test_a_long_chat_reply_is_cut_honestly():
+    from app.sms_chat.model import chat_reply_text
+
+    long = "word " * 200
+    out = chat_reply_text(long, 120, missing="x")
+    assert len(out) <= 120 and out.endswith("...")
+
+
+async def test_the_agent_sends_the_reply_it_was_given():
+    """A price in the reply reaches the customer with its dollar sign."""
+    sent: list[str] = []
+
+    async def fake_send(tenant, phone, reply, key):
+        sent.append(reply)
+        return "accepted"
+
+    store = InMemoryContactMemoryStore()
+    agent = SmsChatAgent(
+        settings(sms_chat_auto_reply=True, sms_chat_dry_run=False),
+        store,
+        model=FixedModel("It's $250 for the visit."),
+        send=fake_send,
+    )
+    result = await send(agent, shop(), "how much?", event_id="money-1")
+    assert sent == ["It's $250 for the visit."] and result.status == "replied"
