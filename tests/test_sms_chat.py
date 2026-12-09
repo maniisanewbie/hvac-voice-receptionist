@@ -901,3 +901,82 @@ def test_admin_error_responses_carry_the_hardening_headers():
     assert headers.get("x-frame-options") == "DENY"
     assert headers.get("x-content-type-options") == "nosniff"
     assert "frame-ancestors 'none'" in headers.get("content-security-policy", "")
+
+
+# -- review pass: unlogged changes are undone, old values are logged ---------
+
+
+async def test_opt_out_is_undone_when_the_log_write_fails():
+    _agent, store, admin, admin_store = make_agent()
+    await store.upsert_contact("shop-a", OWNER, "customer")
+    admin_store.fail_log = True
+    with pytest.raises(MemoryAdminError):
+        await admin.set_opt_out("shop-a", OWNER, True, actor="mani")
+    contact = await store.contact("shop-a", OWNER)
+    assert contact is not None and contact.opted_out is False
+
+
+async def test_pause_is_undone_when_the_log_write_fails():
+    _agent, store, admin, admin_store = make_agent()
+    admin_store.fail_log = True
+    with pytest.raises(MemoryAdminError):
+        await admin.set_paused("shop-a", True, actor="mani")
+    assert await store.is_paused("shop-a") is False
+
+
+async def test_job_edit_is_undone_and_logs_the_old_description():
+    _agent, store, admin, admin_store = make_agent()
+    tenant = shop()
+    request, _ = await store.ensure_request(
+        tenant.id, OWNER, "AC not cooling", source="sms", external_id="req-2"
+    )
+    await admin.edit_job(tenant.id, request.ref, "AC not cooling upstairs", actor="mani")
+    log = await admin.changelog(tenant.id, limit=10)
+    entry = next(record for record in log if record.scope == "job")
+    assert entry.old_value == "AC not cooling"
+    assert entry.new_value == "AC not cooling upstairs"
+
+    admin_store.fail_log = True
+    with pytest.raises(MemoryAdminError):
+        await admin.edit_job(tenant.id, request.ref, "someone else wrote this", actor="mani")
+    jobs = await store.requests(tenant.id, limit=10)
+    assert jobs[0].description == "AC not cooling upstairs"
+
+
+async def test_thread_edit_logs_the_old_text_and_rolls_back():
+    _agent, store, admin, admin_store = make_agent()
+    tenant = shop()
+    await store.add_event(
+        tenant.id,
+        OWNER,
+        "thread-9",
+        "message",
+        "sms",
+        {"direction": "inbound", "text": "my boiler leaks"},
+        datetime.now(UTC),
+    )
+    await admin.edit_thread_message(tenant.id, OWNER, "thread-9", "boiler leak", actor="mani")
+    log = await admin.changelog(tenant.id, limit=10)
+    entry = next(record for record in log if record.scope == "thread")
+    assert entry.old_value == "my boiler leaks" and entry.new_value == "boiler leak"
+
+    admin_store.fail_log = True
+    with pytest.raises(MemoryAdminError):
+        await admin.edit_thread_message(tenant.id, OWNER, "thread-9", "wrong text", actor="mani")
+    events = await store.timeline(tenant.id, OWNER, limit=10)
+    assert [event.payload.get("text") for event in events] == ["boiler leak"]
+
+
+async def test_consent_history_keeps_the_first_event_and_the_newest():
+    from app.sms_chat.consent import HISTORY_LIMIT, InMemoryConsentStore
+
+    store = InMemoryConsentStore()
+    await store.record_opt_in("shop-a", OWNER, source="web form", wording="Text me about my job")
+    for index in range(HISTORY_LIMIT + 60):
+        await store.record("shop-a", OWNER, "help" if index % 2 else "stop")
+    record = await store.get("shop-a", OWNER)
+    assert record is not None
+    assert len(record.history) == HISTORY_LIMIT
+    assert record.history[0]["event"] == "opt_in"
+    assert record.history[-1]["event"] == "help"
+    assert record.opt_in_source == "web form" and record.opt_in_at is not None

@@ -5,8 +5,12 @@ Two layers:
 * `MemoryAdminStore` owns the admin-edited shop fields plus the append-only
   change log. Writes are version-checked (optimistic concurrency) and atomic.
 * `MemoryAdminService` is the only writer the admin page talks to. It applies
-  contact, job and thread edits through the unified memory store and logs each
-  one; if the log write fails the memory write is rolled back.
+  contact, job, thread and settings edits through the unified memory store and
+  logs each one; if the log write fails the memory write is rolled back.
+
+Two edits cannot be undone by design and say so instead of pretending: a
+deleted thread message and a hidden job (there is no unhide path). For those
+the log write happens first, so a failed log write leaves nothing changed.
 
 Every value is validated before it reaches storage, so a bad field name or an
 oversized value is rejected instead of being written and rendered.
@@ -15,6 +19,7 @@ oversized value is rejected instead of being written and rendered.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from datetime import UTC, datetime
 from secrets import token_hex
@@ -24,6 +29,8 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from app.sms_chat.models import ChangeRecord, ShopMemory, utc_now
+
+logger = logging.getLogger(__name__)
 
 FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
 MAX_VALUE_CHARS = 500
@@ -380,7 +387,36 @@ class MemoryAdminService:
         self.admin = admin
         self.consent = consent
 
-    # -- shop ---------------------------------------------------------------
+    # -- log safety ---------------------------------------------------------
+    async def _record_or_restore(self, change: ChangeRecord, restore) -> None:
+        """Log a change; if the log write fails, put the memory back and raise.
+
+        A change with no audit row is the one state the operator cannot see, so
+        the memory write is undone rather than left unlogged.
+        """
+        try:
+            await self.admin.record(change)
+        except Exception:
+            try:
+                await restore()
+            except Exception as exc:  # never mask the original failure
+                logger.warning("Restore after log failure failed (%s)", type(exc).__name__)
+            raise
+
+    async def _thread_text(self, tenant_id: str, phone: str, event_id: str) -> str:
+        for event in await self.memory.timeline(tenant_id, phone, limit=500):
+            if event.event_id == event_id:
+                return str(event.payload.get("text", ""))
+        return ""
+
+    async def _job_description(self, tenant_id: str, ref: str) -> str:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        for request in await self.memory.requests(tenant_id, limit=100):
+            if request.ref.casefold() == wanted:
+                return request.description
+        return ""
+
+    # -- shop
     async def shop_memory(self, tenant_id: str) -> ShopMemory:
         return await self.admin.shop_memory(tenant_id)
 
@@ -485,13 +521,19 @@ class MemoryAdminService:
         note: str = "",
     ) -> None:
         contact = await self.memory.contact(tenant_id, phone)
-        old_value = "opted_out" if contact and contact.opted_out else "subscribed"
+        was_opted_out = bool(contact and contact.opted_out)
+        old_value = "opted_out" if was_opted_out else "subscribed"
         await self.memory.set_opted_out(tenant_id, phone, opted_out)
         new_value = "opted_out" if opted_out else "subscribed"
-        await self.admin.record(
+
+        async def restore() -> None:
+            await self.memory.set_opted_out(tenant_id, phone, was_opted_out)
+
+        await self._record_or_restore(
             _change(
                 tenant_id, "contact", phone, "opt_out", "set", old_value, new_value, actor, note
-            )
+            ),
+            restore,
         )
 
     # -- jobs ---------------------------------------------------------------
@@ -505,11 +547,19 @@ class MemoryAdminService:
         note: str = "",
     ) -> None:
         description = validate_value(description)
+        previous = await self._job_description(tenant_id, ref)
         request = await self.memory.set_request_description(tenant_id, ref, description)
         if request is None:
             raise ValidationFailure("That job was not found for this shop.")
-        await self.admin.record(
-            _change(tenant_id, "job", ref, "description", "set", "", description, actor, note)
+
+        async def restore() -> None:
+            await self.memory.set_request_description(tenant_id, ref, previous)
+
+        await self._record_or_restore(
+            _change(
+                tenant_id, "job", ref, "description", "set", previous, description, actor, note
+            ),
+            restore,
         )
 
     async def hide_job(
@@ -534,10 +584,17 @@ class MemoryAdminService:
         note: str = "",
     ) -> None:
         text = validate_value(text)
+        previous = await self._thread_text(tenant_id, phone, event_id)
         if not await self.memory.edit_event_text(tenant_id, event_id, text):
             raise ValidationFailure("That message was not found for this shop.")
-        await self.admin.record(
-            _change(tenant_id, "thread", phone, event_id, "set", "", text, actor, note)
+
+        async def restore() -> None:
+            if previous:
+                await self.memory.edit_event_text(tenant_id, event_id, previous)
+
+        await self._record_or_restore(
+            _change(tenant_id, "thread", phone, event_id, "set", previous, text, actor, note),
+            restore,
         )
 
     async def delete_thread_message(
@@ -564,8 +621,13 @@ class MemoryAdminService:
         actor: str = "admin",
         note: str = "",
     ) -> None:
+        was_paused = await self.memory.is_paused(tenant_id)
         await self.memory.set_paused(tenant_id, paused)
-        await self.admin.record(
+
+        async def restore() -> None:
+            await self.memory.set_paused(tenant_id, was_paused)
+
+        await self._record_or_restore(
             _change(
                 tenant_id,
                 "settings",
@@ -576,7 +638,8 @@ class MemoryAdminService:
                 "paused" if paused else "replying",
                 actor,
                 note,
-            )
+            ),
+            restore,
         )
 
     # -- purge ---------------------------------------------------------------

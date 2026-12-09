@@ -20,6 +20,17 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ConsentEvent = Literal["opt_in", "stop", "start", "help"]
 
+# The ledger has to survive five years, so it cannot grow without limit and it
+# cannot drop its beginning either: the first entry is the original consent.
+HISTORY_LIMIT = 200
+
+
+def trim_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the first event (the original consent) plus the newest ones."""
+    if len(history) <= HISTORY_LIMIT:
+        return history
+    return history[:1] + history[-(HISTORY_LIMIT - 1) :]
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sms_consent (
     tenant TEXT NOT NULL,
@@ -53,7 +64,7 @@ class ConsentRecord(BaseModel):
         history.append({"event": event, "at": datetime.now(UTC).isoformat(), "note": note[:200]})
         return self.model_copy(
             update={
-                "history": history[-100:],
+                "history": trim_history(history),
                 "opted_out": True
                 if event == "stop"
                 else False
@@ -121,7 +132,7 @@ class InMemoryConsentStore:
                     "opt_in_source": source[:200],
                     "opt_in_wording": wording[:500],
                     "opt_in_at": datetime.now(UTC),
-                    "history": history[-100:],
+                    "history": trim_history(history),
                     "opted_out": False,
                     "updated_at": datetime.now(UTC),
                 }
@@ -223,7 +234,7 @@ class PostgresConsentStore:
                     "UPDATE sms_consent SET opt_in_source=%s,opt_in_wording=%s,"
                     "opt_in_at=CURRENT_TIMESTAMP,opted_out=FALSE,history=%s,"
                     "updated_at=CURRENT_TIMESTAMP WHERE tenant=%s AND phone=%s",
-                    (source[:200], wording[:500], Jsonb(history[-100:]), tenant_id, phone),
+                    (source[:200], wording[:500], Jsonb(trim_history(history)), tenant_id, phone),
                 )
                 updated = await self._read(conn, tenant_id, phone)
         if updated is None:
