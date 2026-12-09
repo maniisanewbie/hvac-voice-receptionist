@@ -882,3 +882,22 @@ def test_write_limit_is_keyed_by_the_ingress_client_address():
         headers={"origin": "http://testserver", "x-forwarded-for": "198.51.100.4"},
     )
     assert other.status_code == 303
+
+
+def test_admin_error_responses_carry_the_hardening_headers():
+    """A refused request is still rendered by a browser, so it needs the headers too."""
+    from app.main import create_app
+
+    app = create_app()
+    app.state.settings = settings(owner_dashboard_token=TOKEN)
+    app.state.tenants = InMemoryTenantRegistry([shop()])
+    app.state.sms_chat_admin = MemoryAdminService(
+        InMemoryContactMemoryStore(), InMemoryMemoryAdminStore()
+    )
+    client = TestClient(app)
+    refused = client.get("/admin/context")
+    assert refused.status_code in {403, 404, 503}
+    headers = {key.lower(): value for key, value in refused.headers.items()}
+    assert headers.get("x-frame-options") == "DENY"
+    assert headers.get("x-content-type-options") == "nosniff"
+    assert "frame-ancestors 'none'" in headers.get("content-security-policy", "")

@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from app.agent.agent import check_reasoning_model, create_agent
 from app.api.routes import voice_gate
 from app.api.routes.admin import router as admin_router
+from app.api.routes.admin_context import SECURITY_HEADERS
 from app.api.routes.admin_context import router as admin_context_router
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
@@ -306,6 +307,21 @@ def create_app() -> FastAPI:
     app.include_router(dashboard_router)
     app.include_router(admin_router)
     app.include_router(admin_context_router)
+
+    @app.middleware("http")
+    async def _memory_admin_headers(request: Request, call_next):
+        """Security headers on every /admin/context response, errors included.
+
+        The page sets them itself, but a 403, 429 or 404 from the same route is
+        still rendered by a browser, so the frame, sniff and referrer rules
+        belong on those too.
+        """
+        response = await call_next(request)
+        if request.url.path.startswith("/admin/context"):
+            for name, value in SECURITY_HEADERS.items():
+                response.headers.setdefault(name, value)
+        return response
+
     app.include_router(sms_chat_router)
     app.include_router(clients_router)
     # Optional token gate for the browser voice channel; the login routes
