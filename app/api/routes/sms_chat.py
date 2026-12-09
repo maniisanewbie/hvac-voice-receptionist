@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.routes.owner_sms import verified
 from app.core.phone import normalize_e164
+from app.sms_chat.agent import _outbound_event_id
 from app.sms_chat.send import RECEIPT_STATUS, receipt_update
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,9 @@ async def _answer(app, tenant, phone: str, text: str, event_id: str) -> None:
             return
         await agent.process(tenant, sender=phone, text=text, event_id=event_id)
     except Exception as exc:  # a failed reply must never crash the worker
-        logger.warning("SMS chat background reply failed (%s)", type(exc).__name__)
+        logger.warning(
+            "SMS chat background reply failed (%s) for event %s", type(exc).__name__, event_id
+        )
 
 
 @router.post("/webhooks/sms-chat", include_in_schema=False)
@@ -148,6 +151,16 @@ async def sms_chat_webhook(request: Request) -> JSONResponse:
         occurred_at,
     )
     if not stored:
+        # A retry means our first answer never landed. The row is already stored, so
+        # returning "duplicate" would leave the customer in permanent silence. If no
+        # reply was ever recorded for this text, answer it now.
+        answered = await store.event_by_id(tenant.id, _outbound_event_id(event_id))
+        if answered is None:
+            logger.info("SMS chat retry: answering a text that was stored but never answered")
+            task = asyncio.create_task(_answer(request.app, tenant, phone, text.strip(), event_id))
+            _TASKS.add(task)
+            task.add_done_callback(_TASKS.discard)
+            return JSONResponse({"ok": True, "retried": True})
         return JSONResponse({"ok": True, "duplicate": True})
     task = asyncio.create_task(_answer(request.app, tenant, phone, text.strip(), event_id))
     _TASKS.add(task)

@@ -1794,3 +1794,42 @@ async def test_the_owner_texting_their_own_number_is_not_filed_as_a_customer():
     assert (await store.contact(tenant.id, OWNER)).role == "owner"
     await send(agent, tenant, "what are your hours?", event_id="role-cust-1", sender="+15125550123")
     assert (await store.contact(tenant.id, "+15125550123")).role == "customer"
+
+
+def test_a_provider_retry_answers_a_text_that_was_stored_but_never_answered():
+    """Stored, acked, then the reply dies: the retry must answer, not stay silent."""
+    client, store, tenant, signed = make_webhook_client()
+    agent = client.app.state.sms_chat_agent
+    original = agent.process
+    calls = {"n": 0}
+
+    async def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("model down")
+        return await original(*args, **kwargs)
+
+    agent.process = flaky
+    request = signed(inbound_event("wh-retry", text="are you open?"))
+
+    first = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert first.status_code == 200 and first.json().get("queued") is True
+    events = asyncio.run(store.timeline(tenant.id, OWNER, limit=10))
+    assert [item for item in events if item.payload.get("direction") == "outbound"] == []
+
+    retry = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert retry.json().get("retried") is True
+    events = asyncio.run(store.timeline(tenant.id, OWNER, limit=10))
+    outbound = [item for item in events if item.payload.get("direction") == "outbound"]
+    assert len(outbound) == 1 and outbound[0].payload.get("text")
+
+    third = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert third.json().get("duplicate") is True
+    events = asyncio.run(store.timeline(tenant.id, OWNER, limit=10))
+    assert len([item for item in events if item.payload.get("direction") == "outbound"]) == 1
