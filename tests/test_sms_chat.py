@@ -1475,3 +1475,21 @@ async def test_two_writers_on_the_same_shop_field_cannot_both_win():
     memory = await admin.shop_memory("shop-a")
     assert memory.version == 2
     assert memory.fields["hours"] == wins[0].fields["hours"]
+
+
+async def test_a_purge_logs_that_it_destroyed_the_consent_record():
+    """The one row left after a purge has to say what else went with it."""
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    store = InMemoryContactMemoryStore()
+    consent = InMemoryConsentStore()
+    admin_store = InMemoryMemoryAdminStore()
+    admin = MemoryAdminService(store, admin_store, consent)
+    agent = SmsChatAgent(settings(), store, model=OfflineChatModel(), consent=consent)
+    tenant = shop()
+    await send(agent, tenant, "my name is Dana", event_id="purge-log-1")
+    await send(agent, tenant, "STOP", event_id="purge-log-2")
+    await admin.purge_contact(tenant.id, OWNER, actor="mani", note="asked to delete")
+    log = await admin.changelog(tenant.id, limit=5)
+    assert log[0].field == "purge"
+    assert "consent records 1" in log[0].old_value

@@ -676,7 +676,8 @@ class MemoryAdminService:
                 phone,
                 "purge",
                 "delete",
-                f"facts {removed['facts']}, messages {removed['messages']}",
+                f"facts {removed['facts']}, messages {removed['messages']}, "
+                f"consent records {removed['consent']}",
                 "",
                 actor,
                 note,
