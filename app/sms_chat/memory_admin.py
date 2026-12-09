@@ -404,17 +404,19 @@ class MemoryAdminService:
             raise
 
     async def _thread_text(self, tenant_id: str, phone: str, event_id: str) -> str:
-        for event in await self.memory.timeline(tenant_id, phone, limit=500):
-            if event.event_id == event_id:
-                return str(event.payload.get("text", ""))
-        return ""
+        """The stored text of one event, looked up by id.
+
+        Scanning a recent window instead would silently log an empty old value
+        for anything older than the window.
+        """
+        event = await self.memory.event_by_id(tenant_id, event_id)
+        if event is None or event.phone != phone:
+            return ""
+        return str(event.payload.get("text", ""))
 
     async def _job_description(self, tenant_id: str, ref: str) -> str:
-        wanted = ref.strip().removeprefix("REQ-").casefold()
-        for request in await self.memory.requests(tenant_id, limit=100):
-            if request.ref.casefold() == wanted:
-                return request.description
-        return ""
+        request = await self.memory.request_by_ref(tenant_id, ref)
+        return request.description if request is not None else ""
 
     # -- shop
     async def shop_memory(self, tenant_id: str) -> ShopMemory:

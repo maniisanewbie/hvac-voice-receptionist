@@ -199,6 +199,10 @@ class ContactMemoryStore(Protocol):
 
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None: ...
 
+    async def request_by_ref(self, tenant_id: str, ref: str) -> StaffRequest | None: ...
+
+    async def event_by_id(self, tenant_id: str, event_id: str) -> MemoryEvent | None: ...
+
     async def summary(self, tenant_id: str, start: datetime, end: datetime) -> dict[str, int]: ...
 
     async def set_paused(self, tenant_id: str, paused: bool) -> None: ...
@@ -416,6 +420,20 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
                 self._requests[key] = updated
                 return updated
         return None
+
+    async def request_by_ref(self, tenant_id: str, ref: str) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with self._lock:
+            for (tenant, _request_id), request in self._requests.items():
+                if tenant == tenant_id and request.ref.casefold() == wanted:
+                    return request
+        return None
+
+    async def event_by_id(self, tenant_id: str, event_id: str) -> MemoryEvent | None:
+        async with self._lock:
+            return self._events.get((tenant_id, event_id))
 
     async def summary(self, tenant_id: str, start: datetime, end: datetime) -> dict[str, int]:
         async with self._lock:
@@ -779,6 +797,30 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
             )
             row = await cursor.fetchone()
         return _request_from_row(row) if row else None
+
+    async def request_by_ref(self, tenant_id: str, ref: str) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,created_at,updated_at FROM unified_requests "
+                "WHERE tenant=%s AND lower(ref)=%s LIMIT 1",
+                (tenant_id, wanted),
+            )
+            row = await cursor.fetchone()
+        return _request_from_row(row) if row else None
+
+    async def event_by_id(self, tenant_id: str, event_id: str) -> MemoryEvent | None:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT event_id,tenant,phone,kind,channel,payload,occurred_at "
+                "FROM unified_events WHERE tenant=%s AND event_id=%s",
+                (tenant_id, event_id),
+            )
+            row = await cursor.fetchone()
+        return _event_from_row(row) if row else None
 
     async def summary(self, tenant_id: str, start: datetime, end: datetime) -> dict[str, int]:
         async with await self._connection() as conn:

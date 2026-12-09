@@ -1394,3 +1394,56 @@ def test_the_public_host_counts_whichever_header_carries_it():
     assert same_origin(public_in_forwarded) is True
     assert same_origin(public_in_host) is True
     assert same_origin(foreign) is False
+
+
+def test_admin_edit_logs_the_real_old_value_outside_the_recent_window():
+    """The old value comes from the item itself, not from a recent-page scan."""
+    from app.sms_chat.memory_admin import InMemoryMemoryAdminStore, MemoryAdminService
+    from app.unified_sms.store import InMemoryContactMemoryStore
+
+    store = InMemoryContactMemoryStore()
+    admin_store = InMemoryMemoryAdminStore()
+    service = MemoryAdminService(store, admin_store)
+    tenant_id = "demo"
+
+    async def build():
+        oldest = None
+        for index in range(120):
+            request, _created = await store.ensure_request(
+                tenant_id,
+                "+15550000001",
+                f"job number {index}",
+                source="sms",
+                external_id=f"seed-{index}",
+            )
+            oldest = oldest or request
+        await service.edit_job(tenant_id, oldest.ref, "edited job")
+        await store.add_event(
+            tenant_id,
+            "+15550000001",
+            "evt-old",
+            "message",
+            "sms",
+            {"text": "the original text"},
+        )
+        for index in range(510):
+            await store.add_event(
+                tenant_id,
+                "+15550000001",
+                f"filler-{index}",
+                "message",
+                "sms",
+                {"text": "filler"},
+            )
+        await service.edit_thread_message(
+            tenant_id, "+15550000001", "evt-old", "rewritten text"
+        )
+        return await admin_store.changelog(tenant_id, limit=10)
+
+    changes = asyncio.run(build())
+    job = next(item for item in changes if item.scope == "job")
+    thread = next(item for item in changes if item.scope == "thread")
+    assert job.old_value == "job number 0"
+    assert job.new_value == "edited job"
+    assert thread.old_value == "the original text"
+    assert thread.new_value == "rewritten text"
