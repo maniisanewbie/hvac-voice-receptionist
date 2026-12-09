@@ -980,3 +980,116 @@ async def test_consent_history_keeps_the_first_event_and_the_newest():
     assert record.history[0]["event"] == "opt_in"
     assert record.history[-1]["event"] == "help"
     assert record.opt_in_source == "web form" and record.opt_in_at is not None
+
+
+# -- adversarial webhook payloads -------------------------------------------
+
+
+def test_webhook_rejects_an_oversized_body():
+    client, store, tenant, signed = make_webhook_client()
+    request = signed(inbound_event(text="x" * 20000))
+    response = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert response.status_code == 413
+    assert asyncio.run(store.timeline(tenant.id, OWNER, limit=5)) == []
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda event: event["data"].pop("id"),
+        lambda event: event["data"].__setitem__("id", ""),
+        lambda event: event["data"].__setitem__("id", "x" * 200),
+        lambda event: event["data"].pop("payload"),
+        lambda event: event["data"].pop("event_type"),
+    ],
+)
+def test_webhook_rejects_malformed_envelopes(mutate):
+    client, store, tenant, signed = make_webhook_client()
+    event = inbound_event("bad-1")
+    mutate(event)
+    request = signed(event)
+    response = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert response.status_code in {400, 422}
+    assert asyncio.run(store.timeline(tenant.id, OWNER, limit=5)) == []
+
+
+def test_webhook_ignores_outbound_and_non_sms_payloads():
+    client, store, tenant, signed = make_webhook_client()
+    outbound = inbound_event("out-1")
+    outbound["data"]["payload"]["direction"] = "outbound"
+    request = signed(outbound)
+    assert client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    ).json() == {"ok": True}
+
+    mms = inbound_event("mms-1")
+    mms["data"]["payload"]["type"] = "MMS"
+    request = signed(mms)
+    assert client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    ).json() == {"ok": True}
+    assert asyncio.run(store.timeline(tenant.id, OWNER, limit=5)) == []
+
+
+def test_webhook_ignores_a_number_belonging_to_no_shop():
+    client, store, tenant, signed = make_webhook_client()
+    event = inbound_event("other-1")
+    event["data"]["payload"]["to"] = [{"phone_number": "+18885559999"}]
+    request = signed(event)
+    assert client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    ).json() == {"ok": True}
+    assert asyncio.run(store.timeline(tenant.id, OWNER, limit=5)) == []
+
+
+def test_webhook_ignores_a_wrong_messaging_profile():
+    client, store, tenant, signed = make_webhook_client()
+    event = inbound_event("profile-1")
+    event["data"]["payload"]["messaging_profile_id"] = "someone-elses-profile"
+    request = signed(event)
+    assert client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    ).json() == {"ok": True}
+    assert asyncio.run(store.timeline(tenant.id, OWNER, limit=5)) == []
+
+
+def test_webhook_replay_stores_one_row_and_queues_once():
+    client, store, tenant, signed = make_webhook_client()
+    request = signed(inbound_event("replay-1"))
+    first = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    second = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert first.json().get("queued") is True
+    assert second.json().get("duplicate") is True
+    inbound = [
+        event
+        for event in asyncio.run(store.timeline(tenant.id, OWNER, limit=20))
+        if event.payload.get("direction") == "inbound"
+    ]
+    assert len(inbound) == 1
+
+
+def test_receipt_for_an_unknown_message_is_accepted_quietly():
+    client, _store, _tenant, signed = make_webhook_client()
+    receipt = {
+        "data": {
+            "id": "rcpt-1",
+            "event_type": "message.delivered",
+            "payload": {
+                "id": "provider-id-that-does-not-exist",
+                "to": [{"phone_number": OWNER}],
+            },
+        }
+    }
+    request = signed(receipt)
+    response = client.post(
+        "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
+    )
+    assert response.status_code == 200 and response.json() == {"ok": True}
