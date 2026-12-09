@@ -70,6 +70,17 @@ ESCALATION_REPLY = (
     "confirm directly. Reply STOP to opt out."
 )
 RATE_LIMIT_PER_HOUR = 12
+KEYWORD_NOISE_RE = re.compile(r"[^A-Z0-9 ]+")
+
+
+def normalise_keyword(body: str) -> str:
+    """Fold "Stop!", "stop." and " STOP " to the same keyword as "STOP".
+
+    Carriers and people both add punctuation. A compliance keyword that only
+    matches the bare word is a compliance bug, so strip everything that is not
+    a letter, digit or space and collapse the gaps.
+    """
+    return " ".join(KEYWORD_NOISE_RE.sub(" ", (body or "").upper()).split())
 
 NAME_RE = re.compile(
     r"\b(?:my name is|name is|this is)\s+([a-z][a-z' -]{0,58}?)"
@@ -227,55 +238,56 @@ class SmsChatAgent:
             return await self._process(tenant, phone, body, event_id)
 
     async def _process(self, tenant: Tenant, phone: str, body: str, event_id: str) -> ChatResult:
-        if True:
-            keyword = body.upper()
-            if keyword in STOP_WORDS:
-                contact = await self.store.contact(tenant.id, phone)
-                already = bool(contact and contact.opted_out)
-                await self.store.set_opted_out(tenant.id, phone, True)
-                await self._consent(tenant.id, phone, "stop")
-                reply = "" if already else STOP_REPLY
-                if reply:
-                    await self._deliver(tenant, phone, reply, event_id)
-                return ChatResult(
-                    reply=reply,
-                    status="replied" if reply else "opted_out",
-                    opted_out=True,
-                )
-            if keyword in START_WORDS:
-                await self.store.set_opted_out(tenant.id, phone, False)
-                await self._consent(tenant.id, phone, "start")
-                await self._deliver(tenant, phone, START_REPLY, event_id)
-                return ChatResult(reply=START_REPLY, status="replied", opted_out=False)
-
+        keyword = normalise_keyword(body)
+        if keyword in STOP_WORDS:
             contact = await self.store.contact(tenant.id, phone)
-            if contact is not None and contact.opted_out:
-                return ChatResult(status="opted_out", opted_out=True)
-            if await self.store.is_paused(tenant.id):
-                return ChatResult(status="ignored")
-
-            if keyword in {"HELP", "INFO"}:
-                await self._consent(tenant.id, phone, "help")
-                await self._deliver(tenant, phone, HELP_REPLY, event_id)
-                return ChatResult(reply=HELP_REPLY, status="dry_run")
-
-            if await self._over_rate_limit(tenant, phone):
-                return ChatResult(status="ignored")
-
-            await self._remember(tenant, phone, body)
-            if ESCALATION_RE.search(body):
-                status = await self._deliver(tenant, phone, ESCALATION_REPLY, event_id)
-                return ChatResult(
-                    reply=ESCALATION_REPLY,
-                    status="replied" if status == "accepted" else status,
-                )
-            reply = await self._reply(tenant, phone, body)
-            status = await self._deliver(tenant, phone, reply, event_id)
+            already = bool(contact and contact.opted_out)
+            await self.store.set_opted_out(tenant.id, phone, True)
+            await self._consent(tenant.id, phone, "stop")
+            reply = "" if already else STOP_REPLY
+            if reply:
+                await self._deliver(tenant, phone, reply, event_id)
             return ChatResult(
                 reply=reply,
-                status="replied" if status == "accepted" else status,
-                model=getattr(self.model, "name", "offline"),
+                status="replied" if reply else "opted_out",
+                opted_out=True,
             )
+        if keyword in START_WORDS:
+            await self.store.set_opted_out(tenant.id, phone, False)
+            await self._consent(tenant.id, phone, "start")
+            await self._deliver(tenant, phone, START_REPLY, event_id)
+            return ChatResult(reply=START_REPLY, status="replied", opted_out=False)
+
+        contact = await self.store.contact(tenant.id, phone)
+        if contact is not None and contact.opted_out:
+            return ChatResult(status="opted_out", opted_out=True)
+        if await self.store.is_paused(tenant.id):
+            return ChatResult(status="ignored")
+
+        if keyword in {"HELP", "INFO"}:
+            await self._consent(tenant.id, phone, "help")
+            status = await self._deliver(tenant, phone, HELP_REPLY, event_id)
+            return ChatResult(
+                reply=HELP_REPLY, status="replied" if status == "accepted" else status
+            )
+
+        if await self._over_rate_limit(tenant, phone):
+            return ChatResult(status="ignored")
+
+        await self._remember(tenant, phone, body)
+        if ESCALATION_RE.search(body):
+            status = await self._deliver(tenant, phone, ESCALATION_REPLY, event_id)
+            return ChatResult(
+                reply=ESCALATION_REPLY,
+                status="replied" if status == "accepted" else status,
+            )
+        reply = await self._reply(tenant, phone, body)
+        status = await self._deliver(tenant, phone, reply, event_id)
+        return ChatResult(
+            reply=reply,
+            status="replied" if status == "accepted" else status,
+            model=getattr(self.model, "name", "offline"),
+        )
 
     # -- steps --------------------------------------------------------------
     async def _consent(self, tenant_id: str, phone: str, event: str) -> None:
@@ -344,14 +356,12 @@ class SmsChatAgent:
         provider_id = ""
         if self.auto_reply and not self.dry_run and self.send is None:
             status, provider_id = await send_chat_sms(self.settings, tenant, phone, reply, key)
-        elif self.auto_reply and not self.dry_run and self.send is not None:
+        elif self.auto_reply and not self.dry_run:
             try:
                 status = await self.send(tenant, phone, reply, key)
             except Exception as exc:
                 logger.warning("SMS chat send failed (%s)", type(exc).__name__)
                 status = "failed"
-        elif self.auto_reply and not self.dry_run:
-            status = "held_configuration"
         await self.store.add_event(
             tenant.id,
             phone,

@@ -44,6 +44,19 @@ WINDOW_SECONDS = 60
 CONFIRM_WORD = "DELETE"
 _LOG_LIMIT = 50
 _HITS: dict[str, deque[float]] = defaultdict(deque)
+_MAX_CLIENTS = 2000
+
+# The page carries inline CSS only, so the policy can forbid every script.
+SECURITY_HEADERS = {
+    "cache-control": "no-store",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "content-security-policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
 
 
 def _e(value: Any) -> str:
@@ -81,6 +94,10 @@ def _csrf_ok(token: str, supplied: str, *, now: float | None = None) -> bool:
 
 def _rate_ok(key: str, limit: int) -> bool:
     now = time.monotonic()
+    if len(_HITS) > _MAX_CLIENTS:
+        for existing, bucket in list(_HITS.items()):
+            if not bucket or now - bucket[-1] > WINDOW_SECONDS:
+                _HITS.pop(existing, None)
     hits = _HITS[key]
     while hits and now - hits[0] > WINDOW_SECONDS:
         hits.popleft()
@@ -91,6 +108,16 @@ def _rate_ok(key: str, limit: int) -> bool:
 
 
 def _client(request: Request) -> str:
+    """Rate-limit key: the client address the ingress saw, not a spoofable header.
+
+    Azure Container Apps appends the peer address as the last X-Forwarded-For
+    hop, so the last entry is the one we cannot be talked out of. Without the
+    header (tests, direct calls) fall back to the socket peer.
+    """
+    forwarded = request.headers.get("x-forwarded-for", "")
+    hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+    if hops:
+        return hops[-1]
     return request.client.host if request.client else "unknown"
 
 
@@ -428,8 +455,8 @@ def _page(
 &middot; <a href="/admin/context/log?tenant_id={quote(tenant.id)}">Change log JSON</a></p>
 <form method="get" action="/admin/context" class="row">
 <label class="muted" for="tenant_id">Shop</label>
-<select id="tenant_id" name="tenant_id" onchange="this.form.submit()">{options}</select>
-<noscript><button type="submit">Switch</button></noscript>
+<select id="tenant_id" name="tenant_id">{options}</select>
+<button type="submit">Switch</button>
 </form>
 {banner}
 <p class="muted">Shop <code>{_e(tenant.id)}</code> &middot; checked {_e(datetime.now(UTC))}</p>
@@ -495,7 +522,7 @@ async def admin_context_page(request: Request) -> HTMLResponse:
         message=request.query_params.get("msg", ""),
         error=request.query_params.get("err", ""),
     )
-    return HTMLResponse(html, headers={"cache-control": "no-store"})
+    return HTMLResponse(html, headers=dict(SECURITY_HEADERS))
 
 
 @router.get("/admin/context/log", include_in_schema=False)

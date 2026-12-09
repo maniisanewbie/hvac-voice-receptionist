@@ -795,3 +795,90 @@ def test_webhook_accepts_a_delivery_receipt():
         "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
     )
     assert response.status_code == 200 and response.json()["ok"] is True
+
+
+# -- review pass: compliance keywords, admin headers, proxy-aware limits -----
+
+
+@pytest.mark.parametrize("word", ["Stop!", "stop.", "  STOP  ", "Unsubscribe!", "opt-out."])
+async def test_stop_keyword_survives_punctuation(word):
+    store = InMemoryContactMemoryStore()
+    agent = SmsChatAgent(settings(), store, model=OfflineChatModel())
+    tenant = shop()
+    result = await send(agent, tenant, word, event_id=f"stop-{word.strip()}")
+    assert result.opted_out is True
+    contact = await store.contact(tenant.id, OWNER)
+    assert contact is not None and contact.opted_out is True
+    after = await send(agent, tenant, "are you open tomorrow?", event_id=f"after-{word.strip()}")
+    assert after.status == "opted_out" and not after.reply
+
+
+async def test_start_keyword_survives_punctuation():
+    store = InMemoryContactMemoryStore()
+    agent = SmsChatAgent(settings(), store, model=OfflineChatModel())
+    tenant = shop()
+    await send(agent, tenant, "STOP", event_id="stop-1")
+    back = await send(agent, tenant, "Start!", event_id="start-1")
+    assert back.opted_out is False and back.reply
+    contact = await store.contact(tenant.id, OWNER)
+    assert contact is not None and contact.opted_out is False
+
+
+async def test_help_reports_the_real_delivery_status():
+    store = InMemoryContactMemoryStore()
+    sent: list[str] = []
+
+    async def fake_send(tenant, phone, reply, key):
+        sent.append(reply)
+        return "accepted"
+
+    agent = SmsChatAgent(
+        settings(sms_chat_auto_reply=True, sms_chat_dry_run=False),
+        store,
+        model=OfflineChatModel(),
+        send=fake_send,
+    )
+    result = await send(agent, shop(), "help", event_id="help-send-1")
+    assert result.status == "replied" and result.reply in sent
+
+
+def test_admin_page_sends_hardening_headers():
+    client, *_ = make_client()
+    response = client.get("/admin/context")
+    assert response.status_code == 200
+    headers = {key.lower(): value for key, value in response.headers.items()}
+    assert headers["x-frame-options"] == "DENY"
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["referrer-policy"] == "no-referrer"
+    assert "frame-ancestors 'none'" in headers["content-security-policy"]
+    assert "default-src 'none'" in headers["content-security-policy"]
+    body = response.text
+    assert "<script" not in body.lower()
+    assert "onchange" not in body.lower()
+    assert "javascript:" not in body.lower()
+
+
+def test_write_limit_is_keyed_by_the_ingress_client_address():
+    client, _service, _store, tenant = make_client()
+    payload = {
+        "tenant_id": tenant.id,
+        "field": "hours",
+        "value": "8-5",
+        "action": "set",
+        "csrf": _csrf(TOKEN),
+    }
+    flooded = [
+        client.post(
+            "/admin/context/shop",
+            data=payload,
+            headers={"origin": "http://testserver", "x-forwarded-for": "203.0.113.9"},
+        ).status_code
+        for _ in range(65)
+    ]
+    assert 429 in flooded
+    other = client.post(
+        "/admin/context/shop",
+        data=payload,
+        headers={"origin": "http://testserver", "x-forwarded-for": "198.51.100.4"},
+    )
+    assert other.status_code == 303

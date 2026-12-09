@@ -13,11 +13,11 @@ from app.agent.agent import check_reasoning_model, create_agent
 from app.api.routes import voice_gate
 from app.api.routes.admin import router as admin_router
 from app.api.routes.admin_context import router as admin_context_router
-from app.api.routes.sms_chat import router as sms_chat_router
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
 from app.api.routes.owner_sms import router as owner_sms_router
+from app.api.routes.sms_chat import router as sms_chat_router
 from app.api.routes.unified_sms import router as unified_sms_router
 from app.api.routes.voice_gate import router as voice_gate_router
 from app.api.routes.webhooks import router as webhooks_router
@@ -230,12 +230,12 @@ async def _postgres_recovery(
 async def _build_sms_chat(app, settings, unified_store) -> None:
     """Admin memory editor plus the conversational agent (offline by default)."""
     from app.sms_chat.agent import SmsChatAgent
+    from app.sms_chat.consent import InMemoryConsentStore, PostgresConsentStore
     from app.sms_chat.memory_admin import (
         InMemoryMemoryAdminStore,
         MemoryAdminService,
         PostgresMemoryAdminStore,
     )
-    from app.sms_chat.consent import InMemoryConsentStore, PostgresConsentStore
     from app.sms_chat.model import OfflineChatModel
 
     dsn = (
