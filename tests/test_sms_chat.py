@@ -1833,3 +1833,34 @@ def test_a_provider_retry_answers_a_text_that_was_stored_but_never_answered():
     assert third.json().get("duplicate") is True
     events = asyncio.run(store.timeline(tenant.id, OWNER, limit=10))
     assert len([item for item in events if item.payload.get("direction") == "outbound"]) == 1
+
+
+async def test_a_long_text_message_can_be_edited_without_being_cut_down():
+    """A real text can be 1600 characters; the admin must be able to edit all of it."""
+    _agent, store, admin, _admin_store = make_agent()
+    tenant = shop()
+    long_text = "the boiler is making a noise " * 40  # ~1160 characters
+    await store.add_event(
+        tenant.id, OWNER, "long-1", "message", "sms", {"text": long_text}, datetime.now(UTC)
+    )
+    await admin.edit_thread_message(
+        tenant.id, OWNER, "long-1", long_text.strip() + " please", actor="mani"
+    )
+    event = await store.event_by_id(tenant.id, "long-1")
+    assert event.payload["text"].endswith("please")
+    assert len(event.payload["text"]) > 1000
+
+
+async def test_an_over_long_message_edit_is_refused_with_a_clear_reason():
+    _agent, store, admin, _admin_store = make_agent()
+    tenant = shop()
+    await store.add_event(
+        tenant.id, OWNER, "long-2", "message", "sms", {"text": "short"}, datetime.now(UTC)
+    )
+    try:
+        await admin.edit_thread_message(tenant.id, OWNER, "long-2", "x" * 1700, actor="mani")
+    except Exception as exc:
+        assert "1600 characters" in str(exc)
+    else:  # pragma: no cover - the call must raise
+        raise AssertionError("an over-long edit must be refused")
+    assert (await store.event_by_id(tenant.id, "long-2")).payload["text"] == "short"

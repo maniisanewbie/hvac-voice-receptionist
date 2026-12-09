@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
 MAX_VALUE_CHARS = 500
+MAX_THREAD_CHARS = 1600  # an inbound text can be 1600 characters; editing must not shrink it
 MAX_NOTE_CHARS = 200
 MAX_ACTOR_CHARS = 80
 MAX_LOG_ROWS = 200
@@ -89,6 +90,20 @@ def validate_value(value: str, *, required: bool = True) -> str:
     if len(text) > MAX_VALUE_CHARS:
         raise ValidationFailure(f"Values are limited to {MAX_VALUE_CHARS} characters.")
     return text
+
+
+def validate_thread_text(text: str) -> str:
+    """A message body: the same cleaning as a value, but the size a real text can be.
+
+    Capping a thread edit at the shop-field limit meant a long text could not be
+    edited at all: every save was refused, and the box showed it cut in half.
+    """
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        raise ValidationFailure("A message needs some text.")
+    if len(cleaned) > MAX_THREAD_CHARS:
+        raise ValidationFailure(f"Messages are limited to {MAX_THREAD_CHARS} characters.")
+    return cleaned
 
 
 def validate_note(note: str) -> str:
@@ -621,7 +636,7 @@ class MemoryAdminService:
         actor: str = "admin",
         note: str = "",
     ) -> None:
-        text = validate_value(text)
+        text = validate_thread_text(text)
         previous = await self._thread_text(tenant_id, phone, event_id)
         if not await self.memory.edit_event_text(tenant_id, event_id, text):
             raise ValidationFailure("That message was not found for this shop.")

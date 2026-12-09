@@ -284,8 +284,9 @@ def _contact_section(
 <input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
 <input type="hidden" name="phone" value="{_e(contact.phone)}">
 <input type="hidden" name="event_id" value="{_e(event.event_id)}">
-<input class="grow" type="text" name="text"
-  value="{_e(event.payload.get("text", ""))}" maxlength="500">
+<textarea class="grow" name="text" rows="3" maxlength="1600">{_e(
+  event.payload.get("text", "")
+)}</textarea>
 <input type="text" name="note" placeholder="reason" maxlength="200">
 <button name="action" value="edit" type="submit">Save</button>
 <input type="text" name="confirm" placeholder="type DELETE" size="12">
@@ -307,6 +308,7 @@ def _contact_section(
         )
         blocks.append(
             f"""<details class="card"><summary>{_e(contact.phone)} &middot; {_e(state)}
+ &middot; {_e(getattr(contact, "role", "") or "contact")}
  &middot; {len(contact.facts)} facts</summary>
 <h3>Opt-out state: {_e(state)}</h3>
 <form method="post" action="/admin/context/contact" class="row">
