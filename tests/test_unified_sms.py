@@ -503,3 +503,37 @@ def test_wrong_signature_and_non_test_customer_do_not_enter_memory():
         "skipped": "not_in_two_number_test",
     }
     assert store._events == {}
+
+
+def test_login_works_when_the_ingress_hides_the_public_host():
+    """The origin header cannot be matched behind the ingress, so it is logged.
+
+    The token is the actual credential here, so a token-holder still gets in
+    and a wrong token is still refused.
+    """
+    settings = config(unified_sms_viewer_token="viewer-key")
+    tenant = shop()
+    client = TestClient(
+        make_test_app(settings, tenant, InMemoryContactMemoryStore()),
+        base_url="https://testserver",
+    )
+    headers = {
+        "origin": "https://public.example",
+        "host": "10.0.0.7:8000",
+        "x-forwarded-host": "servicering-hvac3--latest.internal",
+    }
+    ok = client.post(
+        "/sms-test/login",
+        data={"token": "viewer-key"},
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    assert ok.cookies.get(COOKIE_NAME) == "viewer-key"
+    wrong = client.post(
+        "/sms-test/login",
+        data={"token": "not-the-token"},
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert wrong.status_code == 403
