@@ -1525,3 +1525,31 @@ async def test_deleting_a_thread_message_restores_it_when_the_log_write_fails():
     restored = await store.event_by_id(tenant.id, "evt-keep")
     assert restored is not None
     assert restored.payload["text"] == "my gate code is 1234"
+
+
+def test_an_admin_write_cannot_reach_another_shop():
+    """A posted tenant_id that is not this shop is refused, not redirected."""
+    client, _service, store, tenant = make_client()
+    response = post(
+        client,
+        "/admin/context/contact",
+        {
+            "tenant_id": "someone-elses-shop",
+            "phone": OWNER,
+            "field": "name",
+            "value": "Injected",
+            "action": "set",
+            "csrf": _csrf(TOKEN),
+        },
+    )
+    assert response.status_code == 404
+    assert asyncio.run(store.contact("someone-elses-shop", OWNER)) is None
+    assert asyncio.run(store.contact(tenant.id, OWNER)) is None
+
+
+def test_the_same_phone_in_two_shops_stays_separate_through_the_admin():
+    _client, service, store, tenant = make_client()
+    asyncio.run(service.edit_contact_fact(tenant.id, OWNER, "name", "Dana"))
+    asyncio.run(service.edit_contact_fact("shop-b", OWNER, "name", "Lee"))
+    assert asyncio.run(store.contact(tenant.id, OWNER)).facts["name"] == "Dana"
+    assert asyncio.run(store.contact("shop-b", OWNER)).facts["name"] == "Lee"
