@@ -322,7 +322,13 @@ class SmsChatAgent:
         return len(recent) > RATE_LIMIT_PER_HOUR
 
     async def _remember(self, tenant: Tenant, phone: str, body: str) -> None:
-        await self.store.upsert_contact(tenant.id, phone, "customer")
+        # The shop owner texting their own number is not a customer. Labelling them
+        # one here would show up in the admin page and in any owner-only decision
+        # that reads the stored role.
+        owner = normalize_e164(tenant.owner_sms.owner_number or "", allow_missing_plus=True)
+        await self.store.upsert_contact(
+            tenant.id, phone, "owner" if owner and owner == phone else "customer"
+        )
         facts = extract_facts(body)
         if facts:
             try:

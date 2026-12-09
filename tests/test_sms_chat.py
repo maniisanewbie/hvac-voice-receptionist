@@ -1785,3 +1785,12 @@ async def test_the_agent_sends_the_reply_it_was_given():
     )
     result = await send(agent, shop(), "how much?", event_id="money-1")
     assert sent == ["It's $250 for the visit."] and result.status == "replied"
+
+
+async def test_the_owner_texting_their_own_number_is_not_filed_as_a_customer():
+    agent, store, _admin, _admin_store = make_agent()
+    tenant = shop()
+    await send(agent, tenant, "what are your hours?", event_id="role-owner-1")
+    assert (await store.contact(tenant.id, OWNER)).role == "owner"
+    await send(agent, tenant, "what are your hours?", event_id="role-cust-1", sender="+15125550123")
+    assert (await store.contact(tenant.id, "+15125550123")).role == "customer"
