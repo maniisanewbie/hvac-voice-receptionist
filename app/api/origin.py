@@ -14,10 +14,25 @@ from urllib.parse import urlsplit
 from fastapi import Request
 
 
-def request_host(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
-    host = forwarded.split(",")[0].strip()
-    return host.split(":")[0].strip().lower()
+def _hostnames(value: str) -> set[str]:
+    names = set()
+    for part in value.split(","):
+        name = part.strip().split(":")[0].strip().lower()
+        if name:
+            names.add(name)
+    return names
+
+
+def request_hosts(request: Request) -> set[str]:
+    """Every hostname this request could legitimately have arrived for.
+
+    Proxies differ: some keep the public name in `Host` and set
+    `X-Forwarded-Host` to the internal address, others do the opposite. Both
+    are candidates, and an attacker cannot make their own origin match either.
+    """
+    names = _hostnames(request.headers.get("host", ""))
+    names |= _hostnames(request.headers.get("x-forwarded-host", ""))
+    return names
 
 
 def same_origin(request: Request) -> bool:
@@ -25,11 +40,11 @@ def same_origin(request: Request) -> bool:
     origin = request.headers.get("origin")
     if not origin:
         return True
-    host = request_host(request)
-    if not host:
+    allowed = request_hosts(request)
+    if not allowed:
         return False
     try:
         parts = urlsplit(origin)
     except ValueError:
         return False
-    return bool(parts.hostname) and parts.hostname.lower() == host
+    return bool(parts.hostname) and parts.hostname.lower() in allowed

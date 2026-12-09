@@ -1356,3 +1356,39 @@ def test_an_origin_with_a_port_matches_the_forwarded_host():
         ],
     }
     assert same_origin(Request(scope)) is True
+
+
+def test_the_public_host_counts_whichever_header_carries_it():
+    from starlette.requests import Request
+
+    from app.api.origin import same_origin
+
+    def request_with(headers):
+        return Request(
+            {"type": "http", "method": "POST", "headers": [(k, v) for k, v in headers]}
+        )
+
+    public_in_forwarded = request_with(
+        [
+            (b"origin", b"https://shop.example.com"),
+            (b"host", b"10.0.0.7:8000"),
+            (b"x-forwarded-host", b"shop.example.com"),
+        ]
+    )
+    public_in_host = request_with(
+        [
+            (b"origin", b"https://shop.example.com"),
+            (b"host", b"shop.example.com"),
+            (b"x-forwarded-host", b"servicering-hvac3--latest.internal:8000"),
+        ]
+    )
+    foreign = request_with(
+        [
+            (b"origin", b"https://evil.example"),
+            (b"host", b"shop.example.com"),
+            (b"x-forwarded-host", b"shop.example.com"),
+        ]
+    )
+    assert same_origin(public_in_forwarded) is True
+    assert same_origin(public_in_host) is True
+    assert same_origin(foreign) is False
