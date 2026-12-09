@@ -195,9 +195,13 @@ class InMemoryMemoryAdminStore:
                 raise ConflictFailure("This shop changed since the page loaded. Reload and retry.")
             fields = dict(self._fields.get(tenant_id, {}))
             old_value = fields.get(field, "")
+            if action == "delete" and field not in fields:
+                raise ValidationFailure("That field is not set.")
+            if self.fail_log:
+                # Checked before the memory changes, so the message the operator
+                # sees matches what actually happened.
+                raise MemoryAdminError("Change log unavailable; the edit was not saved.")
             if action == "delete":
-                if field not in fields:
-                    raise ValidationFailure("That field is not set.")
                 fields.pop(field)
             else:
                 fields[field] = value
@@ -205,8 +209,6 @@ class InMemoryMemoryAdminStore:
             self._versions[tenant_id] = current_version + 1
             self._updated[tenant_id] = utc_now()
             change = _change(tenant_id, "shop", "", field, action, old_value, value, actor, note)
-            if self.fail_log:
-                raise MemoryAdminError("Change log unavailable; the edit was not saved.")
             self._log.setdefault(tenant_id, []).append(change)
             return ShopMemory(
                 tenant_id=tenant_id,

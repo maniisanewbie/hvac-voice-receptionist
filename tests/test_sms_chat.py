@@ -1447,3 +1447,31 @@ def test_admin_edit_logs_the_real_old_value_outside_the_recent_window():
     assert job.new_value == "edited job"
     assert thread.old_value == "the original text"
     assert thread.new_value == "rewritten text"
+
+
+async def test_shop_edit_is_not_applied_when_the_log_write_fails():
+    """A failed log write must leave the shop exactly as it was."""
+    _agent, _store, admin, admin_store = make_agent()
+    await admin.edit_shop("shop-a", "hours", "8-5", expected_version=0)
+    admin_store.fail_log = True
+    with pytest.raises(MemoryAdminError):
+        await admin.edit_shop("shop-a", "hours", "9-6", expected_version=1)
+    memory = await admin.shop_memory("shop-a")
+    assert memory.fields["hours"] == "8-5"
+    assert memory.version == 1
+
+
+async def test_two_writers_on_the_same_shop_field_cannot_both_win():
+    _agent, _store, admin, _admin_store = make_agent()
+    await admin.edit_shop("shop-a", "hours", "8-5", expected_version=0)
+    results = await asyncio.gather(
+        admin.edit_shop("shop-a", "hours", "9-6", expected_version=1),
+        admin.edit_shop("shop-a", "hours", "10-7", expected_version=1),
+        return_exceptions=True,
+    )
+    wins = [item for item in results if not isinstance(item, BaseException)]
+    losses = [item for item in results if isinstance(item, ConflictFailure)]
+    assert len(wins) == 1 and len(losses) == 1
+    memory = await admin.shop_memory("shop-a")
+    assert memory.version == 2
+    assert memory.fields["hours"] == wins[0].fields["hours"]
