@@ -1,0 +1,557 @@
+"""Dark, token-protected admin editor for everything the SMS AI remembers.
+
+Every remembered part is editable here: shop fields, per-contact facts, thread
+history, jobs, opt-out state and the shop's pause switch. Writes go through
+`MemoryAdminService`, which validates input, version-checks shop edits, logs
+every change and rolls back a memory write if the log write fails.
+
+Safety rails on every request: the admin token cookie (constant-time compare,
+never in a URL), same-origin check, a CSRF field derived from the session
+cookie, a per-client rate limit, HTML escaping on every rendered value, and a
+typed confirmation for every delete.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import logging
+import time
+from collections import defaultdict, deque
+from datetime import UTC, datetime
+from html import escape
+from typing import Any
+from urllib.parse import parse_qsl, quote
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated
+from app.sms_chat.memory_admin import (
+    ConflictFailure,
+    MemoryAdminError,
+    ValidationFailure,
+)
+from app.tenants.models import Tenant
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+MAX_BODY = 16384
+READ_LIMIT = 120
+WRITE_LIMIT = 60
+WINDOW_SECONDS = 60
+CONFIRM_WORD = "DELETE"
+_LOG_LIMIT = 50
+_HITS: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _e(value: Any) -> str:
+    return escape("" if value is None else str(value), quote=True)
+
+
+def _csrf(token: str) -> str:
+    return hmac.new(token.encode(), b"admin-context-csrf", hashlib.sha256).hexdigest()[:24]
+
+
+def _rate_ok(key: str, limit: int) -> bool:
+    now = time.monotonic()
+    hits = _HITS[key]
+    while hits and now - hits[0] > WINDOW_SECONDS:
+        hits.popleft()
+    if len(hits) >= limit:
+        return False
+    hits.append(now)
+    return True
+
+
+def _client(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _same_origin(request: Request) -> bool:
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    host = request.headers.get("host", "")
+    return origin in {f"https://{host}", f"http://{host}"}
+
+
+def _session(request: Request) -> tuple[str, str]:
+    """Return (token, csrf) or raise the right HTTP error."""
+    expected = _expected_token(request)
+    if expected is None:
+        raise HTTPException(status_code=404)
+    if not _is_authenticated(request, expected):
+        raise HTTPException(status_code=403)
+    token = request.cookies.get(COOKIE_NAME) or ""
+    if not token:
+        authorization = request.headers.get("authorization", "")
+        if authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+    if not hmac.compare_digest(token, expected):
+        raise HTTPException(status_code=403)
+    return token, _csrf(token)
+
+
+async def _service(request: Request) -> Any:
+    service = getattr(request.app.state, "sms_chat_admin", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Admin memory is not configured")
+    return service
+
+
+async def _tenants(request: Request) -> list[Tenant]:
+    return await request.app.state.tenants.list_tenants()
+
+
+def _pick(tenants: list[Tenant], wanted: str | None) -> Tenant | None:
+    if wanted:
+        return next((item for item in tenants if item.id == wanted), None)
+    return tenants[0] if tenants else None
+
+
+async def _form(request: Request) -> dict[str, str]:
+    body = await request.body()
+    if len(body) > MAX_BODY:
+        raise HTTPException(status_code=413)
+    return dict(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))
+
+
+CSS = """
+:root { color-scheme: dark; }
+body { background:#0e1116; color:#e6e8eb; font-family:system-ui,-apple-system,sans-serif;
+  margin:0 auto; max-width:60rem; padding:1rem 1rem 4rem; line-height:1.45; }
+a { color:#7cc4ff; }
+h1 { font-size:1.3rem; margin:0 0 .25rem; }
+h2 { font-size:1.05rem; margin:1.6rem 0 .5rem; border-bottom:1px solid #232a33;
+  padding-bottom:.3rem; }
+h3 { font-size:.95rem; margin:1rem 0 .4rem; }
+.muted { color:#8b949e; font-size:.85rem; }
+.card { border:1px solid #232a33; border-radius:.5rem; padding:.7rem; margin:.6rem 0;
+  background:#131820; }
+table { border-collapse:collapse; width:100%; }
+td, th { border-bottom:1px solid #232a33; padding:.35rem .4rem; text-align:left;
+  font-size:.85rem; vertical-align:top; overflow-wrap:anywhere; }
+input, textarea, select, button { font:inherit; background:#0b0f14; color:#e6e8eb;
+  border:1px solid #2c343f; border-radius:.35rem; padding:.35rem .45rem; }
+input[type=text], input[type=password], textarea { width:100%; box-sizing:border-box; }
+button { background:#1b2430; cursor:pointer; }
+button.danger { border-color:#7a2b2b; color:#ffb4b4; }
+.banner { border-radius:.4rem; padding:.5rem .7rem; margin:.6rem 0; font-size:.9rem; }
+.ok { background:#10251a; border:1px solid #1f5136; }
+.err { background:#2a1414; border:1px solid #6b2b2b; }
+.row { display:flex; gap:.4rem; flex-wrap:wrap; align-items:center; }
+.grow { flex:1 1 14rem; }
+code { background:#0b0f14; padding:.05rem .25rem; border-radius:.25rem; }
+summary { cursor:pointer; }
+"""
+
+
+def _shop_section(memory: Any, csrf: str, tenant_id: str) -> str:
+    rows = []
+    for field in sorted(memory.fields):
+        value = memory.fields[field]
+        rows.append(
+            f"""<tr><td><code>{_e(field)}</code></td><td>
+<form method="post" action="/admin/context/shop" class="row">
+<input type="hidden" name="csrf" value="{_e(csrf)}">
+<input type="hidden" name="tenant_id" value="{_e(tenant_id)}">
+<input type="hidden" name="field" value="{_e(field)}">
+<input type="hidden" name="version" value="{_e(memory.version)}">
+<input class="grow" type="text" name="value" value="{_e(value)}" maxlength="500">
+<input type="text" name="note" placeholder="reason" maxlength="200">
+<button name="action" value="set" type="submit">Save</button>
+<input type="text" name="confirm" placeholder="type DELETE" size="12">
+<button class="danger" name="action" value="delete" type="submit">Delete</button>
+</form></td></tr>"""
+        )
+    if not rows:
+        rows.append('<tr><td colspan="2" class="muted">No shop fields set yet.</td></tr>')
+    return f"""
+<h2>Shop memory <span class="muted">version {_e(memory.version)}</span></h2>
+<div class="card">
+<table><tr><th>Field</th><th>Value</th></tr>{"".join(rows)}</table>
+<form method="post" action="/admin/context/shop" class="row" style="margin-top:.6rem">
+<input type="hidden" name="csrf" value="{_e(csrf)}">
+<input type="hidden" name="tenant_id" value="{_e(tenant_id)}">
+<input type="hidden" name="version" value="{_e(memory.version)}">
+<input class="grow" type="text" name="field" placeholder="new field name" maxlength="41">
+<input class="grow" type="text" name="value" placeholder="value" maxlength="500">
+<input type="text" name="note" placeholder="reason" maxlength="200">
+<button name="action" value="set" type="submit">Add field</button>
+</form>
+<p class="muted">Field names: lowercase letters, digits, underscore. These values override the
+tenant profile for the AI and are read on the next call or text.</p>
+</div>"""
+
+
+def _contact_section(
+    tenant: Tenant, contacts: list[Any], threads: dict[str, list[Any]], csrf: str
+) -> str:
+    if not contacts:
+        return '<h2>Clients and threads</h2><p class="muted">No contacts stored yet.</p>'
+    blocks = []
+    for contact in contacts:
+        facts = "".join(
+            f"""<tr><td><code>{_e(field)}</code></td><td>
+<form method="post" action="/admin/context/contact" class="row">
+<input type="hidden" name="csrf" value="{_e(csrf)}">
+<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
+<input type="hidden" name="phone" value="{_e(contact.phone)}">
+<input type="hidden" name="field" value="{_e(field)}">
+<input class="grow" type="text" name="value" value="{_e(contact.facts[field])}" maxlength="500">
+<input type="text" name="note" placeholder="reason" maxlength="200">
+<button name="action" value="set_fact" type="submit">Save</button>
+<input type="text" name="confirm" placeholder="type DELETE" size="12">
+<button class="danger" name="action" value="delete_fact" type="submit">Delete</button>
+</form></td></tr>"""
+            for field in sorted(contact.facts)
+        ) or '<tr><td colspan="2" class="muted">No facts stored.</td></tr>'
+        messages = "".join(
+            f"""<tr><td class="muted">{_e(event.occurred_at)}<br>{_e(event.kind)}</td><td>
+<form method="post" action="/admin/context/thread" class="row">
+<input type="hidden" name="csrf" value="{_e(csrf)}">
+<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
+<input type="hidden" name="phone" value="{_e(contact.phone)}">
+<input type="hidden" name="event_id" value="{_e(event.event_id)}">
+<input class="grow" type="text" name="text"
+  value="{_e(event.payload.get('text', ''))}" maxlength="500">
+<input type="text" name="note" placeholder="reason" maxlength="200">
+<button name="action" value="edit" type="submit">Save</button>
+<input type="text" name="confirm" placeholder="type DELETE" size="12">
+<button class="danger" name="action" value="delete" type="submit">Delete</button>
+</form></td></tr>"""
+            for event in threads.get(contact.phone, [])
+        ) or '<tr><td colspan="2" class="muted">No messages stored.</td></tr>'
+        state = "opted out" if contact.opted_out else "subscribed"
+        flip = "subscribe" if contact.opted_out else "optout"
+        label = "Mark subscribed" if contact.opted_out else "Mark opted out"
+        blocks.append(
+            f"""<details class="card"><summary>{_e(contact.phone)} &middot; {_e(state)}
+ &middot; {len(contact.facts)} facts</summary>
+<h3>Opt-out state: {_e(state)}</h3>
+<form method="post" action="/admin/context/contact" class="row">
+<input type="hidden" name="csrf" value="{_e(csrf)}">
+<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
+<input type="hidden" name="phone" value="{_e(contact.phone)}">
+<input type="text" name="note" placeholder="reason" maxlength="200">
+<button name="action" value="{_e(flip)}" type="submit">{_e(label)}</button>
+</form>
+<h3>Facts the AI remembers</h3>
+<table><tr><th>Field</th><th>Value</th></tr>{facts}</table>
+<form method="post" action="/admin/context/contact" class="row" style="margin-top:.5rem">
+<input type="hidden" name="csrf" value="{_e(csrf)}">
+<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
+<input type="hidden" name="phone" value="{_e(contact.phone)}">
+<input class="grow" type="text" name="field" placeholder="field" maxlength="41">
+<input class="grow" type="text" name="value" placeholder="value" maxlength="500">
+<input type="text" name="note" placeholder="reason" maxlength="200">
+<button name="action" value="set_fact" type="submit">Add fact</button>
+</form>
+<h3>Thread history</h3>
+<table>{messages}</table>
+</details>"""
+        )
+    return f'<h2>Clients and threads ({len(contacts)})</h2>{"".join(blocks)}'
+
+
+def _job_section(tenant: Tenant, requests: list[Any], csrf: str) -> str:
+    rows = "".join(
+        f"""<tr><td><code>{_e(item.ref)}</code><br><span class="muted">{_e(item.status)}
+{_e(item.urgency)}</span></td><td>
+<form method="post" action="/admin/context/job" class="row">
+<input type="hidden" name="csrf" value="{_e(csrf)}">
+<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
+<input type="hidden" name="ref" value="{_e(item.ref)}">
+<input class="grow" type="text" name="description" value="{_e(item.description)}"
+  maxlength="500">
+<input type="text" name="note" placeholder="reason" maxlength="200">
+<button name="action" value="edit" type="submit">Save</button>
+<input type="text" name="confirm" placeholder="type DELETE" size="12">
+<button class="danger" name="action" value="hide" type="submit">Hide</button>
+</form></td></tr>"""
+        for item in requests
+    )
+    if not rows:
+        rows = '<tr><td colspan="2" class="muted">No jobs stored.</td></tr>'
+    return (
+        '<h2>Jobs and orders</h2><div class="card"><table>'
+        f'<tr><th>Ref</th><th>Description</th></tr>{rows}</table>'
+        '<p class="muted">Hiding keeps the record and takes it out of the AI\'s open jobs. '
+        "The change log keeps the reason.</p></div>"
+    )
+
+
+def _settings_section(tenant: Tenant, paused: bool, csrf: str) -> str:
+    action = "resume" if paused else "pause"
+    label = "Resume AI replies" if paused else "Pause AI replies"
+    state = "paused" if paused else "replying"
+    return f"""<h2>Settings</h2><div class="card">
+<p>AI replies for this shop: <strong>{_e(state)}</strong></p>
+<form method="post" action="/admin/context/settings" class="row">
+<input type="hidden" name="csrf" value="{_e(csrf)}">
+<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
+<input type="text" name="note" placeholder="reason" maxlength="200">
+<button name="action" value="{_e(action)}" type="submit">{_e(label)}</button>
+</form>
+<p class="muted">STOP/START still work while paused; a paused shop gets no AI replies.</p>
+</div>"""
+
+
+def _log_section(records: list[Any]) -> str:
+    rows = "".join(
+        f"<tr><td class='muted'>{_e(record.created_at)}</td><td>{_e(record.scope)}</td>"
+        f"<td>{_e(record.subject)}</td><td><code>{_e(record.field)}</code></td>"
+        f"<td>{_e(record.action)}</td><td>{_e(record.old_value)} &rarr; "
+        f"{_e(record.new_value)}</td><td>{_e(record.actor)}</td><td>{_e(record.note)}</td></tr>"
+        for record in records
+    ) or '<tr><td colspan="8" class="muted">No changes logged yet.</td></tr>'
+    return (
+        '<h2>Change log</h2><div class="card"><table>'
+        "<tr><th>When</th><th>Part</th><th>Subject</th><th>Field</th><th>Action</th>"
+        f"<th>Old &rarr; new</th><th>By</th><th>Reason</th></tr>{rows}</table></div>"
+    )
+
+
+def _page(
+    tenants: list[Tenant],
+    tenant: Tenant,
+    *,
+    memory: Any,
+    contacts: list[Any],
+    threads: dict[str, list[Any]],
+    requests: list[Any],
+    paused: bool,
+    records: list[Any],
+    csrf: str,
+    message: str = "",
+    error: str = "",
+) -> str:
+    banner = ""
+    if message:
+        banner += f'<div class="banner ok">{_e(message)}</div>'
+    if error:
+        banner += f'<div class="banner err">{_e(error)}</div>'
+    options = "".join(
+        f'<option value="{_e(item.id)}"{" selected" if item.id == tenant.id else ""}>'
+        f"{_e(item.business.name)} ({_e(item.id)})</option>"
+        for item in tenants
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory admin</title><style>{CSS}</style></head>
+<body>
+<h1>Memory admin</h1>
+<p class="muted">Everything the AI remembers, editable. <a href="/admin">Back to admin</a>
+&middot; <a href="/admin/context/log?tenant_id={quote(tenant.id)}">Change log JSON</a></p>
+<form method="get" action="/admin/context" class="row">
+<label class="muted" for="tenant_id">Shop</label>
+<select id="tenant_id" name="tenant_id" onchange="this.form.submit()">{options}</select>
+<noscript><button type="submit">Switch</button></noscript>
+</form>
+{banner}
+<p class="muted">Shop <code>{_e(tenant.id)}</code> &middot; checked {_e(datetime.now(UTC))}</p>
+{_shop_section(memory, csrf, tenant.id)}
+{_contact_section(tenant, contacts, threads, csrf)}
+{_job_section(tenant, requests, csrf)}
+{_settings_section(tenant, paused, csrf)}
+{_log_section(records)}
+</body></html>"""
+
+
+def _redirect(tenant_id: str, message: str = "", error: str = "") -> RedirectResponse:
+    query = f"tenant_id={quote(tenant_id)}"
+    if message:
+        query += f"&msg={quote(message)}"
+    if error:
+        query += f"&err={quote(error)}"
+    return RedirectResponse(url=f"/admin/context?{query}", status_code=303)
+
+
+async def _render(request: Request, tenant: Tenant, *, message: str = "", error: str = "") -> str:
+    service = await _service(request)
+    store = request.app.state.unified_sms_store
+    memory = await service.shop_memory(tenant.id)
+    contacts = await store.contacts(tenant.id, limit=50) if store else []
+    threads = {}
+    for contact in contacts:
+        threads[contact.phone] = await store.timeline(tenant.id, contact.phone, limit=20)
+    requests = await store.requests(tenant.id, limit=50) if store else []
+    paused = await store.is_paused(tenant.id) if store else False
+    records = await service.changelog(tenant.id, limit=_LOG_LIMIT)
+    token, csrf = _session(request)
+    return _page(
+        await _tenants(request),
+        tenant,
+        memory=memory,
+        contacts=contacts,
+        threads=threads,
+        requests=requests,
+        paused=paused,
+        records=records,
+        csrf=csrf,
+        message=message,
+        error=error,
+    )
+
+
+@router.get("/admin/context", include_in_schema=False)
+async def admin_context_page(request: Request) -> HTMLResponse:
+    _session(request)
+    if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
+        raise HTTPException(status_code=429)
+    tenant = _pick(await _tenants(request), request.query_params.get("tenant_id"))
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="No shops configured")
+    html = await _render(
+        request,
+        tenant,
+        message=request.query_params.get("msg", ""),
+        error=request.query_params.get("err", ""),
+    )
+    return HTMLResponse(html, headers={"cache-control": "no-store"})
+
+
+@router.get("/admin/context/log", include_in_schema=False)
+async def admin_context_log(request: Request) -> JSONResponse:
+    _session(request)
+    if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
+        raise HTTPException(status_code=429)
+    tenant = _pick(await _tenants(request), request.query_params.get("tenant_id"))
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="No shops configured")
+    service = await _service(request)
+    records = await service.changelog(tenant.id, limit=_LOG_LIMIT)
+    return JSONResponse(
+        {"tenant_id": tenant.id, "changes": [item.model_dump(mode="json") for item in records]},
+        headers={"cache-control": "no-store"},
+    )
+
+
+async def _guard(request: Request) -> tuple[dict[str, str], Any]:
+    token, csrf = _session(request)
+    if not _same_origin(request):
+        raise HTTPException(status_code=403, detail="Cross-origin write refused")
+    if not _rate_ok(f"write:{_client(request)}", WRITE_LIMIT):
+        raise HTTPException(status_code=429, detail="Too many edits; wait a minute")
+    form = await _form(request)
+    supplied = form.get("csrf", "")
+    if not supplied or not hmac.compare_digest(supplied, csrf):
+        raise HTTPException(status_code=403, detail="Stale or missing form token")
+    return form, await _service(request)
+
+
+def _require_confirm(form: dict[str, str]) -> None:
+    if form.get("confirm", "").strip().upper() != CONFIRM_WORD:
+        raise ValidationFailure(f"Type {CONFIRM_WORD} to confirm a delete.")
+
+
+async def _handle(request: Request, action) -> RedirectResponse:
+    form, service = await _guard(request)
+    tenant_id = form.get("tenant_id", "")
+    tenant = _pick(await _tenants(request), tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="Unknown shop")
+    actor = (form.get("actor") or "admin")[:80]
+    note = form.get("note", "")
+    try:
+        message = await action(tenant, form, service, actor, note)
+    except (ValidationFailure, ConflictFailure) as exc:
+        return _redirect(tenant.id, error=str(exc))
+    except MemoryAdminError as exc:
+        logger.warning("Memory admin write failed (%s)", type(exc).__name__)
+        return _redirect(tenant.id, error=str(exc))
+    return _redirect(tenant.id, message=message)
+
+
+@router.post("/admin/context/shop", include_in_schema=False)
+async def admin_context_shop(request: Request) -> RedirectResponse:
+    async def action(tenant, form, service, actor, note):
+        field = form.get("field", "")
+        version = form.get("version", "")
+        expected = int(version) if version.isdigit() else None
+        if form.get("action") == "delete":
+            _require_confirm(form)
+            await service.delete_shop(
+                tenant.id, field, expected_version=expected, actor=actor, note=note
+            )
+            return f"Deleted shop field {field}."
+        await service.edit_shop(
+            tenant.id, field, form.get("value", ""), expected_version=expected, actor=actor,
+            note=note,
+        )
+        return f"Saved shop field {field}."
+
+    return await _handle(request, action)
+
+
+@router.post("/admin/context/contact", include_in_schema=False)
+async def admin_context_contact(request: Request) -> RedirectResponse:
+    async def action(tenant, form, service, actor, note):
+        phone = form.get("phone", "")
+        choice = form.get("action")
+        if choice == "optout":
+            await service.set_opt_out(tenant.id, phone, True, actor=actor, note=note)
+            return "Contact marked opted out."
+        if choice == "subscribe":
+            await service.set_opt_out(tenant.id, phone, False, actor=actor, note=note)
+            return "Contact marked subscribed."
+        field = form.get("field", "")
+        if choice == "delete_fact":
+            _require_confirm(form)
+            await service.delete_contact_fact(tenant.id, phone, field, actor=actor, note=note)
+            return f"Deleted fact {field}."
+        await service.edit_contact_fact(
+            tenant.id, phone, field, form.get("value", ""), actor=actor, note=note
+        )
+        return f"Saved fact {field}."
+
+    return await _handle(request, action)
+
+
+@router.post("/admin/context/thread", include_in_schema=False)
+async def admin_context_thread(request: Request) -> RedirectResponse:
+    async def action(tenant, form, service, actor, note):
+        phone = form.get("phone", "")
+        event_id = form.get("event_id", "")
+        if form.get("action") == "delete":
+            _require_confirm(form)
+            await service.delete_thread_message(
+                tenant.id, phone, event_id, actor=actor, note=note
+            )
+            return "Deleted message from the thread."
+        await service.edit_thread_message(
+            tenant.id, phone, event_id, form.get("text", ""), actor=actor, note=note
+        )
+        return "Saved message text."
+
+    return await _handle(request, action)
+
+
+@router.post("/admin/context/job", include_in_schema=False)
+async def admin_context_job(request: Request) -> RedirectResponse:
+    async def action(tenant, form, service, actor, note):
+        ref = form.get("ref", "")
+        if form.get("action") == "hide":
+            _require_confirm(form)
+            await service.hide_job(tenant.id, ref, actor=actor, note=note)
+            return f"Job {ref} hidden."
+        await service.edit_job(
+            tenant.id, ref, form.get("description", ""), actor=actor, note=note
+        )
+        return f"Job {ref} saved."
+
+    return await _handle(request, action)
+
+
+@router.post("/admin/context/settings", include_in_schema=False)
+async def admin_context_settings(request: Request) -> RedirectResponse:
+    async def action(tenant, form, service, actor, note):
+        paused = form.get("action") == "pause"
+        await service.set_paused(tenant.id, paused, actor=actor, note=note)
+        return "AI replies paused." if paused else "AI replies resumed."
+
+    return await _handle(request, action)

@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ContactRole = Literal["customer", "owner"]
 EventKind = Literal["message", "call", "request", "event"]
-RequestStatus = Literal["pending_staff_review", "done"]
+RequestStatus = Literal["pending_staff_review", "done", "hidden"]
 OutboundStatus = Literal[
     "draft",
     "confirmed_not_sent_local",

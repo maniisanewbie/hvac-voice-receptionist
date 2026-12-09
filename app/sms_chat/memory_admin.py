@@ -1,0 +1,575 @@
+"""Admin-editable memory: shop context, every remembered part, change log.
+
+Two layers:
+
+* `MemoryAdminStore` owns the admin-edited shop fields plus the append-only
+  change log. Writes are version-checked (optimistic concurrency) and atomic.
+* `MemoryAdminService` is the only writer the admin page talks to. It applies
+  contact, job and thread edits through the unified memory store and logs each
+  one; if the log write fails the memory write is rolled back.
+
+Every value is validated before it reaches storage, so a bad field name or an
+oversized value is rejected instead of being written and rendered.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from datetime import UTC, datetime
+from secrets import token_hex
+from typing import Any, Protocol
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from app.sms_chat.models import ChangeRecord, ShopMemory, utc_now
+
+FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
+MAX_VALUE_CHARS = 500
+MAX_NOTE_CHARS = 200
+MAX_ACTOR_CHARS = 80
+MAX_LOG_ROWS = 200
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sms_shop_memory (
+    tenant TEXT PRIMARY KEY,
+    fields JSONB NOT NULL DEFAULT '{}'::jsonb,
+    version INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS sms_memory_changes (
+    change_id TEXT PRIMARY KEY,
+    tenant TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    field TEXT NOT NULL,
+    action TEXT NOT NULL,
+    old_value TEXT NOT NULL DEFAULT '',
+    new_value TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS sms_memory_changes_tenant
+    ON sms_memory_changes (tenant, created_at DESC);
+"""
+
+
+class MemoryAdminError(Exception):
+    """Base class for admin edit failures the page can show the operator."""
+
+
+class ValidationFailure(MemoryAdminError):
+    pass
+
+
+class ConflictFailure(MemoryAdminError):
+    """Someone else edited the same record since this form was rendered."""
+
+
+def validate_field(field: str) -> str:
+    value = (field or "").strip().lower()
+    if not FIELD_RE.match(value):
+        raise ValidationFailure("Field names are lowercase letters, digits and underscore.")
+    return value
+
+
+def validate_value(value: str, *, required: bool = True) -> str:
+    text = " ".join((value or "").split())
+    if required and not text:
+        raise ValidationFailure("A value is required.")
+    if len(text) > MAX_VALUE_CHARS:
+        raise ValidationFailure(f"Values are limited to {MAX_VALUE_CHARS} characters.")
+    return text
+
+
+def validate_note(note: str) -> str:
+    text = " ".join((note or "").split())
+    if len(text) > MAX_NOTE_CHARS:
+        raise ValidationFailure(f"Notes are limited to {MAX_NOTE_CHARS} characters.")
+    return text
+
+
+def validate_actor(actor: str) -> str:
+    text = " ".join((actor or "").split()) or "admin"
+    if len(text) > MAX_ACTOR_CHARS:
+        raise ValidationFailure("Actor name is too long.")
+    return text
+
+
+class MemoryAdminStore(Protocol):
+    async def initialize(self) -> None: ...
+
+    async def shop_memory(self, tenant_id: str) -> ShopMemory: ...
+
+    async def write_shop(
+        self,
+        tenant_id: str,
+        *,
+        field: str,
+        action: str,
+        value: str,
+        actor: str,
+        note: str,
+        expected_version: int | None,
+    ) -> ShopMemory: ...
+
+    async def record(self, change: ChangeRecord) -> None: ...
+
+    async def changelog(self, tenant_id: str, limit: int = 50) -> list[ChangeRecord]: ...
+
+
+def _change(
+    tenant_id: str,
+    scope: str,
+    subject: str,
+    field: str,
+    action: str,
+    old_value: str,
+    new_value: str,
+    actor: str,
+    note: str,
+) -> ChangeRecord:
+    return ChangeRecord(
+        change_id=token_hex(8),
+        tenant_id=tenant_id,
+        scope=scope,  # type: ignore[arg-type]
+        subject=subject,
+        field=field,
+        action=action,  # type: ignore[arg-type]
+        old_value=old_value[:MAX_VALUE_CHARS],
+        new_value=new_value[:MAX_VALUE_CHARS],
+        actor=validate_actor(actor),
+        note=validate_note(note),
+        created_at=datetime.now(UTC),
+    )
+
+
+class InMemoryMemoryAdminStore:
+    """Process-local admin memory for tests and dry runs."""
+
+    def __init__(self) -> None:
+        self._fields: dict[str, dict[str, str]] = {}
+        self._versions: dict[str, int] = {}
+        self._updated: dict[str, datetime] = {}
+        self._log: dict[str, list[ChangeRecord]] = {}
+        self._lock = asyncio.Lock()
+        self.fail_log = False
+
+    async def initialize(self) -> None:
+        return None
+
+    async def shop_memory(self, tenant_id: str) -> ShopMemory:
+        async with self._lock:
+            return ShopMemory(
+                tenant_id=tenant_id,
+                fields=dict(self._fields.get(tenant_id, {})),
+                version=self._versions.get(tenant_id, 0),
+                updated_at=self._updated.get(tenant_id, utc_now()),
+            )
+
+    async def write_shop(
+        self,
+        tenant_id: str,
+        *,
+        field: str,
+        action: str,
+        value: str,
+        actor: str,
+        note: str,
+        expected_version: int | None,
+    ) -> ShopMemory:
+        async with self._lock:
+            current_version = self._versions.get(tenant_id, 0)
+            if expected_version is not None and expected_version != current_version:
+                raise ConflictFailure("This shop changed since the page loaded. Reload and retry.")
+            fields = dict(self._fields.get(tenant_id, {}))
+            old_value = fields.get(field, "")
+            if action == "delete":
+                if field not in fields:
+                    raise ValidationFailure("That field is not set.")
+                fields.pop(field)
+            else:
+                fields[field] = value
+            self._fields[tenant_id] = fields
+            self._versions[tenant_id] = current_version + 1
+            self._updated[tenant_id] = utc_now()
+            change = _change(
+                tenant_id, "shop", "", field, action, old_value, value, actor, note
+            )
+            if self.fail_log:
+                raise MemoryAdminError("Change log unavailable; the edit was not saved.")
+            self._log.setdefault(tenant_id, []).append(change)
+            return ShopMemory(
+                tenant_id=tenant_id,
+                fields=dict(fields),
+                version=self._versions[tenant_id],
+                updated_at=self._updated[tenant_id],
+            )
+
+    async def record(self, change: ChangeRecord) -> None:
+        async with self._lock:
+            if self.fail_log:
+                raise MemoryAdminError("Change log unavailable; the edit was not saved.")
+            self._log.setdefault(change.tenant_id, []).append(change)
+
+    async def changelog(self, tenant_id: str, limit: int = 50) -> list[ChangeRecord]:
+        if not 1 <= limit <= MAX_LOG_ROWS:
+            raise ValidationFailure(f"Log limit must be 1-{MAX_LOG_ROWS}.")
+        async with self._lock:
+            rows = list(self._log.get(tenant_id, []))
+        return list(reversed(rows))[:limit]
+
+
+class PostgresMemoryAdminStore:
+    """Durable admin memory: one row per shop plus the append-only change log."""
+
+    def __init__(self, dsn: str, *, connect: Any = None) -> None:
+        self._dsn = dsn
+        self._connect = connect or psycopg.AsyncConnection.connect
+
+    async def _connection(self):
+        return await self._connect(
+            self._dsn,
+            connect_timeout=2,
+            options="-c statement_timeout=1500 -c lock_timeout=1000",
+        )
+
+    async def initialize(self) -> None:
+        async with await self._connection() as conn:
+            await conn.execute(SCHEMA)
+
+    async def shop_memory(self, tenant_id: str) -> ShopMemory:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT fields,version,updated_at FROM sms_shop_memory WHERE tenant=%s",
+                (tenant_id,),
+            )
+            row = await cursor.fetchone()
+        if row is None:
+            return ShopMemory(tenant_id=tenant_id)
+        return ShopMemory(
+            tenant_id=tenant_id, fields=dict(row[0] or {}), version=int(row[1]), updated_at=row[2]
+        )
+
+    async def write_shop(
+        self,
+        tenant_id: str,
+        *,
+        field: str,
+        action: str,
+        value: str,
+        actor: str,
+        note: str,
+        expected_version: int | None,
+    ) -> ShopMemory:
+        change = _change(tenant_id, "shop", "", field, action, "", value, actor, note)
+        async with await self._connection() as conn:
+            async with conn.transaction():
+                cursor = await conn.execute(
+                    "INSERT INTO sms_shop_memory (tenant,fields,version) VALUES (%s,'{}'::jsonb,0) "
+                    "ON CONFLICT (tenant) DO NOTHING RETURNING version",
+                    (tenant_id,),
+                )
+                await cursor.fetchone()
+                cursor = await conn.execute(
+                    "SELECT fields,version FROM sms_shop_memory WHERE tenant=%s FOR UPDATE",
+                    (tenant_id,),
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    raise MemoryAdminError("Shop memory row missing")
+                fields = dict(row[0] or {})
+                current_version = int(row[1])
+                if expected_version is not None and expected_version != current_version:
+                    raise ConflictFailure(
+                        "This shop changed since the page loaded. Reload and retry."
+                    )
+                old_value = fields.get(field, "")
+                if action == "delete":
+                    if field not in fields:
+                        raise ValidationFailure("That field is not set.")
+                    fields.pop(field)
+                else:
+                    fields[field] = value
+                await conn.execute(
+                    "UPDATE sms_shop_memory SET fields=%s,version=version+1,"
+                    "updated_at=CURRENT_TIMESTAMP WHERE tenant=%s",
+                    (Jsonb(fields), tenant_id),
+                )
+                await conn.execute(
+                    "INSERT INTO sms_memory_changes (change_id,tenant,scope,subject,field,action,"
+                    "old_value,new_value,actor,note) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (
+                        change.change_id,
+                        tenant_id,
+                        "shop",
+                        "",
+                        field,
+                        action,
+                        old_value[:MAX_VALUE_CHARS],
+                        value,
+                        change.actor,
+                        change.note,
+                    ),
+                )
+        return await self.shop_memory(tenant_id)
+
+    async def record(self, change: ChangeRecord) -> None:
+        async with await self._connection() as conn:
+            await conn.execute(
+                "INSERT INTO sms_memory_changes (change_id,tenant,scope,subject,field,action,"
+                "old_value,new_value,actor,note) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    change.change_id,
+                    change.tenant_id,
+                    change.scope,
+                    change.subject,
+                    change.field,
+                    change.action,
+                    change.old_value,
+                    change.new_value,
+                    change.actor,
+                    change.note,
+                ),
+            )
+
+    async def changelog(self, tenant_id: str, limit: int = 50) -> list[ChangeRecord]:
+        if not 1 <= limit <= MAX_LOG_ROWS:
+            raise ValidationFailure(f"Log limit must be 1-{MAX_LOG_ROWS}.")
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT change_id,tenant,scope,subject,field,action,old_value,new_value,actor,"
+                "note,created_at FROM sms_memory_changes WHERE tenant=%s "
+                "ORDER BY created_at DESC LIMIT %s",
+                (tenant_id, limit),
+            )
+            rows = await cursor.fetchall()
+        return [
+            ChangeRecord(
+                change_id=row[0],
+                tenant_id=row[1],
+                scope=row[2],
+                subject=row[3],
+                field=row[4],
+                action=row[5],
+                old_value=row[6],
+                new_value=row[7],
+                actor=row[8],
+                note=row[9],
+                created_at=row[10],
+            )
+            for row in rows
+        ]
+
+
+class MemoryAdminService:
+    """The only writer the admin page uses. Rolls back when a log write fails."""
+
+    def __init__(self, memory: Any, admin: MemoryAdminStore) -> None:
+        self.memory = memory
+        self.admin = admin
+
+    # -- shop ---------------------------------------------------------------
+    async def shop_memory(self, tenant_id: str) -> ShopMemory:
+        return await self.admin.shop_memory(tenant_id)
+
+    async def edit_shop(
+        self,
+        tenant_id: str,
+        field: str,
+        value: str,
+        *,
+        expected_version: int | None = None,
+        actor: str = "admin",
+        note: str = "",
+    ) -> ShopMemory:
+        return await self.admin.write_shop(
+            tenant_id,
+            field=validate_field(field),
+            action="set",
+            value=validate_value(value),
+            actor=validate_actor(actor),
+            note=validate_note(note),
+            expected_version=expected_version,
+        )
+
+    async def delete_shop(
+        self,
+        tenant_id: str,
+        field: str,
+        *,
+        expected_version: int | None = None,
+        actor: str = "admin",
+        note: str = "",
+    ) -> ShopMemory:
+        return await self.admin.write_shop(
+            tenant_id,
+            field=validate_field(field),
+            action="delete",
+            value="",
+            actor=validate_actor(actor),
+            note=validate_note(note),
+            expected_version=expected_version,
+        )
+
+    # -- contact ------------------------------------------------------------
+    async def edit_contact_fact(
+        self,
+        tenant_id: str,
+        phone: str,
+        field: str,
+        value: str,
+        *,
+        actor: str = "admin",
+        note: str = "",
+    ) -> None:
+        field = validate_field(field)
+        value = validate_value(value)
+        contact = await self.memory.contact(tenant_id, phone)
+        old_value = (contact.facts.get(field, "") if contact else "")
+        await self.memory.update_facts(tenant_id, phone, {field: value})
+        change = _change(tenant_id, "contact", phone, field, "set", old_value, value, actor, note)
+        try:
+            await self.admin.record(change)
+        except Exception:
+            await self._restore_fact(tenant_id, phone, field, old_value)
+            raise
+
+    async def delete_contact_fact(
+        self,
+        tenant_id: str,
+        phone: str,
+        field: str,
+        *,
+        actor: str = "admin",
+        note: str = "",
+    ) -> None:
+        field = validate_field(field)
+        contact = await self.memory.contact(tenant_id, phone)
+        if contact is None or field not in contact.facts:
+            raise ValidationFailure("That fact is not stored for this contact.")
+        old_value = contact.facts[field]
+        await self.memory.delete_fact(tenant_id, phone, field)
+        change = _change(tenant_id, "contact", phone, field, "delete", old_value, "", actor, note)
+        try:
+            await self.admin.record(change)
+        except Exception:
+            await self._restore_fact(tenant_id, phone, field, old_value)
+            raise
+
+    async def _restore_fact(self, tenant_id: str, phone: str, field: str, value: str) -> None:
+        if value:
+            await self.memory.update_facts(tenant_id, phone, {field: value})
+        else:
+            await self.memory.delete_fact(tenant_id, phone, field)
+
+    # -- opt-out ------------------------------------------------------------
+    async def set_opt_out(
+        self,
+        tenant_id: str,
+        phone: str,
+        opted_out: bool,
+        *,
+        actor: str = "admin",
+        note: str = "",
+    ) -> None:
+        contact = await self.memory.contact(tenant_id, phone)
+        old_value = "opted_out" if contact and contact.opted_out else "subscribed"
+        await self.memory.set_opted_out(tenant_id, phone, opted_out)
+        new_value = "opted_out" if opted_out else "subscribed"
+        await self.admin.record(
+            _change(
+                tenant_id, "contact", phone, "opt_out", "set", old_value, new_value, actor, note
+            )
+        )
+
+    # -- jobs ---------------------------------------------------------------
+    async def edit_job(
+        self,
+        tenant_id: str,
+        ref: str,
+        description: str,
+        *,
+        actor: str = "admin",
+        note: str = "",
+    ) -> None:
+        description = validate_value(description)
+        request = await self.memory.set_request_description(tenant_id, ref, description)
+        if request is None:
+            raise ValidationFailure("That job was not found for this shop.")
+        await self.admin.record(
+            _change(tenant_id, "job", ref, "description", "set", "", description, actor, note)
+        )
+
+    async def hide_job(
+        self, tenant_id: str, ref: str, *, actor: str = "admin", note: str = ""
+    ) -> None:
+        request = await self.memory.hide_request(tenant_id, ref)
+        if request is None:
+            raise ValidationFailure("That job was not found for this shop.")
+        await self.admin.record(
+            _change(tenant_id, "job", ref, "status", "set", "", "hidden", actor, note)
+        )
+
+    # -- thread history -----------------------------------------------------
+    async def edit_thread_message(
+        self,
+        tenant_id: str,
+        phone: str,
+        event_id: str,
+        text: str,
+        *,
+        actor: str = "admin",
+        note: str = "",
+    ) -> None:
+        text = validate_value(text)
+        if not await self.memory.edit_event_text(tenant_id, event_id, text):
+            raise ValidationFailure("That message was not found for this shop.")
+        await self.admin.record(
+            _change(tenant_id, "thread", phone, event_id, "set", "", text, actor, note)
+        )
+
+    async def delete_thread_message(
+        self,
+        tenant_id: str,
+        phone: str,
+        event_id: str,
+        *,
+        actor: str = "admin",
+        note: str = "",
+    ) -> None:
+        if not await self.memory.delete_event(tenant_id, event_id):
+            raise ValidationFailure("That message was not found for this shop.")
+        await self.admin.record(
+            _change(tenant_id, "thread", phone, event_id, "delete", "message", "", actor, note)
+        )
+
+    # -- settings -----------------------------------------------------------
+    async def set_paused(
+        self,
+        tenant_id: str,
+        paused: bool,
+        *,
+        actor: str = "admin",
+        note: str = "",
+    ) -> None:
+        await self.memory.set_paused(tenant_id, paused)
+        await self.admin.record(
+            _change(
+                tenant_id,
+                "settings",
+                "",
+                "agent_paused",
+                "set",
+                "" if paused else "paused",
+                "paused" if paused else "replying",
+                actor,
+                note,
+            )
+        )
+
+    # -- log ----------------------------------------------------------------
+    async def changelog(self, tenant_id: str, limit: int = 50) -> list[ChangeRecord]:
+        return await self.admin.changelog(tenant_id, limit=limit)

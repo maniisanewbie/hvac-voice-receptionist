@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from app.agent.agent import check_reasoning_model, create_agent
 from app.api.routes import voice_gate
 from app.api.routes.admin import router as admin_router
+from app.api.routes.admin_context import router as admin_context_router
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
@@ -82,6 +83,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await unified_store.delete_older_than(settings.unified_sms_retention_days)
         app.state.unified_sms_store = unified_store
         app.state.unified_sms_agent = UnifiedSmsAgent(settings, unified_store)
+        await _build_sms_chat(app, settings, unified_store)
     sms_tenants = await app.state.tenants.list_tenants()
     needs_sms_store = settings.owner_sms_enabled or any(
         tenant.owner_sms.enabled
@@ -224,6 +226,46 @@ async def _postgres_recovery(
     logger.error("Postgres call state recovery gave up after %.0f minutes", deadline_seconds / 60)
 
 
+async def _build_sms_chat(app, settings, unified_store) -> None:
+    """Admin memory editor plus the conversational agent (offline by default)."""
+    from app.sms_chat.agent import SmsChatAgent
+    from app.sms_chat.memory_admin import (
+        InMemoryMemoryAdminStore,
+        MemoryAdminService,
+        PostgresMemoryAdminStore,
+    )
+    from app.sms_chat.model import OfflineChatModel
+
+    dsn = (
+        settings.call_state_database_url.get_secret_value()
+        if settings.call_state_database_url is not None
+        else None
+    )
+    durable = isinstance(unified_store, PostgresContactMemoryStore) and dsn is not None
+    admin_store = PostgresMemoryAdminStore(dsn) if durable else InMemoryMemoryAdminStore()
+    async with asyncio.timeout(settings.call_state_timeout_seconds):
+        await admin_store.initialize()
+    service = MemoryAdminService(unified_store, admin_store)
+    model = OfflineChatModel()
+    if settings.sms_chat_enabled and settings.realtime_voice_api_key is not None:
+        from openai import AsyncOpenAI
+
+        from app.sms_chat.model import OpenAIChatModel
+
+        client = AsyncOpenAI(
+            api_key=settings.realtime_voice_api_key.get_secret_value(),
+            max_retries=0,
+            timeout=settings.sms_chat_timeout_seconds,
+        )
+        model = OpenAIChatModel(
+            client, settings.sms_chat_model or settings.openai_reasoning_model
+        )
+    app.state.sms_chat_admin = service
+    app.state.sms_chat_agent = SmsChatAgent(
+        settings, unified_store, model=model, memory_admin=service
+    )
+
+
 async def _unified_sms_retention(store, days: int) -> None:
     while True:
         await asyncio.sleep(24 * 60 * 60)
@@ -257,6 +299,7 @@ def create_app() -> FastAPI:
     # OWNER_DASHBOARD_TOKEN is configured, so it is safe to mount everywhere.
     app.include_router(dashboard_router)
     app.include_router(admin_router)
+    app.include_router(admin_context_router)
     app.include_router(clients_router)
     # Optional token gate for the browser voice channel; the login routes
     # 404 unless BROWSER_CHANNEL_TOKEN is set.

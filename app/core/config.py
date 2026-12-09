@@ -149,6 +149,13 @@ class Settings(BaseSettings):
     unified_sms_viewer_token: SecretStr | None = None
     unified_sms_test_customer_number: str | None = None
     unified_sms_retention_days: int = Field(default=28, ge=1, le=365)
+    sms_chat_enabled: bool = False
+    sms_chat_model: str = Field(default="", max_length=128)
+    sms_chat_auto_reply: bool = False
+    sms_chat_dry_run: bool = True
+    sms_chat_timeout_seconds: float = Field(default=8, ge=0.1, le=15)
+    sms_chat_max_reply_chars: int = Field(default=600, ge=80, le=900)
+    sms_chat_context_max_chars: int = Field(default=4000, ge=500, le=8000)
     # Separate SMS key and two off/dry-run gates. Never reuse the voice key.
     emergency_sms_enabled: bool = False
     emergency_sms_dry_run: bool = True

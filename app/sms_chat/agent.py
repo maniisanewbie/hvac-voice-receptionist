@@ -1,0 +1,292 @@
+"""Conversational SMS agent for shop owners, over shared per-sender memory.
+
+Order of work for every inbound text:
+
+1. Record the inbound event (idempotent on the Telnyx event id). A replay
+   stops here and never sends a second reply.
+2. STOP/START keywords, before any model call and before the opt-out filter.
+3. Opt-out and shop-pause filters.
+4. Per-sender lock, then build context, call the model, cap the reply.
+5. Send (or hold) and record the outbound event.
+
+Nothing here promises a booking, dispatch or purchase, and no model output is
+sent without passing the reply cap.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+from datetime import UTC, datetime
+from typing import Any, Awaitable, Callable, Protocol
+
+from app.core.phone import normalize_e164
+from app.reporting.sms_text import sms_text
+from app.sms_chat.context import build_chat_context
+from app.sms_chat.model import MAX_REPLY_CHARS, OfflineChatModel
+from app.sms_chat.models import ChatResult
+from app.tenants.models import Tenant
+
+logger = logging.getLogger(__name__)
+
+STOP_WORDS = frozenset(
+    {
+        "STOP",
+        "STOPALL",
+        "STOP ALL",
+        "UNSUBSCRIBE",
+        "CANCEL",
+        "END",
+        "QUIT",
+        "REVOKE",
+        "OPT OUT",
+        "OPTOUT",
+        "OPT-OUT",
+    }
+)
+START_WORDS = frozenset({"START", "UNSTOP"})
+STOP_REPLY = "You are opted out of ServiceRing texts for this shop. Reply START to resume."
+START_REPLY = "Texts resumed for this shop. Reply STOP to opt out."
+FALLBACK_REPLY = (
+    "I have your message and saved it to your thread. I cannot answer that from the "
+    "shop record, so the shop will confirm."
+)
+
+NAME_RE = re.compile(
+    r"\b(?:my name is|name is|this is)\s+([a-z][a-z' -]{0,58}?)"
+    r"(?=\s+(?:and|but|my|i)\b|[.,;!?\n]|$)",
+    re.IGNORECASE,
+)
+ADDRESS_RE = re.compile(
+    r"\b(?:service address is|my address is|address is)\s+([0-9][^.\n]{3,179})",
+    re.IGNORECASE,
+)
+
+SendFn = Callable[[Tenant, str, str, str], Awaitable[str]]
+
+
+class MemoryStore(Protocol):
+    async def contact(self, tenant_id: str, phone: str) -> Any: ...
+    async def upsert_contact(self, tenant_id: str, phone: str, role: str) -> Any: ...
+    async def update_facts(self, tenant_id: str, phone: str, facts: dict[str, str]) -> Any: ...
+    async def set_opted_out(self, tenant_id: str, phone: str, opted_out: bool) -> None: ...
+    async def add_event(
+        self,
+        tenant_id: str,
+        phone: str,
+        event_id: str,
+        kind: str,
+        channel: str,
+        payload: dict[str, Any],
+        occurred_at: datetime | None = None,
+    ) -> bool: ...
+    async def timeline(self, tenant_id: str, phone: str, limit: int = 100) -> list[Any]: ...
+    async def requests(self, tenant_id: str, **kwargs: Any) -> list[Any]: ...
+    async def is_paused(self, tenant_id: str) -> bool: ...
+
+
+def extract_facts(text: str) -> dict[str, str]:
+    facts: dict[str, str] = {}
+    name = NAME_RE.search(text)
+    if name:
+        facts["name"] = " ".join(name.group(1).split()).strip(" .")
+    address = ADDRESS_RE.search(text)
+    if address:
+        facts["service_address"] = " ".join(address.group(1).split()).strip(" .")
+    return {key: value for key, value in facts.items() if value}
+
+
+def _outbound_event_id(event_id: str) -> str:
+    return "out:" + hashlib.sha256(event_id.encode()).hexdigest()[:32]
+
+
+class SmsChatAgent:
+    def __init__(
+        self,
+        settings: Any,
+        store: MemoryStore,
+        *,
+        model: Any = None,
+        send: SendFn | None = None,
+        memory_admin: Any = None,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.model = model or OfflineChatModel()
+        self.send = send
+        self.memory_admin = memory_admin
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    # -- settings -----------------------------------------------------------
+    @property
+    def auto_reply(self) -> bool:
+        return bool(getattr(self.settings, "sms_chat_auto_reply", False))
+
+    @property
+    def dry_run(self) -> bool:
+        return bool(getattr(self.settings, "sms_chat_dry_run", True))
+
+    @property
+    def timeout(self) -> float:
+        return float(getattr(self.settings, "sms_chat_timeout_seconds", 8.0))
+
+    @property
+    def max_reply(self) -> int:
+        return int(getattr(self.settings, "sms_chat_max_reply_chars", MAX_REPLY_CHARS))
+
+    @property
+    def max_context(self) -> int:
+        return int(getattr(self.settings, "sms_chat_context_max_chars", 4000))
+
+    # -- concurrency --------------------------------------------------------
+    def _lock(self, tenant_id: str, phone: str) -> asyncio.Lock:
+        key = (tenant_id, phone)
+        lock = self._locks.get(key)
+        if lock is None:
+            if len(self._locks) > 512:
+                for existing, candidate in list(self._locks.items()):
+                    if not candidate.locked():
+                        self._locks.pop(existing, None)
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    # -- main entry point ---------------------------------------------------
+    async def handle(
+        self,
+        tenant: Tenant,
+        *,
+        sender: str,
+        text: str,
+        event_id: str,
+        occurred_at: datetime | None = None,
+        channel: str = "sms",
+    ) -> ChatResult:
+        phone = normalize_e164(sender, allow_missing_plus=True)
+        body = (text or "").strip()
+        if phone is None or not body:
+            return ChatResult(status="ignored")
+        if not 0 < len(event_id) <= 128:
+            raise ValueError("Event id must be 1-128 characters")
+
+        async with self._lock(tenant.id, phone):
+            first = await self.store.add_event(
+                tenant.id,
+                phone,
+                event_id,
+                "message",
+                channel,
+                {
+                    "direction": "inbound",
+                    "from": phone,
+                    "to": tenant.owner_sms.number,
+                    "text": body,
+                },
+                occurred_at or datetime.now(UTC),
+            )
+            if not first:
+                return ChatResult(status="duplicate", duplicate=True)
+
+            keyword = body.upper()
+            if keyword in STOP_WORDS:
+                contact = await self.store.contact(tenant.id, phone)
+                already = bool(contact and contact.opted_out)
+                await self.store.set_opted_out(tenant.id, phone, True)
+                reply = "" if already else STOP_REPLY
+                if reply:
+                    await self._deliver(tenant, phone, reply, event_id)
+                return ChatResult(
+                    reply=reply,
+                    status="replied" if reply else "opted_out",
+                    opted_out=True,
+                )
+            if keyword in START_WORDS:
+                await self.store.set_opted_out(tenant.id, phone, False)
+                await self._deliver(tenant, phone, START_REPLY, event_id)
+                return ChatResult(reply=START_REPLY, status="replied", opted_out=False)
+
+            contact = await self.store.contact(tenant.id, phone)
+            if contact is not None and contact.opted_out:
+                return ChatResult(status="opted_out", opted_out=True)
+            if await self.store.is_paused(tenant.id):
+                return ChatResult(status="ignored")
+
+            await self._remember(tenant, phone, body)
+            reply = await self._reply(tenant, phone, body)
+            status = await self._deliver(tenant, phone, reply, event_id)
+            return ChatResult(
+                reply=reply,
+                status="replied" if status == "accepted" else status,
+                model=getattr(self.model, "name", "offline"),
+            )
+
+    # -- steps --------------------------------------------------------------
+    async def _remember(self, tenant: Tenant, phone: str, body: str) -> None:
+        await self.store.upsert_contact(tenant.id, phone, "customer")
+        facts = extract_facts(body)
+        if facts:
+            try:
+                await self.store.update_facts(tenant.id, phone, facts)
+            except Exception as exc:  # memory enrichment never blocks a reply
+                logger.warning("SMS fact store failed (%s)", type(exc).__name__)
+
+    async def _reply(self, tenant: Tenant, phone: str, body: str) -> str:
+        overrides: dict[str, str] = {}
+        if self.memory_admin is not None:
+            try:
+                memory = await self.memory_admin.shop_memory(tenant.id)
+                overrides = dict(memory.fields)
+            except Exception as exc:
+                logger.warning("Shop memory unavailable (%s)", type(exc).__name__)
+        contact = await self.store.contact(tenant.id, phone)
+        events = await self.store.timeline(tenant.id, phone, limit=40)
+        all_requests = await self.store.requests(tenant.id, limit=50)
+        requests = [item for item in all_requests if item.phone == phone]
+        context = build_chat_context(
+            tenant,
+            sender=phone,
+            shop=overrides,
+            contact=contact,
+            events=events,
+            requests=requests,
+            max_chars=self.max_context,
+        )
+        try:
+            async with asyncio.timeout(self.timeout):
+                answer = (await self.model.reply(context, body)).strip()
+        except Exception as exc:
+            logger.warning("SMS chat model failed (%s)", type(exc).__name__)
+            return FALLBACK_REPLY
+        if not answer:
+            return FALLBACK_REPLY
+        return sms_text(answer, self.max_reply, missing=FALLBACK_REPLY)
+
+    async def _deliver(
+        self, tenant: Tenant, phone: str, reply: str, event_id: str
+    ) -> str:
+        status = "dry_run"
+        if self.auto_reply and not self.dry_run and self.send is not None:
+            try:
+                status = await self.send(tenant, phone, reply, _outbound_event_id(event_id))
+            except Exception as exc:
+                logger.warning("SMS chat send failed (%s)", type(exc).__name__)
+                status = "failed"
+        elif self.auto_reply and not self.dry_run:
+            status = "held_configuration"
+        await self.store.add_event(
+            tenant.id,
+            phone,
+            _outbound_event_id(event_id),
+            "message",
+            "sms",
+            {
+                "direction": "outbound",
+                "from": tenant.owner_sms.number,
+                "to": phone,
+                "text": reply,
+                "status": status,
+            },
+        )
+        return status

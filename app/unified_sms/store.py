@@ -17,6 +17,7 @@ from uuid import uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
+from app.unified_sms.admin_ops import AdminMemoryOpsMixin, PostgresAdminMemoryOpsMixin
 from app.unified_sms.models import Contact, MemoryEvent, OutboundDraft, StaffRequest, utc_now
 
 SCHEMA = """
@@ -223,7 +224,7 @@ class ContactMemoryStore(Protocol):
     async def delete_older_than(self, days: int) -> None: ...
 
 
-class InMemoryContactMemoryStore:
+class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
     """Process-local store for tests and the explicitly ephemeral test page."""
 
     def __init__(self) -> None:
@@ -527,7 +528,7 @@ class InMemoryContactMemoryStore:
             }
 
 
-class PostgresContactMemoryStore:
+class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
     """Durable tenant-scoped memory with retention and one-attempt sends."""
 
     def __init__(self, dsn: str, *, connect: Any = None) -> None:
