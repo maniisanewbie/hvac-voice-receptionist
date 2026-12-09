@@ -301,6 +301,13 @@ def _contact_section(
         state = "opted out" if contact.opted_out else "subscribed"
         flip = "subscribe" if contact.opted_out else "optout"
         label = "Mark subscribed" if contact.opted_out else "Mark opted out"
+        # The confirmation box only matters in the re-subscribe direction.
+        subscribe_confirm = (
+            '<input type="text" name="confirm" placeholder="type SUBSCRIBE to re-subscribe"'
+            ' size="26">'
+            if contact.opted_out
+            else ""
+        )
         blocks.append(
             f"""<details class="card"><summary>{_e(contact.phone)} &middot; {_e(state)}
  &middot; {len(contact.facts)} facts</summary>
@@ -310,7 +317,7 @@ def _contact_section(
 <input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
 <input type="hidden" name="phone" value="{_e(contact.phone)}">
 <input type="text" name="note" placeholder="reason" maxlength="200">
-<input type="text" name="confirm" placeholder="type SUBSCRIBE to re-subscribe" size="26">
+{subscribe_confirm}
 <button name="action" value="{_e(flip)}" type="submit">{_e(label)}</button>
 </form>
 <h3>Facts the AI remembers</h3>

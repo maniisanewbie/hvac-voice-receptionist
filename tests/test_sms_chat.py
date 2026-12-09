@@ -1212,3 +1212,15 @@ def test_a_post_for_an_unknown_shop_is_refused():
     )
     assert response.status_code == 404
     assert asyncio.run(service.shop_memory(tenant.id)).fields == {}
+
+
+def test_the_subscribe_confirmation_box_only_appears_when_it_is_needed():
+    client, _service, store, tenant = make_client()
+    asyncio.run(store.upsert_contact(tenant.id, OWNER, "customer"))
+    subscribed = client.get("/admin/context").text
+    assert "type SUBSCRIBE to re-subscribe" not in subscribed
+
+    asyncio.run(store.set_opted_out(tenant.id, OWNER, True))
+    opted_out = client.get("/admin/context").text
+    assert "type SUBSCRIBE to re-subscribe" in opted_out
+    assert "Mark subscribed" in opted_out
