@@ -537,3 +537,17 @@ def test_login_works_when_the_ingress_hides_the_public_host():
         follow_redirects=False,
     )
     assert wrong.status_code == 403
+
+
+def test_the_sms_test_page_carries_a_policy_that_still_allows_its_own_script():
+    settings = config(unified_sms_viewer_token="viewer-key")
+    client = TestClient(
+        make_test_app(settings, shop(), InMemoryContactMemoryStore()), base_url="https://testserver"
+    )
+    response = client.get("/sms-test/login")
+    assert response.status_code == 200
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    policy = response.headers["content-security-policy"]
+    assert "script-src 'self' 'unsafe-inline'" in policy
+    assert "frame-ancestors 'none'" in policy

@@ -20,6 +20,20 @@ from app.tenants.models import Tenant
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+# The test page runs its own inline script and talks only to its own API, so
+# the policy can be tight without breaking it.
+SECURITY_HEADERS = {
+    "cache-control": "no-store",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "content-security-policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
 STATIC_DIR = Path(__file__).parents[2] / "static"
 COOKIE_NAME = "unified_sms_test_token"
 MAX_BODY = 16384
@@ -95,7 +109,7 @@ def _page() -> str:
 async def login_page(request: Request) -> Response:
     if _expected_token(request) is None:
         raise HTTPException(404)
-    return HTMLResponse(_login_page())
+    return HTMLResponse(_login_page(), headers=dict(SECURITY_HEADERS))
 
 
 @router.post("/sms-test/login", include_in_schema=False)
@@ -107,7 +121,11 @@ async def login(request: Request) -> Response:
     form = await request.form()
     token = form.get("token")
     if not isinstance(token, str) or not compare_digest(token, expected):
-        return HTMLResponse(_login_page("That token did not match."), status_code=403)
+        return HTMLResponse(
+            _login_page("That token did not match."),
+            status_code=403,
+            headers=dict(SECURITY_HEADERS),
+        )
     response = RedirectResponse("/sms-test", status_code=303)
     response.set_cookie(
         COOKIE_NAME,
@@ -126,7 +144,7 @@ async def page(request: Request) -> Response:
         raise HTTPException(404)
     if not _authenticated(request):
         return RedirectResponse("/sms-test/login", status_code=303)
-    return HTMLResponse(_page(), headers={"cache-control": "no-store"})
+    return HTMLResponse(_page(), headers=dict(SECURITY_HEADERS))
 
 
 @router.get("/sms-test/api/state", include_in_schema=False)

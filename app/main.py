@@ -19,6 +19,7 @@ from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
 from app.api.routes.owner_sms import router as owner_sms_router
 from app.api.routes.sms_chat import router as sms_chat_router
+from app.api.routes.unified_sms import SECURITY_HEADERS as SMS_TEST_HEADERS
 from app.api.routes.unified_sms import router as unified_sms_router
 from app.api.routes.voice_gate import router as voice_gate_router
 from app.api.routes.webhooks import router as webhooks_router
@@ -317,8 +318,15 @@ def create_app() -> FastAPI:
         belong on those too.
         """
         response = await call_next(request)
-        if request.url.path.startswith("/admin/context"):
+        path = request.url.path
+        if path.startswith("/admin"):
+            # The owner dashboard renders inline styles only and no scripts, so
+            # the same strict policy as the memory admin applies to it too. The
+            # referrer rule matters most: a dashboard URL can carry the token.
             for name, value in SECURITY_HEADERS.items():
+                response.headers.setdefault(name, value)
+        elif path.startswith("/sms-test"):
+            for name, value in SMS_TEST_HEADERS.items():
                 response.headers.setdefault(name, value)
         return response
 
