@@ -175,7 +175,16 @@ def _change(
     new_value: str,
     actor: str,
     note: str,
+    *,
+    limit: int = MAX_VALUE_CHARS,
 ) -> ChangeRecord:
+    """One change-log row.
+
+    `limit` is the size of the value that was changed, not one number for every
+    part: a shop field or a fact is capped at 500 characters, but a text message
+    can run to 1600, and cutting its old value at 500 would leave the log unable
+    to show what the admin replaced.
+    """
     return ChangeRecord(
         change_id=token_hex(8),
         tenant_id=tenant_id,
@@ -183,8 +192,8 @@ def _change(
         subject=subject,
         field=field,
         action=action,  # type: ignore[arg-type]
-        old_value=old_value[:MAX_VALUE_CHARS],
-        new_value=new_value[:MAX_VALUE_CHARS],
+        old_value=old_value[:limit],
+        new_value=new_value[:limit],
         actor=validate_actor(actor),
         note=validate_note(note),
         created_at=datetime.now(UTC),
@@ -675,7 +684,10 @@ class MemoryAdminService:
             await self.memory.edit_event_text(tenant_id, event_id, previous)
 
         await self._record_or_restore(
-            _change(tenant_id, "thread", phone, event_id, "set", previous, text, actor, note),
+            _change(
+                tenant_id, "thread", phone, event_id, "set", previous, text, actor, note,
+                limit=MAX_THREAD_CHARS,
+            ),
             restore,
         )
 
@@ -714,6 +726,7 @@ class MemoryAdminService:
                 "",
                 actor,
                 note,
+                limit=MAX_THREAD_CHARS,
             ),
             restore,
         )

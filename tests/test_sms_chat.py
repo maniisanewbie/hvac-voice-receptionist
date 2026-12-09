@@ -1946,3 +1946,68 @@ def test_deleting_a_call_entry_logs_its_summary_as_the_old_value():
     log = asyncio.run(build())
     assert log[0].scope == "thread" and log[0].action == "delete"
     assert log[0].old_value == "asked about a service"
+
+
+def test_a_long_message_edit_logs_the_whole_text_not_the_first_500():
+    """The log must be able to show what the admin replaced, at message size."""
+    _agent, store, admin, _admin_store = make_agent()
+    tenant = shop()
+    original = ("the boiler is knocking every morning " * 40).strip()  # ~1500 characters
+    rewritten = ("replaced with a new pump on Friday " * 40).strip()
+    assert len(original) > 1000 and len(rewritten) > 1000
+
+    async def build():
+        await store.add_event(
+            tenant.id, OWNER, "long-log-1", "message", "sms", {"text": original},
+            datetime.now(UTC),
+        )
+        await admin.edit_thread_message(tenant.id, OWNER, "long-log-1", rewritten, actor="mani")
+        return await admin.changelog(tenant.id, limit=5)
+
+    log = asyncio.run(build())
+    entry = next(record for record in log if record.scope == "thread")
+    assert entry.old_value == original
+    assert entry.new_value == rewritten
+
+
+def test_deleting_a_long_message_logs_the_whole_text():
+    _agent, store, admin, _admin_store = make_agent()
+    tenant = shop()
+    long_text = ("the gate code is 1234 and the dog is friendly " * 34).strip()
+    assert 500 < len(long_text) <= 1600
+
+    async def build():
+        await store.add_event(
+            tenant.id, OWNER, "long-log-2", "message", "sms", {"text": long_text},
+            datetime.now(UTC),
+        )
+        await admin.delete_thread_message(tenant.id, OWNER, "long-log-2", actor="mani")
+        return await admin.changelog(tenant.id, limit=5)
+
+    log = asyncio.run(build())
+    entry = next(record for record in log if record.scope == "thread")
+    assert entry.old_value == long_text
+
+
+def test_the_consent_ledger_shows_who_changed_it_and_why():
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    client, _service, _store, tenant = make_client()
+    consent = InMemoryConsentStore()
+    client.app.state.sms_chat_consent = consent
+
+    async def build():
+        await consent.record_opt_in(
+            tenant.id, OWNER, source="sms", wording="Reply STOP to opt out"
+        )
+        await consent.record(tenant.id, OWNER, "stop", note="client texted STOP")
+        await consent.record(
+            tenant.id, OWNER, "start", note="admin mani: client asked to come back by phone"
+        )
+
+    asyncio.run(build())
+    body = client.get("/admin/context").text
+    assert "client texted STOP" in body
+    assert "admin mani: client asked to come back by phone" in body
+    assert "Reply STOP to opt out" in body
+    assert "&middot; stop" in body and "&middot; start" in body

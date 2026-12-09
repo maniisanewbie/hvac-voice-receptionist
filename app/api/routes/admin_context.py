@@ -373,6 +373,32 @@ def _contact_section(
     return f"<h2>Clients and threads ({len(contacts)})</h2>{''.join(blocks)}"
 
 
+def _consent_history(row: Any) -> str:
+    """The last few ledger events for one number: when, what, and why.
+
+    The page showed only a count, so the one thing an owner needs when a
+    compliance question comes up, who changed this person's consent and when,
+    could not be read here at all.
+    """
+    history = list(getattr(row, "history", None) or [])[-5:]
+    if not history:
+        return '<span class="muted">no events</span>'
+    items = []
+    for entry in reversed(history):
+        if not isinstance(entry, dict):
+            continue
+        when = str(entry.get("at") or "")[:19]
+        event = str(entry.get("event") or "")
+        note = str(entry.get("note") or "")
+        line = f"{_e(when)} &middot; {_e(event)}"
+        if note:
+            line += f" &middot; {_e(note)}"
+        items.append(f"<li>{line}</li>")
+    if not items:
+        return '<span class="muted">no events</span>'
+    return '<ul style="margin:.2rem 0 0;padding-left:1rem">' + "".join(items) + "</ul>"
+
+
 def _consent_section(tenant: Tenant, rows: list[Any], csrf: str) -> str:
     if not rows:
         return (
@@ -385,7 +411,7 @@ def _consent_section(tenant: Tenant, rows: list[Any], csrf: str) -> str:
         f'<td data-label="Opt-in source">{_e(row.opt_in_source or "not recorded")}</td>'
         f'<td data-label="Wording shown">{_e(row.opt_in_wording or "")}</td>'
         f'<td data-label="Opted in">{_e(row.opt_in_at or "")}</td>'
-        f'<td data-label="Events">{_e(len(row.history))}</td>'
+        f'<td data-label="Events">{_e(len(row.history))}{_consent_history(row)}</td>'
         f'<td><form method="post" action="/admin/context/purge" class="row">'
         f'<input type="hidden" name="csrf" value="{_e(csrf)}">'
         f'<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">'
