@@ -201,6 +201,10 @@ class ContactMemoryStore(Protocol):
 
     async def request_by_ref(self, tenant_id: str, ref: str) -> StaffRequest | None: ...
 
+    async def set_request_status(
+        self, tenant_id: str, ref: str, status: str
+    ) -> StaffRequest | None: ...
+
     async def event_by_id(self, tenant_id: str, event_id: str) -> MemoryEvent | None: ...
 
     async def summary(self, tenant_id: str, start: datetime, end: datetime) -> dict[str, int]: ...
@@ -429,6 +433,20 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
             for (tenant, _request_id), request in self._requests.items():
                 if tenant == tenant_id and request.ref.casefold() == wanted:
                     return request
+        return None
+
+    async def set_request_status(
+        self, tenant_id: str, ref: str, status: str
+    ) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with self._lock:
+            for key, request in self._requests.items():
+                if request.tenant_id == tenant_id and request.ref.casefold() == wanted:
+                    updated = request.model_copy(update={"status": status, "updated_at": utc_now()})
+                    self._requests[key] = updated
+                    return updated
         return None
 
     async def event_by_id(self, tenant_id: str, event_id: str) -> MemoryEvent | None:
@@ -832,6 +850,23 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
                 "external_id,created_at,updated_at FROM unified_requests "
                 "WHERE tenant=%s AND lower(ref)=%s LIMIT 1",
                 (tenant_id, wanted),
+            )
+            row = await cursor.fetchone()
+        return _request_from_row(row) if row else None
+
+    async def set_request_status(
+        self, tenant_id: str, ref: str, status: str
+    ) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "UPDATE unified_requests SET status=%s,updated_at=CURRENT_TIMESTAMP "
+                "WHERE tenant=%s AND lower(ref)=%s "
+                "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,created_at,updated_at",
+                (status, tenant_id, wanted),
             )
             row = await cursor.fetchone()
         return _request_from_row(row) if row else None

@@ -1493,3 +1493,35 @@ async def test_a_purge_logs_that_it_destroyed_the_consent_record():
     log = await admin.changelog(tenant.id, limit=5)
     assert log[0].field == "purge"
     assert "consent records 1" in log[0].old_value
+
+
+async def test_hiding_a_job_puts_it_back_when_the_log_write_fails():
+    _agent, store, admin, admin_store = make_agent()
+    tenant = shop()
+    request, _ = await store.ensure_request(
+        tenant.id, OWNER, "AC not cooling", source="sms", external_id="hide-1"
+    )
+    admin_store.fail_log = True
+    with pytest.raises(MemoryAdminError):
+        await admin.hide_job(tenant.id, request.ref)
+    after = await store.request_by_ref(tenant.id, request.ref)
+    assert after.status == "pending_staff_review"
+
+
+async def test_deleting_a_thread_message_restores_it_when_the_log_write_fails():
+    _agent, store, admin, admin_store = make_agent()
+    tenant = shop()
+    await store.add_event(
+        tenant.id,
+        OWNER,
+        "evt-keep",
+        "message",
+        "sms",
+        {"direction": "inbound", "text": "my gate code is 1234"},
+    )
+    admin_store.fail_log = True
+    with pytest.raises(MemoryAdminError):
+        await admin.delete_thread_message(tenant.id, OWNER, "evt-keep")
+    restored = await store.event_by_id(tenant.id, "evt-keep")
+    assert restored is not None
+    assert restored.payload["text"] == "my gate code is 1234"

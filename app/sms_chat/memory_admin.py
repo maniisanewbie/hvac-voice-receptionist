@@ -569,11 +569,19 @@ class MemoryAdminService:
     async def hide_job(
         self, tenant_id: str, ref: str, *, actor: str = "admin", note: str = ""
     ) -> None:
+        previous = await self.memory.request_by_ref(tenant_id, ref)
         request = await self.memory.hide_request(tenant_id, ref)
         if request is None:
             raise ValidationFailure("That job was not found for this shop.")
-        await self.admin.record(
-            _change(tenant_id, "job", ref, "status", "set", "", "hidden", actor, note)
+        was = previous.status if previous is not None else ""
+
+        async def restore() -> None:
+            if was:
+                await self.memory.set_request_status(tenant_id, ref, was)
+
+        await self._record_or_restore(
+            _change(tenant_id, "job", ref, "status", "set", was, "hidden", actor, note),
+            restore,
         )
 
     # -- thread history -----------------------------------------------------
@@ -610,10 +618,24 @@ class MemoryAdminService:
         actor: str = "admin",
         note: str = "",
     ) -> None:
-        if not await self.memory.delete_event(tenant_id, event_id):
+        event = await self.memory.event_by_id(tenant_id, event_id)
+        if event is None or not await self.memory.delete_event(tenant_id, event_id):
             raise ValidationFailure("That message was not found for this shop.")
-        await self.admin.record(
-            _change(tenant_id, "thread", phone, event_id, "delete", "message", "", actor, note)
+
+        async def restore() -> None:
+            await self.memory.add_event(
+                tenant_id,
+                event.phone,
+                event.event_id,
+                event.kind,
+                event.channel,
+                dict(event.payload),
+                event.occurred_at,
+            )
+
+        await self._record_or_restore(
+            _change(tenant_id, "thread", phone, event_id, "delete", "message", "", actor, note),
+            restore,
         )
 
     # -- settings -----------------------------------------------------------
