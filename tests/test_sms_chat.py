@@ -624,7 +624,10 @@ async def test_escalation_gets_fixed_reply_without_the_model():
     model = SlowModel(reply="SHOULD NOT BE USED")
     agent = SmsChatAgent(settings(), store, model=model)
     result = await send(agent, shop(), "I was overcharged, I want a refund")
-    assert "the shop will confirm" in result.reply.lower()
+    # The reply may not claim the shop was told: nothing pages the owner, so it says
+    # what actually happened and routes anything urgent to a phone call.
+    assert "saved this to the shop's messages" in result.reply.lower()
+    assert "passed this to the shop" not in result.reply.lower()
     assert model.max_active == 0
 
 

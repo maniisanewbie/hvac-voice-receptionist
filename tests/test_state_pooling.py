@@ -1,5 +1,7 @@
 """Postgres call-state store pooling: one pool per DSN, legacy connect path kept."""
 
+from typing import ClassVar
+
 import app.agent.state as state_module
 from app.agent.intake import CallIntake
 from app.agent.state import PostgresCallStateStore
@@ -20,7 +22,7 @@ class FakeConnection:
 
 
 class FakePool:
-    created: list["FakePool"] = []
+    created: ClassVar[list["FakePool"]] = []
 
     def __init__(self, dsn: str, **kwargs) -> None:
         self.dsn = dsn

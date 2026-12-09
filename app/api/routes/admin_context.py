@@ -28,6 +28,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.api.origin import request_hosts, same_origin
 from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated
+from app.sms_chat.agent import ESCALATION_RE
 from app.sms_chat.memory_admin import (
     MAX_THREAD_CHARS,
     ConflictFailure,
@@ -271,6 +272,13 @@ def _thread_row(event: Any, phone: str, tenant: Tenant, csrf: str) -> str:
     direction = str(payload.get("direction") or "") if isinstance(payload, dict) else ""
     status = str(payload.get("status") or "") if isinstance(payload, dict) else ""
     head = f'<tr><td class="muted">{_e(event.occurred_at)}<br>{_e(kind)}'
+    if direction == "inbound" and kind == "message":
+        # Nothing pages the owner when a client texts, so the thread itself has to make
+        # the urgent ones obvious: the same words the SMS agent escalates on are shown
+        # here, next to the message, instead of the owner having to read every row.
+        hits = sorted({match.group(0).lower() for match in ESCALATION_RE.finditer(content)})
+        if hits:
+            head += f'<br><strong>urgent wording: {_e(", ".join(hits))}</strong>'
     if direction == "outbound" and status:
         # The delivery status is stored on every outbound message. Showing it is the
         # difference between "we replied" and "the client received it": undelivered,

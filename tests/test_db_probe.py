@@ -87,7 +87,7 @@ async def test_probe_all_stages_pass(monkeypatch):
     monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
     monkeypatch.setattr(db_probe.psycopg.AsyncConnection, "connect", staticmethod(fake_connect))
 
-    target, results = await probe_database(DSN)
+    _target, results = await probe_database(DSN)
     assert [r.stage for r in results] == ["dns", "tcp", "tls", "auth"]
     assert all(r.ok for r in results)
 

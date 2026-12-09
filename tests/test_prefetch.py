@@ -50,7 +50,9 @@ def make_deps(calendar) -> AgentDependencies:
 
 
 def future_slot(days: int = 1, hour: int = 9) -> AppointmentSlot:
-    start = (datetime.now(UTC) + timedelta(days=days)).replace(hour=hour, minute=0, second=0, microsecond=0)
+    start = (datetime.now(UTC) + timedelta(days=days)).replace(
+        hour=hour, minute=0, second=0, microsecond=0
+    )
     return AppointmentSlot(start=start, end=start + timedelta(hours=1))
 
 

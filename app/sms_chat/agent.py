@@ -65,8 +65,8 @@ ESCALATION_RE = re.compile(
     re.IGNORECASE,
 )
 ESCALATION_REPLY = (
-    "I have passed this to the shop and saved it to your thread. The shop will "
-    "confirm directly. Reply STOP to opt out."
+    "I have saved this to the shop's messages so they can pick it up. If it is "
+    "urgent or unsafe, please call the shop now. Reply STOP to opt out."
 )
 RATE_LIMIT_PER_HOUR = 12
 KEYWORD_NOISE_RE = re.compile(r"[^A-Z0-9 ]+")
