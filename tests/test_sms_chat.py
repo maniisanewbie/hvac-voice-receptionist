@@ -1124,3 +1124,83 @@ def test_opting_someone_out_needs_no_confirmation():
     )
     assert response.status_code == 303 and "msg=" in response.headers["location"]
     assert asyncio.run(store.contact(tenant.id, OWNER)).opted_out is True
+
+
+# -- hostile pass over the admin page ---------------------------------------
+
+XSS = '<img src=x onerror="alert(1)">'
+
+
+def test_every_editable_field_is_escaped_on_the_page():
+    client, service, store, tenant = make_client()
+    asyncio.run(service.edit_shop(tenant.id, "notes", XSS, actor="admin", note=XSS))
+    asyncio.run(store.upsert_contact(tenant.id, OWNER, "customer"))
+    asyncio.run(service.edit_contact_fact(tenant.id, OWNER, "name", XSS, actor="admin", note=XSS))
+    asyncio.run(
+        store.add_event(
+            tenant.id, OWNER, "xss-1", "message", "sms",
+            {"direction": "inbound", "text": XSS}, datetime.now(UTC),
+        )
+    )
+    asyncio.run(service.edit_thread_message(tenant.id, OWNER, "xss-1", XSS, actor="admin", note=XSS))
+    request, _ = asyncio.run(
+        store.ensure_request(
+            tenant.id, OWNER, "AC not cooling", source="sms", external_id="xss-req"
+        )
+    )
+    asyncio.run(service.edit_job(tenant.id, request.ref, XSS, actor="admin", note=XSS))
+
+    body = client.get("/admin/context").text
+    assert XSS not in body
+    assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in body
+    assert "<img" not in body.lower()
+
+
+def test_a_wrong_form_token_is_refused_and_changes_nothing():
+    client, service, _store, tenant = make_client()
+    response = post(
+        client,
+        "/admin/context/shop",
+        {"tenant_id": tenant.id, "field": "hours", "value": "8-5", "action": "set", "csrf": "123.abc"},
+    )
+    assert response.status_code == 403
+    assert asyncio.run(service.shop_memory(tenant.id)).fields == {}
+
+
+def test_an_expired_form_token_is_refused():
+    client, service, _store, tenant = make_client()
+    import time as time_module
+
+    stale = _csrf(TOKEN, int(time_module.time()) - 4000)
+    response = post(
+        client,
+        "/admin/context/shop",
+        {"tenant_id": tenant.id, "field": "hours", "value": "8-5", "action": "set", "csrf": stale},
+    )
+    assert response.status_code == 403
+    assert asyncio.run(service.shop_memory(tenant.id)).fields == {}
+
+
+def test_read_limit_is_enforced_at_the_edge():
+    client, *_ = make_client()
+    limit = admin_context_module.READ_LIMIT
+    codes = [client.get("/admin/context").status_code for _ in range(limit + 2)]
+    assert codes[:limit] == [200] * limit
+    assert codes[-1] == 429
+
+
+def test_a_post_for_an_unknown_shop_is_refused():
+    client, service, _store, tenant = make_client()
+    response = post(
+        client,
+        "/admin/context/shop",
+        {
+            "tenant_id": "some-other-shop",
+            "field": "hours",
+            "value": "8-5",
+            "action": "set",
+            "csrf": _csrf(TOKEN),
+        },
+    )
+    assert response.status_code == 404
+    assert asyncio.run(service.shop_memory(tenant.id)).fields == {}
