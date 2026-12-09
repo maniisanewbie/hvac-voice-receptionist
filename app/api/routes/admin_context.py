@@ -71,6 +71,10 @@ def _e(value: Any) -> str:
 
 FORM_TTL_SECONDS = 1800
 
+# Delivery statuses an owner has to do something about, rather than a status that
+# means the reply reached the phone company.
+DELIVERY_TROUBLE = {"failed", "undelivered", "filtered", "held_configuration"}
+
 
 def _csrf(token: str, ts: int | None = None) -> str:
     """Form token = timestamp plus an HMAC of that timestamp under the session.
@@ -263,7 +267,20 @@ def _thread_row(event: Any, phone: str, tenant: Tenant, csrf: str) -> str:
     """
     kind = str(getattr(event, "kind", "") or "")
     content = event_content(event)
-    head = f'<tr><td class="muted">{_e(event.occurred_at)}<br>{_e(kind)}</td><td>'
+    payload = getattr(event, "payload", None) or {}
+    direction = str(payload.get("direction") or "") if isinstance(payload, dict) else ""
+    status = str(payload.get("status") or "") if isinstance(payload, dict) else ""
+    head = f'<tr><td class="muted">{_e(event.occurred_at)}<br>{_e(kind)}'
+    if direction == "outbound" and status:
+        # The delivery status is stored on every outbound message. Showing it is the
+        # difference between "we replied" and "the client received it": undelivered,
+        # filtered and failed are the ones an owner has to act on.
+        shown = f"delivery: {_e(status)}"
+        if status.split(":", 1)[0] in DELIVERY_TROUBLE:
+            shown = f"<strong>{shown}</strong>"
+        head += f"<br>{shown}"
+    head += "</td><td>"
+
     hidden = (
         f'<input type="hidden" name="csrf" value="{_e(csrf)}">'
         f'<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">'
@@ -470,7 +487,8 @@ def _settings_section(tenant: Tenant, paused: bool, csrf: str) -> str:
 <input type="text" name="note" placeholder="reason" maxlength="200">
 <button name="action" value="{_e(action)}" type="submit">{_e(label)}</button>
 </form>
-<p class="muted">STOP/START still work while paused; a paused shop gets no AI replies.</p>
+<p class="muted">STOP/START still work while paused. While a shop is paused, incoming
+texts are still saved to the thread above but get no reply at all.</p>
 </div>"""
 
 

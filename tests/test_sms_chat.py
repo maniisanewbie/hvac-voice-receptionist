@@ -2089,3 +2089,40 @@ def test_the_webhook_retries_after_a_failed_send_and_not_after_a_good_one():
         "/webhooks/sms-chat", content=request["content"], headers=request["headers"]
     )
     assert duplicate.json().get("duplicate") is True
+
+
+def test_the_thread_shows_what_happened_to_an_outbound_reply():
+    """'We replied' and 'the client received it' are different things."""
+    client, _service, store, tenant = make_client()
+    asyncio.run(store.upsert_contact(tenant.id, OWNER, "customer"))
+
+    async def build():
+        await store.add_event(
+            tenant.id, OWNER, "out-1", "message", "sms",
+            {"direction": "outbound", "text": "we can come Tuesday", "status": "delivered"},
+            datetime.now(UTC),
+        )
+        await store.add_event(
+            tenant.id, OWNER, "out-2", "message", "sms",
+            {"direction": "outbound", "text": "second try", "status": "undelivered:40003"},
+            datetime.now(UTC),
+        )
+        await store.add_event(
+            tenant.id, OWNER, "in-1", "message", "sms",
+            {"direction": "inbound", "text": "are you open?"},
+            datetime.now(UTC),
+        )
+
+    asyncio.run(build())
+    body = client.get("/admin/context").text
+    assert "delivery: delivered" in body
+    assert "<strong>delivery: undelivered:40003</strong>" in body
+    # An inbound text has no delivery status to show.
+    assert body.count("delivery:") == 2
+
+
+def test_a_paused_shop_says_plainly_that_texts_get_no_reply():
+    client, _service, store, tenant = make_client()
+    asyncio.run(store.set_paused(tenant.id, True))
+    body = client.get("/admin/context").text
+    assert "incoming" in body and "get no reply at all" in body
