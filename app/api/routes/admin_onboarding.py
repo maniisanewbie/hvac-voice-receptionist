@@ -2,8 +2,8 @@
 
 Every action here is a Telnyx call wrapped so the operator sees the provider's
 own words. Buying spends money, so it is the only action that needs a
-confirmation naming the exact quoted amount, and it refuses when that amount no
-longer matches a fresh quote.
+confirmation naming both quoted prices and currency. It checks the live quote again
+before sending an order.
 """
 
 from __future__ import annotations
@@ -42,6 +42,12 @@ QUOTE_TTL_SECONDS = 600
 # (tenant, number) -> (quoted amount, when). A quote older than the TTL cannot
 # authorise a purchase; the page must search again so the price is current.
 _QUOTES: dict[tuple[str, str], tuple[str, float]] = {}
+
+
+def _quote_terms(choice: dict[str, str]) -> str:
+    if "not quoted" in (choice["upfront"], choice["monthly"]):
+        return ""
+    return f"{choice['upfront']} upfront + {choice['monthly']} per month"
 
 
 def _page(body: str, *, title: str = "Shop setup") -> str:
@@ -422,25 +428,32 @@ async def _shop_page(
     if choices is not None:
         if not choices:
             numbers = '<p class="muted">No numbers came back for that search.</p>'
+        cards = ""
         for choice in choices:
-            if choice["upfront"] == "not quoted":
+            terms = _quote_terms(choice)
+            if not terms:
+                cards += (
+                    f'<li class="card"><strong>{_e(choice["number"])}</strong><br>'
+                    '<span class="muted">Purchase unavailable: the carrier did not '
+                    'provide both prices and currency.</span></li>'
+                )
                 continue
-            numbers += (
+            cards += (
                 f'<li class="card"><strong>{_e(choice["number"])}</strong> '
-                f'<span class="pill">{_e(choice["place"])}</span>'
-                f'<br><span class="muted">Today {_e(choice["upfront"])} &middot; '
-                f'then {_e(choice["monthly"])}</span>'
+                f'<br><span class="muted">{_e(terms)}</span>'
                 f"<form method='post' action='/admin/shops/{_e(tenant.id)}/buy'>"
                 f"<input type='hidden' name='csrf' value='{_e(csrf)}'>"
                 f"<input type='hidden' name='number' value='{_e(choice['number'])}'>"
-                f"<input type='hidden' name='quoted' value='{_e(choice['upfront'])}'>"
-                f"<label for='amt-{_e(choice['number'])}'>Type {_e(choice['upfront'])} "
-                "to approve this charge</label>"
+                f"<input type='hidden' name='quoted' value='{_e(terms)}'>"
+                f"<label for='amt-{_e(choice['number'])}'>Type both prices as shown "
+                "to approve this order</label>"
                 f"<input id='amt-{_e(choice['number'])}' type='text' "
-                "name='confirm_amount' maxlength='40' "
-                f"placeholder='{_e(choice['upfront'])}' autocomplete='off'>"
+                "name='confirm_amount' maxlength='100' "
+                "autocomplete='off'>"
                 "<button class='primary' type='submit'>Buy this number</button></form></li>"
             )
+        if cards:
+            numbers += f'<ul class="list">{cards}</ul>'
     live_number = tenant.owner_sms.number or "no number yet"
     bought = next(
         (row["detail"] for row in rows if row["key"] == "number_bought" and row["detail"]),
@@ -467,14 +480,14 @@ async def _shop_page(
         '<input id="area-code" type="text" name="area_code" maxlength="3" value="">'
         '<button type="submit">Search numbers</button></p></form>'
         '<p class="muted">Searching is free and does not reserve a number. '
-        f'Orders require confirming the quoted amount.</p>{numbers}'
+        f'Orders require confirming the upfront and monthly prices.</p>{numbers}'
         if store is not None
         else '<p class="muted">Purchasing is unavailable. It requires a working order '
         'store and a carrier key.</p>'
     )
     body = f"""<h1>{_e(tenant.business.name)}</h1>
 <p class="muted">Shop <code>{_e(tenant.id)}</code>. Everything below is a real carrier
-call; nothing is charged until you type the amount and confirm.</p>
+call; purchases require confirming both prices.</p>
 {_banner(result, success)}
 {message_banner}
 {_note_line(note)}
@@ -529,10 +542,15 @@ async def shop_setup_page(
         )
         if not result.ok:
             return await _shop_page(request, tenant_id, result=result)
-        choices = [c for c in provisioning.number_choices(result) if c["upfront"] != "not quoted"]
+        choices = provisioning.number_choices(result)
         now = time.monotonic()
         for choice in choices:
-            _QUOTES[(tenant_id, choice["number"])] = (choice["upfront"], now)
+            key = (tenant_id, choice["number"])
+            terms = _quote_terms(choice)
+            if terms:
+                _QUOTES[key] = (terms, now)
+            else:
+                _QUOTES.pop(key, None)
     return await _shop_page(request, tenant_id, choices=choices)
 
 
@@ -557,7 +575,7 @@ async def buy_number(request: Request, tenant_id: str) -> Response:
             request,
             tenant.id,
             message="That price is no longer current. Search again and confirm the "
-            "amount shown.",
+            "upfront and monthly prices shown.",
         )
     if form.get("quoted", "").strip() != quoted:
         return await _shop_page(
@@ -576,6 +594,15 @@ async def buy_number(request: Request, tenant_id: str) -> Response:
             message=f"{number} is already on this shop. Nothing was bought.",
         )
     _QUOTES.pop((tenant.id, number), None)
+    fresh = await provisioning.search_numbers(api_key, number=number, limit=8)
+    choices = provisioning.number_choices(fresh) if fresh.ok else []
+    matches = [choice for choice in choices if choice["number"] == number]
+    if len(matches) != 1 or _quote_terms(matches[0]) != quoted:
+        return await _shop_page(
+            request, tenant.id,
+            message="No order was sent. The carrier quote changed or could not be verified. "
+            "Search again and confirm the current upfront and monthly prices.",
+        )
     reference = f"servicering-{uuid.uuid4().hex}"
     try:
         claimed = await store.claim_number_order(tenant.id, number, reference)

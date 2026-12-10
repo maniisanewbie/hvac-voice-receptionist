@@ -188,3 +188,13 @@ async def test_a_plain_text_error_body_is_passed_through():
         result = await buy_number(KEY, "+13175550142", client=client)
 
     assert result.error == "Forbidden: missing numbers scope"
+
+
+async def test_exact_number_quote_sends_full_prefix_and_disables_best_effort():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["filter[phone_number][starts_with]"] == "+13175550142"
+        assert request.url.params["filter[best_effort]"] == "false"
+        return httpx.Response(200, json={"data": {"phone_numbers": []}})
+
+    async with httpx.AsyncClient(transport=transport(handler)) as client:
+        assert (await search_numbers(KEY, number="+13175550142", client=client)).ok

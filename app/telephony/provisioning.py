@@ -13,6 +13,7 @@ fields change with the use case; the response and error text are returned as-is.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -100,14 +101,15 @@ async def _call(
     )
 
 
-def _money(value: Any) -> str | None:
-    if not isinstance(value, dict):
+def _money(amount: Any, currency: Any) -> str | None:
+    if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
         return None
-    amount = value.get("upfront_cost") or value.get("monthly_cost")
-    currency = value.get("currency") or "USD"
-    if amount is None:
+    if type(amount) not in (str, int, float):
         return None
-    return f"{amount} {currency}"
+    text = str(amount)
+    if not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,8})?", text):
+        return None
+    return f"{text} {currency}"
 
 
 async def search_numbers(
@@ -115,6 +117,7 @@ async def search_numbers(
     *,
     country_code: str = "US",
     area_code: str | None = None,
+    number: str | None = None,
     locality: str | None = None,
     limit: int = 10,
     client: httpx.AsyncClient | None = None,
@@ -124,6 +127,9 @@ async def search_numbers(
         "filter[country_code]": country_code,
         "filter[limit]": limit,
     }
+    if number:
+        params["filter[phone_number][starts_with]"] = number
+        params["filter[best_effort]"] = "false"
     if area_code:
         params["filter[national_destination_code]"] = area_code
     if locality:
@@ -134,17 +140,21 @@ async def search_numbers(
 def number_choices(result: Result) -> list[dict[str, str]]:
     """Flatten a search into what the page shows: number, price, place."""
     choices = []
-    for item in result.data.get("phone_numbers") or []:
+    payload = result.data if isinstance(result.data, dict) else {}
+    numbers = payload.get("phone_numbers")
+    for item in numbers if isinstance(numbers, list) else []:
         if not isinstance(item, dict):
             continue
         number = item.get("phone_number")
         if not isinstance(number, str) or not number:
             continue
-        costs = item.get("cost_information") or {}
+        costs = item.get("cost_information")
+        costs = costs if isinstance(costs, dict) else {}
         currency = costs.get("currency")
-        monthly = _money({"monthly_cost": costs.get("monthly_cost"), "currency": currency})
-        upfront = _money({"upfront_cost": costs.get("upfront_cost"), "currency": currency})
-        region = item.get("region_information") or {}
+        monthly = _money(costs.get("monthly_cost"), currency)
+        upfront = _money(costs.get("upfront_cost"), currency)
+        region = item.get("region_information")
+        region = region if isinstance(region, dict) else {}
         place = region.get("region_name") or region.get("city") or ""
         choices.append(
             {

@@ -18,14 +18,22 @@ from app.tenants.registry import InMemoryTenantRegistry
 
 TOKEN = "operator-token"
 PASSWORD = "synthetic-test-password-only"
+TERMS = "1.00 USD upfront + 1.00 USD per month"
+COSTS = {"upfront_cost": "1.00", "monthly_cost": "1.00", "currency": "USD"}
 
 
 @pytest.fixture(autouse=True)
-def _clean_quotes():
-    """No quote survives a test, and no test can inherit a fresh one."""
+def _clean_quotes(monkeypatch):
+    """Isolate quotes and keep the owned-number card off the network."""
+    async def fake_owned(*args, **kwargs):
+        return Result(ok=True, data={"phone_numbers": []})
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "list_owned_numbers", fake_owned)
+    admin_onboarding._OWNED_CACHE.clear()
     admin_onboarding._QUOTES.clear()
     _HITS.clear()
     yield
+    admin_onboarding._OWNED_CACHE.clear()
     admin_onboarding._QUOTES.clear()
     _HITS.clear()
 
@@ -147,8 +155,8 @@ async def test_search_shows_the_price_and_buys_nothing(monkeypatch):
 
     assert page.status_code == 200
     assert "+13175550142" in page.text
-    assert "Today 1.00 USD" in page.text and "then 1.00 USD" in page.text
-    assert "to approve this charge" in page.text
+    assert "1.00 USD upfront + 1.00 USD per month" in page.text
+    assert "to approve this order" in page.text
     assert bought == []
 
 
@@ -165,7 +173,7 @@ async def test_buying_without_the_exact_amount_buys_nothing(monkeypatch):
                     "phone_numbers": [
                         {
                             "phone_number": "+13175550142",
-                            "cost_information": {"upfront_cost": "1.00", "currency": "USD"},
+                            "cost_information": COSTS,
                         }
                     ]
                 },
@@ -185,13 +193,13 @@ async def test_buying_without_the_exact_amount_buys_nothing(monkeypatch):
             data={
                 **form_for(app),
                 "number": "+13175550142",
-                "quoted": "1.00 USD",
+                "quoted": TERMS,
                 "confirm_amount": "1",
             },
         )
         missing = await client.post(
             f"/admin/shops/{tenant.id}/buy",
-            data={**form_for(app), "number": "+13175550142", "quoted": "1.00 USD"},
+            data={**form_for(app), "number": "+13175550142", "quoted": TERMS},
         )
 
     assert wrong.status_code == 200 and "Nothing was bought" in wrong.text
@@ -214,8 +222,8 @@ async def test_a_stale_quote_cannot_authorise_a_purchase(monkeypatch):
             data={
                 **form_for(app),
                 "number": "+13175550142",
-                "quoted": "1.00 USD",
-                "confirm_amount": "1.00 USD",
+                "quoted": TERMS,
+                "confirm_amount": TERMS,
             },
         )
     assert "no longer current" in page.text
@@ -235,7 +243,7 @@ async def test_the_exact_amount_buys_the_number_and_records_the_step(monkeypatch
                     "phone_numbers": [
                         {
                             "phone_number": "+13175550142",
-                            "cost_information": {"upfront_cost": "1.00", "currency": "USD"},
+                            "cost_information": COSTS,
                         }
                     ]
                 },
@@ -255,8 +263,8 @@ async def test_the_exact_amount_buys_the_number_and_records_the_step(monkeypatch
             data={
                 **form_for(app),
                 "number": "+13175550142",
-                "quoted": "1.00 USD",
-                "confirm_amount": "1.00 USD",
+                "quoted": TERMS,
+                "confirm_amount": TERMS,
             },
         )
 
@@ -279,7 +287,7 @@ async def test_a_refused_purchase_shows_telnyx_own_message(monkeypatch):
                     "phone_numbers": [
                         {
                             "phone_number": "+13175550142",
-                            "cost_information": {"upfront_cost": "1.00", "currency": "USD"},
+                            "cost_information": COSTS,
                         }
                     ]
                 },
@@ -300,8 +308,8 @@ async def test_a_refused_purchase_shows_telnyx_own_message(monkeypatch):
             data={
                 **form_for(app),
                 "number": "+13175550142",
-                "quoted": "1.00 USD",
-                "confirm_amount": "1.00 USD",
+                "quoted": TERMS,
+                "confirm_amount": TERMS,
             },
         )
 
@@ -489,7 +497,7 @@ async def test_a_failed_checklist_write_does_not_undo_a_bought_number(monkeypatc
                     "phone_numbers": [
                         {
                             "phone_number": "+13175550142",
-                            "cost_information": {"upfront_cost": "1.00", "currency": "USD"},
+                            "cost_information": COSTS,
                         }
                     ]
                 },
@@ -512,8 +520,8 @@ async def test_a_failed_checklist_write_does_not_undo_a_bought_number(monkeypatc
             data={
                 **form_for(app),
                 "number": "+13175550142",
-                "quoted": "1.00 USD",
-                "confirm_amount": "1.00 USD",
+                "quoted": TERMS,
+                "confirm_amount": TERMS,
             },
         )
     assert response.status_code == 200
@@ -536,7 +544,7 @@ async def test_two_overlapping_buys_order_the_number_once(monkeypatch):
                     "phone_numbers": [
                         {
                             "phone_number": "+13175589999",
-                            "cost_information": {"upfront_cost": "1.00", "currency": "USD"},
+                            "cost_information": COSTS,
                         }
                     ]
                 },
@@ -556,8 +564,8 @@ async def test_two_overlapping_buys_order_the_number_once(monkeypatch):
         form = {
             **form_for(app),
             "number": "+13175589999",
-            "quoted": "1.00 USD",
-            "confirm_amount": "1.00 USD",
+            "quoted": TERMS,
+            "confirm_amount": TERMS,
         }
         first, second = await asyncio.gather(
             client.post(f"/admin/shops/{tenant.id}/buy", data=form),
@@ -585,7 +593,7 @@ async def test_a_number_the_shop_already_owns_is_not_bought_again(monkeypatch):
                     "phone_numbers": [
                         {
                             "phone_number": "+13175589999",
-                            "cost_information": {"upfront_cost": "1.00", "currency": "USD"},
+                            "cost_information": COSTS,
                         }
                     ]
                 },
@@ -606,8 +614,8 @@ async def test_a_number_the_shop_already_owns_is_not_bought_again(monkeypatch):
             data={
                 **form_for(app),
                 "number": "+13175589999",
-                "quoted": "1.00 USD",
-                "confirm_amount": "1.00 USD",
+                "quoted": TERMS,
+                "confirm_amount": TERMS,
             },
         )
     assert calls == []
@@ -621,7 +629,7 @@ async def test_number_order_hold_survives_restart_and_refreshed_quote(monkeypatc
     number = "+13175550142"
     monkeypatch.setattr(admin_onboarding.provisioning, "search_numbers", lambda *a, **k: _done(
         Result(ok=True, data={"phone_numbers": [{"phone_number": number,
-            "cost_information": {"upfront_cost": "1.00", "currency": "USD"}}]})))
+            "cost_information": COSTS}]})))
     called = []
 
     async def buy(key, number, *, reference):
@@ -633,8 +641,8 @@ async def test_number_order_hold_survives_restart_and_refreshed_quote(monkeypatc
 
     monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", buy)
     path = f"/admin/shops/{tenant.id}"
-    form = {**form_for(app), "number": number, "quoted": "1.00 USD",
-            "confirm_amount": "1.00 USD"}
+    form = {**form_for(app), "number": number, "quoted": TERMS,
+            "confirm_amount": TERMS}
     async with client_for(app) as client:
         await client.get(path, params={"area_code": "317"})
         page = await client.post(path + "/buy", data=form)
@@ -678,8 +686,76 @@ async def test_number_purchase_controls_and_post_fail_closed_without_durable_sto
         page = await client.get(path, params={"area_code": "317"})
         refused = await client.post(path + "/buy", data={
             **form_for(app), "number": "+13175550142",
-            "quoted": "1.00 USD", "confirm_amount": "1.00 USD",
+            "quoted": TERMS, "confirm_amount": TERMS,
         })
     assert "Search numbers" not in page.text
     assert "Purchasing is unavailable" in page.text
     assert "Number purchasing is unavailable" in refused.text
+
+
+
+@pytest.mark.parametrize("omitted", ["monthly_cost", "upfront_cost", "currency"])
+async def test_incomplete_quote_never_enables_buy(monkeypatch, omitted):
+    app, tenant = build()
+    number = "+13175550142"
+    costs = {"upfront_cost": "1.00", "monthly_cost": "2.00", "currency": "USD"}
+    costs.pop(omitted)
+    quote = Result(ok=True, data={"phone_numbers": [
+        {"phone_number": number, "cost_information": costs},
+    ]})
+    monkeypatch.setattr(
+        admin_onboarding.provisioning, "search_numbers", lambda *a, **k: _done(quote)
+    )
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("order submitted on incomplete terms")
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", forbidden)
+    path = f"/admin/shops/{tenant.id}"
+    terms = "1.00 USD upfront + 2.00 USD per month"
+    async with client_for(app) as client:
+        page = await client.get(path, params={"area_code": "317"})
+        post = await client.post(path + "/buy", data={
+            **form_for(app), "number": number, "quoted": terms, "confirm_amount": terms,
+        })
+    assert "carrier did not provide both prices and currency" in page.text
+    assert "Buy this number" not in page.text
+    assert "no longer current" in post.text
+    assert not app.state.setup_store.orders
+
+
+@pytest.mark.parametrize(("field", "new_value"), [
+    ("upfront_cost", "1.50"), ("monthly_cost", "2.50"), ("currency", "CAD"),
+    ("monthly_cost", None), ("phone_number", "+13175550143"),
+])
+async def test_purchase_rechecks_exact_number_and_every_term(monkeypatch, field, new_value):
+    app, tenant = build()
+    number = "+13175550142"
+    costs = {"upfront_cost": "1.00", "monthly_cost": "2.00", "currency": "USD"}
+    seen = []
+
+    async def search(key, **kw):
+        seen.append(kw)
+        row = {"phone_number": number, "cost_information": costs.copy()}
+        if kw.get("number"):
+            target = row if field == "phone_number" else row["cost_information"]
+            target[field] = new_value
+        return Result(ok=True, data={"phone_numbers": [row]})
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("order submitted after terms changed")
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "search_numbers", search)
+    monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", forbidden)
+    path = f"/admin/shops/{tenant.id}"
+    terms = "1.00 USD upfront + 2.00 USD per month"
+    async with client_for(app) as client:
+        page = await client.get(path, params={"area_code": "317"})
+        assert "Buy this number" in page.text
+        post = await client.post(path + "/buy", data={
+            **form_for(app), "number": number, "quoted": terms, "confirm_amount": terms,
+        })
+    assert seen == [{"area_code": "317", "limit": 8}, {"number": number, "limit": 8}]
+    assert "No order was sent" in post.text
+    assert "confirm the current upfront and monthly prices" in post.text
+    assert not app.state.setup_store.orders
