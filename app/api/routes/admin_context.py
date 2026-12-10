@@ -266,7 +266,8 @@ def _context_form(memory: Any, csrf: str, tenant: Any) -> str:
 <input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
 <input type="hidden" name="version" value="{_e(memory.version)}">
 <input type="hidden" name="field" value="{_e(key)}">
-<input class="grow" id="ctx-{_e(key)}" type="text" name="value" value="{_e(shown)}" maxlength="500">
+<input class="grow" id="ctx-{_e(key)}" type="text" name="value" value="{_e(shown)}"
+ placeholder="{_e("" if shown else "not set yet")}" maxlength="500">
 <input type="text" name="note" placeholder="reason" maxlength="200">
 <button name="action" value="set" type="submit">Save</button>{reset}
 </form></td></tr>"""
