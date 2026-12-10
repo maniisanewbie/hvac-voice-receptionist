@@ -741,6 +741,8 @@ class UnifiedSmsAgent:
         phone = normalize_e164(report.caller_number or "", allow_missing_plus=True)
         if phone is None:
             return None
+        known = await self.store.contact(tenant_id, phone)
+        report.caller_is_new = known is None
         await self.store.upsert_contact(tenant_id, phone, "customer")
         facts: dict[str, str] = {"callback_phone": report.intake.callback_phone or phone}
         if report.intake.caller_name:

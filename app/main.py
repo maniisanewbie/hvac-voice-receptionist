@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
@@ -20,6 +21,7 @@ from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
 from app.api.routes.owner_sms import router as owner_sms_router
+from app.api.routes.recording import router as recording_router
 from app.api.routes.sms_chat import router as sms_chat_router
 from app.api.routes.unified_sms import SECURITY_HEADERS as SMS_TEST_HEADERS
 from app.api.routes.unified_sms import router as unified_sms_router
@@ -145,6 +147,38 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         recovery = getattr(app.state, "call_state_recovery", None)
         if recovery is not None:
             resources.push_async_callback(_stop_task, recovery)
+        if settings.recording_enabled:
+            from app.reporting import recordings as recording_index
+            from app.voice.notice import resolve_recording_notice
+
+            index = recording_index.index_for(settings)
+            if index is None:
+                index = recording_index.InMemoryRecordingIndex()
+            recording_index.set_index(index)
+            try:
+                async with asyncio.timeout(settings.call_state_timeout_seconds):
+                    await index.initialize()
+            except Exception as exc:
+                logger.warning("Recording index unavailable (%s)", type(exc).__name__)
+            if settings.call_state_database_url is None:
+                logger.warning(
+                    "RECORDING_ENABLED without Postgres: recording links will not "
+                    "survive a restart."
+                )
+            if resolve_recording_notice(settings) is None:
+                logger.error(
+                    "RECORDING_ENABLED but the notice clip is missing or unreadable; "
+                    "add it before taking calls."
+                )
+            if settings.telnyx_api_key is None:
+                logger.error(
+                    "RECORDING_ENABLED without TELNYX_API_KEY: recordings cannot be "
+                    "found, linked or deleted."
+                )
+            retention_watch = asyncio.create_task(
+                _recording_retention(index, settings)
+            )
+            resources.push_async_callback(_stop_task, retention_watch)
         if settings.unified_sms_enabled and app.state.unified_sms_store is not None:
             retention_watch = asyncio.create_task(
                 _unified_sms_retention(
@@ -328,6 +362,41 @@ async def _build_sms_chat(app, settings, unified_store) -> None:
     )
 
 
+async def _recording_retention_pass(index, settings, *, now=None) -> list[tuple[str, str]]:
+    """Delete every recording past the window once; returns (id, status) pairs."""
+    api_key = settings.telnyx_api_key
+    if api_key is None:
+        return []
+    from app.telephony.recordings_api import delete_recording
+
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=settings.recording_retention_days)
+    try:
+        due = await index.due_for_delete(cutoff)
+    except Exception as exc:
+        logger.warning("Recording retention scan failed (%s)", type(exc).__name__)
+        return []
+    outcomes: list[tuple[str, str]] = []
+    for recording_id in due:
+        status = await delete_recording(api_key.get_secret_value(), recording_id)
+        if status in {"deleted", "missing"}:
+            try:
+                await index.mark_deleted(recording_id)
+            except Exception as exc:
+                logger.warning("Recording retention mark failed (%s)", type(exc).__name__)
+        logger.info("Recording retention: %s -> %s", recording_id[:8], status)
+        outcomes.append((recording_id, status))
+    return outcomes
+
+
+async def _recording_retention(index, settings) -> None:
+    """Daily delete of recordings past the window, logged one by one."""
+    if settings.telnyx_api_key is None:
+        return
+    while True:
+        await _recording_retention_pass(index, settings)
+        await asyncio.sleep(24 * 60 * 60)
+
+
 async def _unified_sms_retention(store, days: int) -> None:
     while True:
         await asyncio.sleep(24 * 60 * 60)
@@ -363,6 +432,9 @@ def create_app() -> FastAPI:
     app.include_router(admin_router)
     app.include_router(admin_context_router)
     app.include_router(admin_shops_router)
+    # The owner's recording link. 404s with a plain message while recording is
+    # switched off, so it is safe to mount everywhere.
+    app.include_router(recording_router)
     app.include_router(admin_inbox_router)
 
     @app.middleware("http")

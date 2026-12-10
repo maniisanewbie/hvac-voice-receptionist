@@ -10,6 +10,29 @@ import unicodedata
 from app.reporting.report import CallReport
 
 SUMMARY_SMS_LIMIT = 306  # Two concatenated GSM-7 segments, 153 characters each.
+ALERT_LIMIT = 160  # One GSM-7 segment: the owner alert that carries a link.
+
+# Words that make a call worth hearing rather than reading. Kept short and
+# literal so the rule is predictable; the urgency and first-time signals in
+# `wants_recording_link` do the rest.
+COMPLAINT_WORDS = (
+    "complain",
+    "angry",
+    "furious",
+    "refund",
+    "damage",
+    "broke",
+    "rude",
+    "no show",
+    "never showed",
+    "overcharg",
+    "lawsuit",
+    "attorney",
+    "unhappy",
+    "terrible",
+    "worst",
+    "still waiting",
+)
 
 
 def sms_text(value: str | None, limit: int, *, missing: str = "not given") -> str:
@@ -65,3 +88,50 @@ def summary_sms(report: CallReport) -> str:
     available = SUMMARY_SMS_LIMIT - len(head) - len(tail)
     assert available >= 30
     return head + sms_text(details, available) + tail
+
+
+def wants_recording_link(report: CallReport) -> bool:
+    """Whether this call is worth a recording link in the owner's text.
+
+    Urgent and emergency calls, complaints, and a first-time caller get the
+    link. A routine job does not: the text already carries what the shop
+    needs, and one segment is the budget.
+    """
+    intake = report.intake
+    if (intake.urgency or "") in {"urgent", "emergency"}:
+        return True
+    if report.caller_is_new:
+        return True
+    text = " ".join(
+        filter(None, (intake.issue_summary, intake.message_for_staff, report.summary))
+    ).lower()
+    return any(word in text for word in COMPLAINT_WORDS)
+
+
+def alert_sms(report: CallReport, link: str) -> str:
+    """One segment: what matters first, the recording link last."""
+    intake = report.intake
+    flag = {"emergency": "EMERGENCY", "urgent": "URGENT"}.get(intake.urgency or "", "")
+    if not flag and report.caller_is_new:
+        flag = "NEW CALLER"
+    head = " ".join(
+        part
+        for part in (
+            flag,
+            sms_text(report.business_name, 18),
+            sms_text(intake.caller_name, 16),
+        )
+        if part
+    )
+    room = ALERT_LIMIT - len(link) - 1
+    candidates = [
+        f"{head}. {sms_text(intake.service_address, 30)}: "
+        f"{sms_text(intake.issue_summary, 60)}.",
+        f"{head}. {sms_text(intake.issue_summary, 60)}.",
+        f"{head}. {sms_text(intake.issue_summary, 24)}.",
+        f"{sms_text(head, max(8, room - 1))}.",
+    ]
+    for body in candidates:
+        if len(body) <= room:
+            return f"{body} {link}"
+    return link

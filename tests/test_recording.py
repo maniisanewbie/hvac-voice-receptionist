@@ -46,7 +46,21 @@ async def test_record_start_posts_channels_and_format_with_bearer() -> None:
     assert ok is True
     assert seen["url"].endswith(f"/calls/{CALL_CONTROL_ID}/actions/record_start")
     assert seen["authorization"] == "Bearer key-1"
-    assert seen["json"] == {"channels": "dual", "format": "mp3"}
+    assert seen["json"] == {"channels": "dual", "format": "mp3", "max_length": 1800}
+
+
+async def test_record_start_bounds_the_file_to_the_call_cap() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["json"] = json.loads(request.read())
+        return httpx.Response(200, json={"data": {}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await start_call_recording(
+            CALL_CONTROL_ID, api_key="key-1", max_length_seconds=900, client=client
+        )
+    assert seen["json"]["max_length"] == 900
 
 
 async def test_record_start_rejection_returns_false() -> None:

@@ -106,6 +106,19 @@ class Settings(BaseSettings):
     recording_enabled: bool = False
     recording_channels: Literal["single", "dual"] = "dual"
     recording_format: Literal["wav", "mp3"] = "mp3"
+    # Recordings are deleted this many days after the call, by a daily job.
+    recording_retention_days: int = Field(default=30, ge=1, le=365)
+    # The owner's link is a short code in a text; it stops working after this.
+    recording_link_ttl_seconds: int = Field(default=86400, ge=300, le=2592000)
+    # Spoken once at the start of the call, inside the recording, before the
+    # approved greeting. Raw mono PCM16 little-endian at 24 kHz, like the
+    # greeting clip. Empty or missing means recording must not be switched on.
+    recording_notice_file: str = ""
+    recording_notice_seconds: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    # Public origin the owner's phone can reach, e.g.
+    # https://servicering-hvac3.<region>.azurecontainerapps.io. No trailing
+    # slash. Empty means no recording link is texted.
+    public_base_url: str | None = None
 
     # Browser voice channel safeguards. Unset/zero keeps local development
     # open; set them before exposing a keyed deployment publicly. The token

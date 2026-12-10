@@ -36,6 +36,7 @@ async def start_call_recording(
     api_key: str,
     channels: str = "dual",
     recording_format: str = "mp3",
+    max_length_seconds: int = 1800,
     client: httpx.AsyncClient | None = None,
 ) -> bool:
     """Fire ``record_start`` for one answered leg; True on a 2xx response.
@@ -48,7 +49,13 @@ async def start_call_recording(
     try:
         response = await http.post(
             RECORD_START_URL.format(call_control_id=call_control_id),
-            json={"channels": channels, "format": recording_format},
+            json={
+                "channels": channels,
+                "format": recording_format,
+                # Bound the file to the call cap so a stuck leg cannot record
+                # for hours. 0 would mean no limit at all.
+                "max_length": max_length_seconds,
+            },
             headers={"Authorization": f"Bearer {api_key}"},
         )
         if response.is_success:

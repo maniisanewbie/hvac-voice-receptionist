@@ -1,0 +1,113 @@
+"""The owner's recording link: one short code, a fresh Telnyx URL on tap.
+
+The code is what goes in the text. It is not a login and not a signed blob:
+it is a random capability that expires in a day, and the page mints the real
+download link at the moment it is opened, because Telnyx's own link dies in
+minutes and anyone holding it could open it.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from html import escape
+
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+
+from app.reporting import recordings
+from app.telephony.recordings_api import download_url, find_recording
+
+router = APIRouter()
+
+HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
+    "frame-ancestors 'none'",
+}
+
+
+def _page(title: str, message: str, status: int) -> HTMLResponse:
+    body = (
+        "<!doctype html><html lang='en'><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{escape(title)}</title>"
+        "<style>body{font:16px system-ui,sans-serif;max-width:32rem;margin:3rem auto;"
+        "padding:0 1rem;line-height:1.5}</style>"
+        f"<h1>{escape(title)}</h1><p>{escape(message)}</p></html>"
+    )
+    return HTMLResponse(body, status_code=status, headers=HEADERS)
+
+
+@router.get("/r/{code}", include_in_schema=False)
+async def recording_link(request: Request, code: str) -> Response:
+    settings = getattr(request.app.state, "settings", None)
+    index = recordings.get_index() or (recordings.index_for(settings) if settings else None)
+    if index is None or not getattr(settings, "recording_enabled", False):
+        return _page(
+            "Recording not available",
+            "Call recording is switched off for this line, so there is nothing to play.",
+            404,
+        )
+    if not code.replace("-", "").replace("_", "").isalnum() or len(code) > 24:
+        return _page("Recording not available", "That link is not one we issued.", 404)
+    link = await index.by_code(code)
+    if link is None:
+        return _page("Recording not available", "That link is not one we issued.", 404)
+    if link.deleted_at is not None:
+        return _page(
+            "Recording deleted",
+            "This call recording was deleted after 30 days, as the shop keeps them. "
+            "Ask the shop if you need the details of the call.",
+            410,
+        )
+    if link.expires_at <= datetime.now(UTC):
+        return _page(
+            "Link expired",
+            "This recording link has expired. Ask the shop to send a new one.",
+            410,
+        )
+    api_key = getattr(settings, "telnyx_api_key", None)
+    if api_key is None:
+        return _page(
+            "Recording not available",
+            "Recording playback is not configured on this line.",
+            503,
+        )
+    key = api_key.get_secret_value()
+    recording_id = link.recording_id
+    if recording_id is None:
+        if not (link.from_number and link.to_number and link.started_at):
+            return _page(
+                "No recording for this call",
+                "We have no recording details for this call. If it just ended, try again "
+                "in a minute.",
+                404,
+            )
+        recording_id = await find_recording(
+            key,
+            from_number=link.from_number,
+            to_number=link.to_number,
+            started_at=link.started_at,
+            ended_at=link.ended_at or link.started_at,
+        )
+        if recording_id is not None:
+            await index.set_recording_id(link.tenant_id, link.call_id, recording_id)
+    if recording_id is None:
+        return _page(
+            "No recording for this call",
+            "Telnyx has no recording for this call yet. If it just ended, try again in a "
+            "minute.",
+            404,
+        )
+    url = await download_url(key, recording_id)
+    if url is None:
+        return _page(
+            "Recording not available",
+            "The recording could not be fetched. It may have been deleted, or the link "
+            "may have expired. Ask the shop for a new one.",
+            502,
+        )
+    return RedirectResponse(url, status_code=302, headers=HEADERS)

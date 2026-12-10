@@ -50,6 +50,8 @@ class CallReport(BaseModel):
     appointment_calendar_ref: str | None
     summary: str | None = None
     summary_status: str = "not_generated"
+    # Set by contact memory at call end: None means it could not be known.
+    caller_is_new: bool | None = None
     state_source: str = "ephemeral"
     timing_samples: list[dict[str, str | float]] = Field(default_factory=list)
     delivery_status: dict[str, str] = Field(default_factory=dict)
