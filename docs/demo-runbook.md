@@ -14,6 +14,7 @@
   health-checks). `LAST_GOOD` in that script is the last tag known healthy.
 - SMS reply path ships OFF: `SMS_CHAT_AUTO_REPLY` unset (defaults off) and
   `SMS_CHAT_DRY_RUN` unset (defaults on, so nothing is texted).
+- Keep recording off. See the [recording retention gate](first-client-runbook.md#release-gate-keep-call-recording-off).
 - Health: `GET /health` returns 200; check it after every deploy.
 - Chat transcript dry run, no network, $0: `python -m app.sms_chat.dryrun --demo`
 

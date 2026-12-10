@@ -42,6 +42,30 @@ text nobody until verification clears, normally five business days or less.
 - The admin token for `/admin/shops`. It cannot be read back from the secret
   store, so if it is lost the shop cannot be created until it is rotated.
 
+## Release gate: keep call recording off
+
+Voice can ship without recording. Leave `RECORDING_ENABLED` off and leave both
+carrier-side recording and app-triggered recording off. Turning off the app flag
+does not prove that the carrier has stopped capturing audio. Do not enable any
+recording path until one of the following has been verified for the exact carrier
+configuration serving the shop:
+
+- Effective carrier retention covers every recording and every stored copy made
+  by that path, including recordings whose links were never opened. Record the
+  actual policy and how its enforcement was verified against the shop's approved
+  retention period, measured from capture.
+- Every saved carrier recording is durably indexed with its carrier ID and
+  capture timestamp without requiring anyone to open a link. Verify cleanup by
+  capture age, including unopened recordings, process restarts and failed
+  deletion attempts. Confirm removal at the carrier, not only that the link
+  stopped working.
+
+The current cleanup is not proof of either condition: it can only select rows
+with a known carrier recording ID, which may be filled only after someone opens
+a link, and uses link expiry rather than capture time. Do not promise that
+unopened recordings are removed on schedule. Passing this gate does not itself
+authorize enabling recording, testing with live calls, or deleting live audio.
+
 ## Phase A - calls on day one
 
 ### A1. Buy the shop's call number
