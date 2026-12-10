@@ -19,6 +19,7 @@ from app.core.config import Settings
 from app.reporting.emergency import (
     EmergencyAlertStore,
     alert_outcome_text,
+    alert_short_text,
     message_body,
     notify_emergency,
 )
@@ -292,6 +293,9 @@ def test_every_alert_outcome_has_its_own_honest_sentence():
     assert "unknown" in sentences["unknown"]
     assert "was not recorded" in sentences["sending"]
     assert "No owner alert was requested" in sentences["not_requested"]
+    # The short table label must not read as "never delivered", which would
+    # invite a redundant second alert.
+    assert alert_short_text("accepted") == "accepted, delivery unconfirmed"
     # A status this build has never seen still refuses to guess.
     assert "not recognised" in alert_outcome_text("a_new_status")
 

@@ -557,4 +557,5 @@ def test_an_accepted_alert_is_not_flagged_but_still_not_called_delivered(
         queue = client.get("/admin/queue", headers=AUTH_COOKIE)
         calls = client.get("/admin/calls", headers=AUTH_COOKIE)
     assert "owner alert not confirmed sent" not in queue.text
-    assert "accepted, not delivered" in calls.text
+    assert "accepted, delivery unconfirmed" in calls.text
+    assert "not delivered" not in calls.text

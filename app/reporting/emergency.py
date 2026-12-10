@@ -117,7 +117,7 @@ def recorded_alert_status(intake: Any) -> str:
 def alert_short_text(status: str) -> str:
     """A two-or-three word form for a table cell, never a delivery claim."""
     return {
-        "accepted": "accepted, not delivered",
+        "accepted": "accepted, delivery unconfirmed",
         "failed": "rejected",
         "unknown": "unknown",
         "sending": "in flight, unrecorded",
