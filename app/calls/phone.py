@@ -42,12 +42,16 @@ from app.telephony.openai_sip import (
     api_error_code,
     parse_incoming_call,
 )
-from app.telephony.sip import called_number, caller_number
+from app.telephony.sip import called_number, caller_number, sip_project_id
 from app.tenants.models import Tenant, openai_webhook_secret_for
 from app.tenants.registry import TenantRegistry
 from app.unified_sms.voice_context import apply_shared_memory
 from app.voice.notice import notice_seconds, resolve_recording_notice
-from app.voice.openai_live import build_greeting, resolve_greeting_fixture
+from app.voice.openai_live import (
+    build_greeting,
+    resolve_greeting_fixture,
+    trial_ended_session,
+)
 from app.voice.session import (
     DelegationRequestEvent,
     SessionEvent,
@@ -73,6 +77,15 @@ SIP_TEMPORARILY_UNAVAILABLE = 480
 SIP_BUSY_HERE = 486
 # Longest the trial-ended call stays up after its message is spoken.
 TRIAL_ENDED_MAX_SECONDS = 20.0
+# Speech runs about 2.5 words a second; the extra second covers the greeting
+# nudge travelling to the provider before the first word.
+TRIAL_MESSAGE_WORDS_PER_SECOND = 2.5
+
+
+def trial_message_seconds(message: str) -> float:
+    """How long to keep the line open for the trial-ended sentence."""
+    words = max(1, len(message.split()))
+    return min(TRIAL_ENDED_MAX_SECONDS, 1.0 + words / TRIAL_MESSAGE_WORDS_PER_SECOND)
 
 SIDEBAND_REATTACH_ATTEMPTS = 2
 # Backoff before each reattach attempt. The wait races the call's stop event,
@@ -104,8 +117,8 @@ class SipProvider(Protocol):
         """Verify the webhook signature or raise `InvalidWebhookError`."""
         ...
 
-    async def accept(self, tenant: Tenant, session_id: str) -> None:
-        """Accept the incoming call."""
+    async def accept(self, tenant: Tenant, session_id: str, *, session: Any = None) -> None:
+        """Accept the incoming call, optionally with an explicit session body."""
         ...
 
     async def reject(self, tenant: Tenant | None, session_id: str, status_code: int) -> None:
@@ -321,8 +334,17 @@ class PhoneCallService:
         resolved = tenant
         route = "path" if tenant is not None else "called_number"
         called = called_number(call.sip_headers) or ""
-        if resolved is None:
+        # Telnyx's Translated Number replaces the dialled DID with the OpenAI
+        # project id, so the project id is often the only thing that says which
+        # shop was called. It identifies the shop when each number is
+        # translated to that shop's own project.
+        project = sip_project_id(call.sip_headers)
+        if resolved is None and called:
             resolved = await self._tenants.get_by_phone_number(called)
+        if resolved is None and project:
+            resolved = await self._tenant_for_project(project)
+            if resolved is not None:
+                route = "project_id"
         shops: list[Tenant] = []
         if resolved is None:
             shops = list(await self._tenants.list_tenants())
@@ -330,24 +352,40 @@ class PhoneCallService:
                 # One line: the only shop answers, which is what it expects.
                 resolved = shops[0]
                 route = "only_shop"
-            elif not called:
-                # The headers carry no dialled number (Telnyx sends the OpenAI
-                # project id in To when it translates the number), so nothing
-                # says the caller reached another shop. The default answers, as
-                # it always has, and the log records that it did.
-                resolved = await self._tenants.get_default()
-                route = "default_no_called_number"
+            else:
+                shared = [shop for shop in shops if shop.owns_shared_line]
+                if not called and len(shared) == 1:
+                    # No dialled number, and any project id named no shop (or
+                    # there was none). One shop is configured as the owner of
+                    # the shared line, so it answers by configuration rather
+                    # than by being the default.
+                    resolved = shared[0]
+                    route = "shared_line"
+                    if project:
+                        logger.warning(
+                            "Call %s arrived for OpenAI project %s, which no shop "
+                            "claims; answering as the shared-line shop %s. Give "
+                            "every other shop its own project id (and webhook "
+                            "path) so its calls are not answered here.",
+                            call.session_id,
+                            project,
+                            resolved.id,
+                        )
 
         if self._closing:
             self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
             return True
         if resolved is None:
             logger.warning(
-                "No shop owns called number %r (%d shops configured); refusing call %s "
-                "instead of answering as another shop",
-                called or None,
-                len(shops),
+                "Cannot tell which shop call %s is for (dialled number=%r, OpenAI "
+                "project=%r, %d shops configured); refusing it instead of answering "
+                "as another shop. Give the number its own webhook path "
+                "(/webhooks/openai/<shop>), its own OpenAI project id, or mark one "
+                "shop as the shared-line owner.",
                 call.session_id,
+                called or None,
+                project,
+                len(shops),
             )
             self._track(self._reject(None, call.session_id, SIP_NOT_FOUND))
             return True
@@ -448,6 +486,13 @@ class PhoneCallService:
         logger.info("Routing call %s to tenant %s (%s)", call.session_id, resolved.id, route)
         self._track(self._run_call(running, call))
         return True
+
+    async def _tenant_for_project(self, project_id: str) -> Tenant | None:
+        """The shop whose number is translated to this OpenAI project."""
+        for shop in await self._tenants.list_tenants():
+            if shop.openai_project_id == project_id:
+                return shop
+        return None
 
     def active_calls(self, tenant_id: str | None = None) -> int:
         if tenant_id is None:
@@ -974,52 +1019,55 @@ class PhoneCallService:
         await control.hang_up()
 
     async def _run_trial_ended(
-        self, running: _RunningCall, call: CallContext, message: str
+        self, running: _RunningCall, call: IncomingSipCall, message: str
     ) -> None:
-        """Accept the call, speak the trial-ended message, hang up. No agent session."""
+        """Accept the call, speak the trial-ended message, hang up.
+
+        No receptionist session: the accept body carries the one sentence, the
+        sideband only nudges the model to say it, and the call ends. Every step
+        is the provider's real interface, so a failure is logged and the line
+        is released rather than left off the hook.
+        """
+        tenant = running.tenant
+        session_id = call.session_id
+        voice: SteerableVoiceSession | None = None
         try:
-            await asyncio.wait_for(self._accept(call), timeout=15.0)
-        except Exception as exc:
-            logger.warning("Trial-ended call %s accept failed: %s", call.session_id, exc)
-            await self._teardown(
-                running,
-                None,
-                None,
-                end_reason="accept_unknown"
-                if isinstance(exc, TimeoutError)
-                else "accept_failed",
-                billed_seconds=0.0,
+            running.control = self._provider.call_control(tenant, session_id)
+            await asyncio.wait_for(
+                self._provider.accept(
+                    tenant,
+                    session_id,
+                    session=trial_ended_session(self._settings, tenant, message),
+                ),
+                timeout=15.0,
             )
-            return
-        deps = None
-        try:
-            deps = await self._build_dependencies(running)
+            voice = self._provider.attach(tenant, session_id)
+            await voice.start()
+            await voice.send_greeting(message, event_id=f"trial-ended-{session_id}")
+            await self._let_message_play(running, message)
+        except TimeoutError:
+            logger.warning("Trial-ended call %s accept timed out", session_id)
         except Exception as exc:
             logger.warning(
-                "Trial-ended call %s dependencies failed (%s); default voice",
-                call.session_id,
-                type(exc).__name__,
+                "Trial-ended call %s failed (%s)", session_id, type(exc).__name__
             )
-        voice = await self._bridge.open_voice(running, deps)
-        if voice is not None:
-            try:
-                await voice.send_greeting(
-                    message, event_id=f"trial-ended-{call.session_id}"
-                )
-                deadline = time.monotonic() + TRIAL_ENDED_MAX_SECONDS
-                while (
-                    not running.end.is_set()
-                    and not running.greeting_done.is_set()
-                    and time.monotonic() < deadline
-                ):
-                    await asyncio.sleep(0.5)
-            except Exception as exc:
-                logger.warning(
-                    "Trial-ended call %s greeting failed (%s)",
-                    call.session_id,
-                    type(exc).__name__,
-                )
-        await self._teardown(running, deps, voice, end_reason="trial_ended", billed_seconds=0.0)
+        finally:
+            if running.control is not None:
+                with contextlib.suppress(Exception):
+                    await running.control.hang_up()
+            if voice is not None:
+                with contextlib.suppress(Exception):
+                    await voice.close()
+            self._active.pop(session_id, None)
+            logger.info("Trial-ended call %s released", session_id)
+
+    async def _let_message_play(self, running: _RunningCall, message: str) -> None:
+        """Wait out the spoken sentence, bounded, so the caller is not cut off."""
+        deadline = time.monotonic() + trial_message_seconds(message)
+        while time.monotonic() < deadline:
+            if running.stop.is_set():
+                return
+            await asyncio.sleep(0.25)
 
     async def _teardown(
         self,

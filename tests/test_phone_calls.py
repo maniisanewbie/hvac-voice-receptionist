@@ -125,6 +125,7 @@ class FakeProvider:
     def __init__(self, settings: Settings) -> None:
         self._real = OpenAISipProvider(Settings(realtime_voice_api_key="test"))
         self.accepted: list[tuple[str, str]] = []
+        self.sessions: list[dict | None] = []
         self.rejected: list[tuple[str | None, str, int]] = []
         self.voices: dict[str, FakeVoice] = {}
         self.controls: dict[str, FakeControl] = {}
@@ -136,8 +137,9 @@ class FakeProvider:
     def verify_webhook(self, payload, headers, *, secret, tenant) -> None:
         self._real.verify_webhook(payload, headers, secret=secret, tenant=tenant)
 
-    async def accept(self, tenant, session_id) -> None:
+    async def accept(self, tenant, session_id, *, session=None) -> None:
         self.accepted.append((tenant.id, session_id))
+        self.sessions.append(session)
         if self.accept_error is not None:
             raise self.accept_error
 
@@ -482,35 +484,78 @@ async def test_unknown_number_with_two_shops_is_refused_not_answered(
     await asyncio.sleep(0.05)
     assert provider.accepted == []
     assert (None, "live_unclaimed", SIP_NOT_FOUND) in provider.rejected
-    refusal = [record for record in caplog.records if "No shop owns" in record.getMessage()]
+    refusal = [
+        record for record in caplog.records if "Cannot tell which shop" in record.getMessage()
+    ]
     assert refusal, [record.getMessage() for record in caplog.records]
     message = refusal[0].getMessage()
     assert "+15555559999" in message and "2 shops" in message
     await service.aclose()
 
 
-async def test_two_shops_with_no_dialled_number_answer_as_the_default(
+async def test_a_second_shops_call_goes_to_the_second_shop_not_the_default() -> None:
+    """Telnyx's Translated Number hides the DID behind the OpenAI project id.
+
+    Each shop's number is translated to that shop's own project, so the project
+    id in `To` is what says whose phone rang. Before this, the call fell back to
+    the default shop and the second shop's callers heard the first shop.
+    """
+    a = make_tenant("a", phone_numbers=("+15555550001",), openai_project_id="proj_aaaa1111")
+    b = make_tenant("b", phone_numbers=("+15555550002",), openai_project_id="proj_bbbb2222")
+    service, provider = make_service([a, b], default_tenant_id="a")
+    body = incoming_payload("live_b_call", to_uri="<sip:proj_bbbb2222@sip.api.openai.com>")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == [("b", "live_b_call")]
+    await service.aclose()
+
+
+async def test_a_project_id_belonging_to_no_shop_is_refused_not_defaulted() -> None:
+    a = make_tenant("a", phone_numbers=("+15555550001",), openai_project_id="proj_aaaa1111")
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="a")
+    body = incoming_payload("live_stranger", to_uri="<sip:proj_zzzz9999@sip.api.openai.com>")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == []
+    assert (None, "live_stranger", SIP_NOT_FOUND) in provider.rejected
+    await service.aclose()
+
+
+async def test_two_shops_with_nothing_naming_a_shop_are_refused_not_answered(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Telnyx can hide the DID (To carries the OpenAI project id).
+    """No DID and no project id: nothing says whose phone rang.
 
-    Nothing then says the caller reached another shop, so the default answers
-    as before and the routing log says why.
+    Answering as the default shop would name a business the caller did not
+    call, so the call is refused and the log names the fix.
     """
     a = make_tenant("a", phone_numbers=("+15555550001",))
     b = make_tenant("b", phone_numbers=("+15555550002",))
     service, provider = make_service([a, b], default_tenant_id="a")
-    body = incoming_payload("live_no_did", to_uri="<sip:proj_abc@sip.api.openai.com>")
-    with caplog.at_level(logging.INFO):
+    body = incoming_payload("live_no_did", to_uri="<sip:anonymous@sip.api.openai.com>")
+    with caplog.at_level(logging.WARNING):
         assert (await service.receive_webhook(body, sign(body))).status == "accepted"
     await asyncio.sleep(0.05)
-    assert provider.accepted[-1] == ("a", "live_no_did")
-    routed = [
-        record.getMessage()
-        for record in caplog.records
-        if "Routing call" in record.getMessage()
+    assert provider.accepted == []
+    assert (None, "live_no_did", SIP_NOT_FOUND) in provider.rejected
+    refusal = [
+        record for record in caplog.records if "Cannot tell which shop" in record.getMessage()
     ]
-    assert routed and "default_no_called_number" in routed[-1]
+    assert refusal, [record.getMessage() for record in caplog.records]
+    assert "webhook path" in refusal[0].getMessage()
+    await service.aclose()
+
+
+async def test_the_shop_that_owns_the_shared_line_answers_a_call_naming_no_shop() -> None:
+    """One line, several shops: the owner is chosen by configuration."""
+    a = make_tenant("a", phone_numbers=("+15555550001",), owns_shared_line=True)
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="b")
+    body = incoming_payload("live_shared", to_uri="<sip:anonymous@sip.api.openai.com>")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == [("a", "live_shared")]
     await service.aclose()
 
 

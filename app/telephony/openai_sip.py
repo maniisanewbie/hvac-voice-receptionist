@@ -341,12 +341,15 @@ class OpenAISipProvider:
         except (InvalidWebhookSignatureError, ValueError) as exc:
             raise InvalidWebhookError(str(exc)) from exc
 
-    async def accept(self, tenant: Tenant, session_id: str) -> None:
-        """Accept the incoming SIP call with a client-delegated live session."""
+    async def accept(self, tenant: Tenant, session_id: str, *, session: Any = None) -> None:
+        """Accept the incoming SIP call with a client-delegated live session.
+
+        `session` replaces the default accept body, for calls that need a fixed
+        message instead of the receptionist (a shop whose trial ended).
+        """
         client = self._call_control_client_for(tenant)
-        await client.live.sessions.accept(
-            session_id, session=build_sip_accept_session(self._settings, tenant)
-        )
+        body = session if session is not None else build_sip_accept_session(self._settings, tenant)
+        await client.live.sessions.accept(session_id, session=body)
 
     async def reject(self, tenant: Tenant | None, session_id: str, status_code: int) -> None:
         client = self._call_control_client_for(tenant)

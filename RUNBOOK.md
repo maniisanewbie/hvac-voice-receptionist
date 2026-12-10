@@ -102,6 +102,21 @@ docker run --rm --env-file .env hvac-receptionist python -m app.preflight --auth
    Copy its signing secret into `.env` as `OPENAI_WEBHOOK_SECRET` and
    restart the container (`docker restart hvac`).
 
+   **Two or more shops on one deployment.** The Translated Number in step 2
+   replaces the dialled number with the project id, so the project id is the
+   only thing left that says whose phone rang. Each shop therefore needs one of:
+
+   - its own OpenAI project, with `openai_project_id: "proj_..."` on the shop
+     and its own webhook endpoint at `https://<host>/webhooks/openai/<shop-id>`; or
+   - its number dialled straight through, so the DID arrives in `To` and
+     `phone_numbers` resolves it; or
+   - one shop marked `owns_shared_line: true` to answer calls that carry
+     neither, which is right for a single-number deployment.
+
+   A shop with none of those is refused when its call arrives (the log says
+   "Cannot tell which shop"), rather than answered as another shop. The
+   preflight check reports the same thing before you take a call.
+
 4. **Test call.** Dial the number. Expected: the assistant answers, says
    it's a virtual assistant, asks one question at a time. Watch
    `docker logs hvac -f`. `TEST_CALL.md` has the detailed checklist and

@@ -201,6 +201,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 _recording_retention(index, settings)
             )
             resources.push_async_callback(_stop_task, retention_watch)
+        if settings.call_state_database_url is not None:
+            retention_watch = asyncio.create_task(
+                _call_data_retention(
+                    settings.call_state_database_url.get_secret_value(), settings
+                )
+            )
+            resources.push_async_callback(_stop_task, retention_watch)
         if settings.unified_sms_enabled and app.state.unified_sms_store is not None:
             retention_watch = asyncio.create_task(
                 _unified_sms_retention(
@@ -426,6 +433,27 @@ async def _unified_sms_retention(store, days: int) -> None:
             await store.delete_older_than(days)
         except Exception as exc:
             logger.warning("Unified SMS retention failed (%s)", type(exc).__name__)
+
+
+async def _call_data_retention(dsn: str, settings) -> None:
+    """Daily delete of per-call state and finished reports past their windows."""
+    from app.agent.state import PostgresCallStateStore
+    from app.reporting.outbox import ReportOutbox
+
+    state_store = PostgresCallStateStore(dsn)
+    outbox = ReportOutbox(dsn)
+    while True:
+        try:
+            await state_store.delete_older_than(settings.call_state_retention_days)
+            await outbox.delete_older_than(settings.report_retention_days)
+            logger.info(
+                "Call data retention: kept %d days of call state and %d days of reports",
+                settings.call_state_retention_days,
+                settings.report_retention_days,
+            )
+        except Exception as exc:
+            logger.warning("Call data retention failed (%s)", type(exc).__name__)
+        await asyncio.sleep(24 * 60 * 60)
 
 
 async def _stop_task(task: asyncio.Task[None]) -> None:

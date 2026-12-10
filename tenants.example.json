@@ -75,7 +75,8 @@
         ],
         "alerts": true
       },
-      "dashboard_password_hash": null
+      "dashboard_password_hash": null,
+      "owns_shared_line": true
     },
     {
       "id": "lakeside-heating",

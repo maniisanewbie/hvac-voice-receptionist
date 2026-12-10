@@ -176,6 +176,10 @@ class Settings(BaseSettings):
     unified_sms_viewer_token: SecretStr | None = None
     unified_sms_test_customer_number: str | None = None
     unified_sms_retention_days: int = Field(default=28, ge=1, le=365)
+    # Caller data does not accumulate: per-call intake state and finished call
+    # reports are deleted once they are older than these windows.
+    call_state_retention_days: int = Field(default=90, ge=1, le=3650)
+    report_retention_days: int = Field(default=180, ge=1, le=3650)
     # Owner conversation: a model may word the answer, but every fact comes
     # from the shop's stored records. Off by default, like every paid path.
     owner_chat_enabled: bool = False

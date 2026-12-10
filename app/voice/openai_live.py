@@ -288,6 +288,47 @@ def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigPar
     }
 
 
+def live_instructions(settings: Settings, tenant: Tenant) -> str:
+    """The live prompt for this shop: the built prompt plus its own notes.
+
+    A shop's `instructions` are appended, never substituted. Substituting meant
+    a shop that filled in the field silently lost every rule the receptionist
+    runs on; appended text can only add to them.
+    """
+    base = build_live_instructions(tenant.business, settings.prompt_mode)
+    extra = tenant.instructions.strip()
+    if not extra:
+        return base
+    return (
+        f"{base}\n\n## Extra instructions from this shop\n{extra}\n\n"
+        "These extra instructions add to the rules above and never replace them."
+    )
+
+
+def trial_ended_session(settings: Settings, tenant: Tenant, message: str) -> Session:
+    """The accept body for a call whose shop's trial has ended.
+
+    One fixed sentence and then the call ends: no receptionist persona, no
+    tools, no greeting of its own, so the caller hears the message and nothing
+    else.
+    """
+    session = build_sip_accept_session(settings, tenant)
+    session["instructions"] = (
+        "This phone line's free trial has ended. Say the message below once, "
+        "word for word, then stop and stay quiet. Do not greet, do not answer "
+        "questions, do not offer help, do not call any tool.\n\n"
+        f"Message: {message}"
+    )
+    session["input"] = [
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": message}],
+        }
+    ]
+    return session
+
+
 def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
     """Build the session body for `client.live.sessions.accept` on a SIP call.
 
@@ -299,8 +340,7 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
         "type": "live",
         "store": settings.realtime_store_sessions,
         "model": resolve_model(settings),
-        "instructions": tenant.instructions
-        or build_live_instructions(tenant.business, settings.prompt_mode),
+        "instructions": live_instructions(settings, tenant),
         "input": build_initial_input(
             tenant.business,
             greeting_played_externally=resolve_greeting_fixture(settings, tenant) is not None,

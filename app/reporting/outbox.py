@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS summary_attempts (
 );
 CREATE TABLE IF NOT EXISTS call_reports (
     tenant TEXT NOT NULL, call_id TEXT NOT NULL, payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant, call_id)
 );
 CREATE TABLE IF NOT EXISTS report_outbox (
@@ -52,6 +53,29 @@ class ReportOutbox(PostgresCallStateStore):
         await super().initialize()
         async with await self._connection() as conn:
             await conn.execute(SCHEMA)
+            # Tables created before retention existed have no write time; give
+            # them one so old rows age out instead of living forever.
+            await conn.execute(
+                "ALTER TABLE call_reports ADD COLUMN IF NOT EXISTS created_at "
+                "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP"
+            )
+
+    async def delete_older_than(self, days: int) -> None:
+        """Delete finished reports and their outbox rows past the window.
+
+        Caller reports carry a name, a callback number and a service address,
+        so they are kept for a window and then removed rather than accumulating
+        in the database forever.
+        """
+        if days < 1:
+            raise ValueError("Retention must be at least one day")
+        window = "CURRENT_TIMESTAMP - (%s * INTERVAL '1 day')"
+        async with await self._connection() as conn:
+            await conn.execute(f"DELETE FROM call_reports WHERE created_at < {window}", (days,))
+            await conn.execute(f"DELETE FROM report_outbox WHERE updated_at < {window}", (days,))
+            await conn.execute(
+                f"DELETE FROM summary_attempts WHERE attempted_at < {window}", (days,)
+            )
 
     async def claim_summary(self, tenant: str | None, call_id: str) -> bool:
         """Durable one-attempt budget. An uncertain model request is never retried."""
