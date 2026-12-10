@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import smtplib
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from pydantic import ValidationError
 
 from app.agent.intake import CallIntake
 from app.core.owner_email import OwnerEmailRoute
@@ -17,6 +19,7 @@ from app.reporting.email import (
     DISABLED,
     DRY_RUN,
     FAILED,
+    PARTIAL,
     alert_email,
     send_owner_email,
 )
@@ -69,11 +72,13 @@ def settings(tmp_path, **overrides):
     return SimpleNamespace(**base)
 
 
-def tenant(address="owner@riverside.example", enabled=True, alerts=True):
+def tenant(address="owner@riverside.example", enabled=True, alerts=True, also=()):
     return SimpleNamespace(
         id="shop-a",
         enabled=True,
-        owner_email=OwnerEmailRoute(enabled=enabled, address=address, alerts=alerts),
+        owner_email=OwnerEmailRoute(
+            enabled=enabled, address=address, alerts=alerts, also_send_to=list(also)
+        ),
         owner_sms=SimpleNamespace(
             enabled=False, owner_number="+13175550000", number="+13175550001",
             summaries=True, chat=False,
@@ -113,7 +118,7 @@ async def test_a_dry_run_writes_to_the_sink_and_sends_nothing(tmp_path, monkeypa
     assert status == DRY_RUN
     assert sent == []
     rows = [json.loads(line) for line in open(config.owner_email_sink_path)]
-    assert rows[-1]["to"] == "owner@riverside.example"
+    assert rows[-1]["results"] == [{"to": "owner@riverside.example", "status": DRY_RUN}]
     assert rows[-1]["status"] == DRY_RUN
     assert rows[-1]["tenant"] == "shop-a"
 
@@ -168,7 +173,7 @@ async def test_a_failed_send_is_logged_with_its_reason(tmp_path, monkeypatch) ->
     assert status == FAILED
     rows = [json.loads(line) for line in open(config.owner_email_sink_path)]
     assert rows[-1]["status"] == FAILED
-    assert "connection refused" in rows[-1]["error"]
+    assert "connection refused" in rows[-1]["results"][0]["error"]
 
 
 @pytest.mark.parametrize(
@@ -199,3 +204,57 @@ async def test_the_call_records_both_attempts_side_by_side(tmp_path, monkeypatch
     assert call.delivery_status["email"] == DRY_RUN
     rows = [json.loads(line) for line in open(config.owner_email_sink_path)]
     assert rows[-1]["key"] == "summary:call-1"
+
+
+async def test_a_second_address_keeps_the_alert_alive_when_one_bounces(
+    tmp_path, monkeypatch
+) -> None:
+    """One dead mailbox must not silence the alert for the other address."""
+    delivered: list[str] = []
+
+    class PickySmtp:
+        def __init__(self, *_a, **_k):
+            self.message = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def starttls(self):
+            return None
+
+        def send_message(self, message):
+            if message["To"] == "dead@riverside.example":
+                raise smtplib.SMTPRecipientsRefused({"dead@riverside.example": (550, b"no")})
+            delivered.append(message["To"])
+
+    monkeypatch.setattr(email_module.smtplib, "SMTP", PickySmtp)
+    config = settings(tmp_path, owner_email_dry_run=False, smtp_host="smtp.example.test")
+    shop = tenant(also=("dead@riverside.example",))
+    status = await send_owner_email(config, shop, "summary:call-1", "S", "B")
+    assert status == PARTIAL
+    assert delivered == ["owner@riverside.example"]
+    rows = [json.loads(line) for line in open(config.owner_email_sink_path)]
+    results = {row["to"]: row["status"] for row in rows[-1]["results"]}
+    assert results == {
+        "owner@riverside.example": ACCEPTED,
+        "dead@riverside.example": FAILED,
+    }
+
+
+def test_the_route_lists_each_address_once_primary_first() -> None:
+    route = OwnerEmailRoute(
+        enabled=True,
+        address="primary@shop.example",
+        also_send_to=["second@school.example", "primary@shop.example"],
+    )
+    assert route.recipients() == ["primary@shop.example", "second@school.example"]
+
+
+def test_a_bad_second_address_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        OwnerEmailRoute(
+            enabled=True, address="primary@shop.example", also_send_to=["not-an-address"]
+        )

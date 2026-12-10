@@ -13,7 +13,17 @@ class OwnerEmailRoute(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     enabled: bool = False
     address: str | None = Field(default=None, max_length=254)
+    # A second inbox so one bounce cannot silence every owner alert.
+    also_send_to: list[str] = Field(default_factory=list, max_length=3)
     alerts: bool = True
+
+    def recipients(self) -> list[str]:
+        """Every address, primary first, without duplicates."""
+        seen: list[str] = []
+        for value in [self.address, *self.also_send_to]:
+            if value and value not in seen:
+                seen.append(value)
+        return seen
 
     @model_validator(mode="after")
     def complete_binding(self):
@@ -22,6 +32,11 @@ class OwnerEmailRoute(BaseModel):
                 raise ValueError("Enabled owner email requires an address")
             if not ADDRESS_RE.match(self.address):
                 raise ValueError("The owner email address is not a plain email address")
-        if self.address is not None and self.address != self.address.strip().lower():
-            raise ValueError("The owner email address must be lower case and trimmed")
+        for value in [self.address, *self.also_send_to]:
+            if value is None:
+                continue
+            if value != value.strip().lower():
+                raise ValueError("The owner email address must be lower case and trimmed")
+            if not ADDRESS_RE.match(value):
+                raise ValueError("The owner email address is not a plain email address")
         return self

@@ -182,6 +182,7 @@ ACCEPTED = "accepted"
 DRY_RUN = "dry_run"
 DISABLED = "disabled"
 FAILED = "failed"
+PARTIAL = "partial"
 
 
 def alert_email(report: CallReport, link: str | None) -> tuple[str, str]:
@@ -224,9 +225,17 @@ def _sink_write(path: str, row: dict) -> None:
 async def send_owner_email(
     settings, tenant, key: str, subject: str, body: str
 ) -> str:
-    """One attempt, no retries. Returns a status the admin can read."""
+    """One attempt per recipient, no retries. Returns a status the admin can read.
+
+    Each recipient is tried on its own, so one dead mailbox cannot hide the
+    other. The sink row carries a result for every address, which is how a
+    bounce becomes visible in the admin instead of disappearing.
+    """
     route = getattr(tenant, "owner_email", None)
-    if route is None or not route.enabled or not route.alerts or not route.address:
+    if route is None or not route.enabled or not route.alerts:
+        return DISABLED
+    recipients = route.recipients() if hasattr(route, "recipients") else [route.address]
+    if not recipients:
         return DISABLED
     if not getattr(settings, "owner_email_enabled", False):
         return DISABLED
@@ -234,38 +243,54 @@ async def send_owner_email(
         "at": datetime.now(UTC).isoformat(),
         "tenant": tenant.id,
         "key": key,
-        "to": route.address,
         "subject": subject,
         "body": body,
     }
     sink = getattr(settings, "owner_email_sink_path", None)
-    if getattr(settings, "owner_email_dry_run", True) or not getattr(settings, "smtp_host", None):
-        if sink:
-            await asyncio.to_thread(_sink_write, str(sink), {**row, "status": DRY_RUN})
-        return DRY_RUN
-    message = EmailMessage()
-    message["From"] = settings.smtp_from or route.address
-    message["To"] = route.address
-    message["Subject"] = subject
-    message.set_content(body)
-
-    def deliver() -> None:
-        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=20) as smtp:
-            if getattr(settings, "smtp_starttls", True):
-                smtp.starttls()
-            if getattr(settings, "smtp_username", None):
-                smtp.login(settings.smtp_username, settings.smtp_password or "")
-            smtp.send_message(message)
-
-    try:
-        await asyncio.to_thread(deliver)
-    except Exception as exc:
-        logger.warning("Owner email failed (%s)", type(exc).__name__)
-        if sink:
-            await asyncio.to_thread(
-                _sink_write, str(sink), {**row, "status": FAILED, "error": str(exc)[:200]}
-            )
-        return FAILED
+    dry_run = getattr(settings, "owner_email_dry_run", True) or not getattr(
+        settings, "smtp_host", None
+    )
+    results: list[dict[str, str]] = []
+    for address in recipients:
+        if dry_run:
+            results.append({"to": address, "status": DRY_RUN})
+            continue
+        message = EmailMessage()
+        message["From"] = settings.smtp_from or address
+        message["To"] = address
+        message["Subject"] = subject
+        message.set_content(body)
+        try:
+            await asyncio.to_thread(_deliver, settings, message)
+        except Exception as exc:
+            logger.warning("Owner email to one address failed (%s)", type(exc).__name__)
+            results.append({"to": address, "status": FAILED, "error": str(exc)[:200]})
+            continue
+        results.append({"to": address, "status": ACCEPTED})
+    overall = _overall([item["status"] for item in results])
     if sink:
-        await asyncio.to_thread(_sink_write, str(sink), {**row, "status": ACCEPTED})
-    return ACCEPTED
+        await asyncio.to_thread(
+            _sink_write, str(sink), {**row, "status": overall, "results": results}
+        )
+    return overall
+
+
+def _deliver(settings, message: EmailMessage) -> None:
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=20) as smtp:
+        if getattr(settings, "smtp_starttls", True):
+            smtp.starttls()
+        if getattr(settings, "smtp_username", None):
+            smtp.login(settings.smtp_username, settings.smtp_password or "")
+        smtp.send_message(message)
+
+
+def _overall(statuses: list[str]) -> str:
+    """One word for the call record: did the alert reach anyone?"""
+    accepted = statuses.count(ACCEPTED)
+    if accepted == len(statuses):
+        return ACCEPTED
+    if DRY_RUN in statuses:
+        return DRY_RUN
+    if accepted:
+        return PARTIAL
+    return FAILED
