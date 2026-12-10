@@ -21,6 +21,7 @@ import logging
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from html import escape
 from typing import Any
 from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
@@ -42,6 +43,7 @@ from app.api.routes.dashboard import (
     _read_models,
 )
 from app.core.config import Settings
+from app.owner_auth import OwnerSessions
 from app.reporting.report import CallReport
 from app.scheduling.calendar import PendingAppointmentRequest
 from app.tenants.models import Tenant
@@ -52,6 +54,7 @@ router = APIRouter()
 
 COOKIE_NAME = "admin_token"
 MAX_CALLS_SHOWN = 50
+_ADMIN_LOGIN_LIMIT = OwnerSessions()
 
 
 def _expected_token(request: Request) -> str | None:
@@ -450,7 +453,8 @@ async def admin_calls(request: Request) -> HTMLResponse:
     )
 
 
-def _login_page() -> str:
+def _login_page(message: str = "") -> str:
+    note = f'<p role="alert">{escape(message)}</p>' if message else ""
     return """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -466,31 +470,51 @@ button { margin-top: 0.75rem; }
 </head>
 <body>
 <h1>ServiceRing admin</h1>
+LOGIN_NOTICE
 <form method="post" action="/admin/login">
 <label>Password <input type="password" name="token" autocomplete="off" required></label>
 <button type="submit">Sign in</button>
 </form>
 </body>
-</html>"""
+</html>""".replace("LOGIN_NOTICE", note)
 
 
 @router.get("/admin/login", include_in_schema=False)
 async def admin_login_form(request: Request) -> HTMLResponse:
     if _expected_token(request) is None:
         raise HTTPException(status_code=404)
-    return HTMLResponse(_login_page())
+    return HTMLResponse(_login_page(), headers={"Cache-Control": "no-store"})
 
 
-@router.post("/admin/login", include_in_schema=False)
-async def admin_login(request: Request) -> RedirectResponse:
+@router.post("/admin/login", include_in_schema=False, response_model=None)
+async def admin_login(request: Request) -> HTMLResponse | RedirectResponse:
     expected = _expected_token(request)
     if expected is None:
         raise HTTPException(status_code=404)
-    # request.form() would pull in python-multipart, which this project avoids.
-    body = await request.body()
-    provided = dict(parse_qsl(body.decode("utf-8", errors="replace"))).get("token")
-    if provided is None or not hmac.compare_digest(provided, expected):
-        raise HTTPException(status_code=403)
+    from app.api.routes.admin_context import _client, _same_origin
+
+    _same_origin(request)
+    if not _ADMIN_LOGIN_LIMIT.allow_login("admin", _client(request)):
+        return HTMLResponse(
+            _login_page("Too many attempts. Wait five minutes and try again."),
+            status_code=429,
+            headers={"Retry-After": "300", "Cache-Control": "no-store"},
+        )
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 4096:
+            raise HTTPException(status_code=413)
+        body.extend(chunk)
+    tokens = [
+        value for key, value in parse_qsl(body.decode("utf-8", errors="replace")) if key == "token"
+    ]
+    provided = tokens[0] if len(tokens) == 1 else ""
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
+        return HTMLResponse(
+            _login_page("That password did not match. Try again."),
+            status_code=403,
+            headers={"Cache-Control": "no-store"},
+        )
     response = RedirectResponse(url="/admin", status_code=303)
     response.set_cookie(COOKIE_NAME, provided, httponly=True, secure=True, samesite="strict")
     return response

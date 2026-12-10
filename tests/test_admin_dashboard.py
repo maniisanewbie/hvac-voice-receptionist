@@ -120,6 +120,22 @@ def test_login_wrong_token_is_generic_403(tmp_path: Path) -> None:
             "/admin/login", data={"token": "wrong"}, follow_redirects=False
         )
         assert response.status_code == 403
+        assert "That password did not match" in response.text
+        assert 'action="/admin/login"' in response.text
+
+
+def test_admin_login_throttle_explains_the_wait(tmp_path, monkeypatch):
+    from app.api.routes import admin
+    from app.owner_auth import OwnerSessions
+
+    monkeypatch.setattr(admin, "_ADMIN_LOGIN_LIMIT", OwnerSessions())
+    with _client(_settings(tmp_path)) as client:
+        for _ in range(8):
+            assert client.post("/admin/login", data={"token": "wrong"}).status_code == 403
+        response = client.post("/admin/login", data={"token": TOKEN})
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "300"
+    assert "Wait five minutes" in response.text
 
 
 def test_today_is_the_landing_page_and_names_the_shops(tmp_path: Path) -> None:

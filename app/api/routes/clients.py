@@ -230,13 +230,17 @@ async def _jobs_section(request, tenant, token) -> str:
 @router.get("/client/{tenant_id}/login", include_in_schema=False)
 async def login_page(request: Request, tenant_id: str):
     tenant = await configured_tenant(request, tenant_id)
-    # A validated tenant id contains only lower-case letters, digits and hyphens.
+    return _login_response(tenant)
+
+
+def _login_response(tenant, message: str = "", status: int = 200) -> HTMLResponse:
+    note = banner_with_next(message, kind="err") if message else ""
     return HTMLResponse(
         shell(
             "Sign in",
             f"""<h1>Sign in</h1>
-<p class="muted">Shop <code>{escape(tenant.id)}</code>. This shows this shop's calls and
-jobs only.</p>
+<p class="muted">Sign in to see calls and jobs for {escape(tenant.business.name)}.</p>
+{note}
 <form method="post" action="/client/{escape(tenant.id)}/login">
 <label for="password">Password</label>
 <input id="password" type="password" name="password" autocomplete="current-password"
@@ -245,7 +249,8 @@ jobs only.</p>
             brand="ServiceRing shop",
             subtitle=tenant.business.name,
         ),
-        headers=HEADERS,
+        status_code=status,
+        headers={**HEADERS, **({"Retry-After": "300"} if status == 429 else {})},
     )
 
 
@@ -255,7 +260,7 @@ async def login(request: Request, tenant_id: str):
     tenant = await configured_tenant(request, tenant_id)
     store = auth_store(request)
     if not store.allow_login(tenant.id, _client_key(request)):
-        raise HTTPException(429, headers={"Retry-After": "300"})
+        return _login_response(tenant, "Too many attempts. Wait five minutes and try again.", 429)
     body = bytearray()
     async for chunk in request.stream():
         body.extend(chunk)
@@ -264,16 +269,16 @@ async def login(request: Request, tenant_id: str):
     values = parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True)
     passwords = [value for key, value in values if key == "password"]
     if len(passwords) != 1:
-        raise HTTPException(403)
+        return _login_response(tenant, "That password did not match. Try again.", 403)
     encoded = tenant.dashboard_password_hash.get_secret_value()
     async with request.app.state.client_login_slots:
         valid = await asyncio.to_thread(verify_password, passwords[0], encoded)
     if not valid:
-        raise HTTPException(403)
+        return _login_response(tenant, "That password did not match. Try again.", 403)
     # Re-read after hashing so a concurrent password rotation/disable wins.
     current = await configured_tenant(request, tenant_id)
     if current.dashboard_password_hash.get_secret_value() != encoded:
-        raise HTTPException(403)
+        return _login_response(tenant, "That password did not match. Try again.", 403)
     token = store.issue(tenant.id, credential_key(request, current))
     response = RedirectResponse(f"/client/{tenant.id}", status_code=303, headers=HEADERS)
     response.set_cookie(

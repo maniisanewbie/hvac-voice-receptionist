@@ -38,10 +38,7 @@ HEADERS = {
 
 
 def _page(title: str, message: str, status: int) -> HTMLResponse:
-    body = f"""<h1>{escape(title)}</h1>
-<p>{escape(message)}</p>
-<p class="muted">This link is private to the shop and expires on its own. It is not a
-login.</p>"""
+    body = f"<h1>{escape(title)}</h1><p>{escape(message)}</p>"
     return HTMLResponse(
         shell(title, body, brand="ServiceRing call recording"),
         status_code=status,

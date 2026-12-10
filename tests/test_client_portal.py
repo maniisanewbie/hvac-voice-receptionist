@@ -67,6 +67,7 @@ def test_client_login_cookie_is_secure_and_cannot_be_a_global_operator_token(tmp
     )
     page = client.get("/client/shop-a/login")
     assert page.status_code == 200 and FAKE_PASSWORD not in page.text and HASH not in page.text
+    assert "Sign in to see calls and jobs for Shop A." in page.text
     response = login(client)
     assert response.status_code == 303
     value = response.headers.get_list("set-cookie")[0]
@@ -169,9 +170,11 @@ def test_login_rate_limit_csrf_and_bounded_body(tmp_path):
     )
     assert client.post("/client/shop-a/login", content="password=a&password=b").status_code == 403
     for _ in range(6):
-        assert login(client, password="wrong-password-value").status_code == 403
+        wrong = login(client, password="wrong-password-value")
+        assert wrong.status_code == 403 and "That password did not match" in wrong.text
     response = login(client)
     assert response.status_code == 429 and response.headers["retry-after"] == "300"
+    assert "Wait five minutes" in response.text
 
 
 def test_session_and_rate_limit_memory_are_bounded():

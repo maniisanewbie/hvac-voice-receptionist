@@ -96,14 +96,13 @@ def summary_sms(report: CallReport) -> str:
     head = (
         f"{sms_text(report.business_name, 22)}: "
         f"{sms_text(intake.urgency, 12, missing='unclassified').upper()}. "
-        f"{sms_text(intake.caller_name, 24)}. "
+        f"{sms_text(intake.caller_name, 24, missing='no name given')}. "
         f"Callback {sms_text(callback, 22)} (unverified). "
     )
     tail = f" {booking_status(report)} Ref {report_reference(report)}. STOP to opt out."
-    details = (
-        f"Address: {sms_text(intake.service_address, 50)}. "
-        f"Issue: {sms_text(intake.issue_summary, 90)}."
-    )
+    address = f"Address: {sms_text(intake.service_address, 50)}."
+    issue = f"Issue: {sms_text(intake.issue_summary or intake.urgency_reason, 145)}."
+    details = f"{issue} {address}" if intake.urgency == "emergency" else f"{address} {issue}"
     if intake.appointment:
         details += f" Requested: {sms_text(intake.appointment.preferred_window, 35)}."
     available = SUMMARY_SMS_LIMIT - len(head) - len(tail)
@@ -140,11 +139,18 @@ def alert_sms(report: CallReport, link: str) -> str:
         for part in (
             flag,
             sms_text(report.business_name, 18),
-            sms_text(intake.caller_name, 16),
+            sms_text(intake.caller_name, 16, missing="no name given"),
         )
         if part
     )
     room = ALERT_LIMIT - len(link) - 1
+    if intake.urgency == "emergency":
+        # Reserve the link and use the rest for the issue, not the address.
+        head = f"{flag} {sms_text(report.business_name, 18)}"
+        issue_room = room - len(head) - 2
+        if issue_room >= 4:
+            issue = sms_text(intake.issue_summary or intake.urgency_reason, issue_room)
+            return f"{head}. {issue} {link}"
     candidates = [
         f"{head}. {sms_text(intake.service_address, 30)}: "
         f"{sms_text(intake.issue_summary, 60)}.",

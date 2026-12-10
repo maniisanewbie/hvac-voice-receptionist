@@ -13,7 +13,7 @@ from app.api.routes.recording import router
 from app.core.config import Settings
 from app.reporting import recordings
 from app.reporting.sms import SmsCallReporter
-from app.reporting.sms_text import ALERT_LIMIT, alert_sms, wants_recording_link
+from app.reporting.sms_text import ALERT_LIMIT, alert_sms, summary_sms, wants_recording_link
 from app.telephony.recordings_api import (
     delete_recording,
     download_url,
@@ -473,3 +473,19 @@ async def test_the_lookup_is_told_how_long_the_call_was(monkeypatch):
     app = build(index)
     await get(app, f"/r/{link.code}")
     assert seen.get("expected_seconds") == 240.0
+
+
+
+def test_emergency_text_budgets_for_the_qualifying_detail_first():
+    call = report(
+        urgency="emergency",
+        service_address="9911 North Michigan Road, Suite 400, Indianapolis",
+        issue_summary="No heat since last night and two children under five are inside",
+    )
+    text = alert_sms(call, BASE + "/r/abcd1234")
+    assert "two children under five are inside" in text
+    assert "9911" not in text
+    assert len(text) <= ALERT_LIMIT
+    summary = summary_sms(call)
+    assert "no name given" in summary
+    assert summary.index("two children under five") < summary.index("Address:")
