@@ -238,3 +238,15 @@ def test_emergency_message_keeps_the_shop_name_and_shared_reference(name, displa
     assert text.startswith(f"URGENT {display}.")
     assert text.endswith(f"Ref {call_reference(deps.call.call_id)}.")
     assert deps.call.call_id not in text
+
+
+def test_long_emergency_reason_ends_at_a_word_boundary_with_explicit_marker():
+    deps = deps_for()
+    deps.business = deps.business.model_copy(update={"name": "Heating Service " * 4})
+    reason = "Carbon monoxide alarm is sounding and the residents are experiencing dizziness " * 3
+    deps.intake.urgency_reason = reason
+    text = message_body(deps)
+    prefix = text.split(". ", 1)[1].split("... Callback ", 1)[0]
+    assert reason.startswith(prefix + " ")
+    assert "... Callback " in text and " (unverified). Ref " in text
+    assert len(text) <= 160

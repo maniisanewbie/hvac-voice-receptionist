@@ -70,7 +70,17 @@ def message_body(deps) -> str:
     reference = call_reference(deps.call.call_id)
     head = f"URGENT {name}. "
     tail = f" Callback {sms_text(callback, 22)} (unverified). Ref {reference}."
-    return head + sms_text(reason, 159 - len(head) - len(tail)).rstrip(".") + "." + tail
+    # Leave room for punctuation, and keep the truncation marker when shortened.
+    budget = 159 - len(head) - len(tail)
+    reason = sms_text(reason, max(budget, len(reason) * 5))
+    if len(reason) > budget:
+        prefix = reason[: budget - 3]
+        if not reason[budget - 3].isspace() and " " in prefix:
+            prefix = prefix.rsplit(" ", 1)[0]
+        reason = prefix.rstrip(" .,:;") + "..."
+    elif not reason.endswith((".", "!", "?")):
+        reason += "."
+    return head + reason + tail
 
 
 async def notify_emergency(deps) -> str:
