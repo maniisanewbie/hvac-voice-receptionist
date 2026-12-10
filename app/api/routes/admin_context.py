@@ -457,9 +457,21 @@ def _consent_section(tenant: Tenant, rows: list[Any], csrf: str) -> str:
 
 
 def _job_section(tenant: Tenant, requests: list[Any], csrf: str) -> str:
-    rows = "".join(
-        f"""<tr><td><code>{_e(item.ref)}</code><br><span class="muted">{_e(item.status)}
-{_e(item.urgency)}</span></td><td>
+    def row(item: Any) -> str:
+        hidden = str(item.status) == "hidden"
+        # A job without a client or a date is not something an owner can act on:
+        # "AC not cooling" with no name and no day is a note, not a job.
+        who = _e(str(getattr(item, "phone", "") or "no number"))
+        when = _e(item.created_at.strftime("%d %b %H:%M") if item.created_at else "")
+        source = _e(str(getattr(item, "source", "") or ""))
+        undo = (
+            '<button name="action" value="show" type="submit">Show again</button>'
+            if hidden
+            else f'<input type="text" name="confirm" placeholder="type {CONFIRM_WORD}" size="12">'
+            '<button class="danger" name="action" value="hide" type="submit">Hide</button>'
+        )
+        return f"""<tr><td><code>{_e(item.ref)}</code><br><span class="muted">{_e(item.status)}
+{_e(item.urgency)}</span></td><td class="muted">{who}<br>{when}<br>{source}</td><td>
 <form method="post" action="/admin/context/job" class="row">
 <input type="hidden" name="csrf" value="{_e(csrf)}">
 <input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
@@ -468,18 +480,17 @@ def _job_section(tenant: Tenant, requests: list[Any], csrf: str) -> str:
   maxlength="500">
 <input type="text" name="note" placeholder="reason" maxlength="200">
 <button name="action" value="edit" type="submit">Save</button>
-<input type="text" name="confirm" placeholder="type DELETE" size="12">
-<button class="danger" name="action" value="hide" type="submit">Hide</button>
+{undo}
 </form></td></tr>"""
-        for item in requests
-    )
+
+    rows = "".join(row(item) for item in requests)
     if not rows:
-        rows = '<tr><td colspan="2" class="muted">No jobs stored.</td></tr>'
+        rows = '<tr><td colspan="3" class="muted">No jobs stored.</td></tr>'
     return (
         '<h2>Jobs and orders</h2><div class="card"><table>'
-        f"<tr><th>Ref</th><th>Description</th></tr>{rows}</table>"
+        f"<tr><th>Ref</th><th>Client</th><th>Description</th></tr>{rows}</table>"
         '<p class="muted">Hiding keeps the record and takes it out of the AI\'s open jobs. '
-        "The change log keeps the reason.</p></div>"
+        "Show again puts it back. The change log keeps the reason either way.</p></div>"
     )
 
 
@@ -768,6 +779,9 @@ async def admin_context_job(request: Request) -> RedirectResponse:
             _require_confirm(form)
             await service.hide_job(tenant.id, ref, actor=actor, note=note)
             return f"Job {ref} hidden."
+        if form.get("action") == "show":
+            await service.unhide_job(tenant.id, ref, actor=actor, note=note)
+            return f"Job {ref} is back in the open jobs."
         await service.edit_job(tenant.id, ref, form.get("description", ""), actor=actor, note=note)
         return f"Job {ref} saved."
 

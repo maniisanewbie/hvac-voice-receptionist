@@ -1516,6 +1516,55 @@ async def test_a_purge_logs_that_it_destroyed_the_consent_record():
     assert "consent records 1" in log[0].old_value
 
 
+async def test_a_hidden_job_is_not_offered_to_the_assistant():
+    """The page promises hiding takes the job out of the AI's open jobs. It must."""
+    _agent, store, admin, _admin_store = make_agent()
+    tenant = shop()
+    keep, _ = await store.ensure_request(
+        tenant.id, OWNER, "AC not cooling", source="sms", external_id="open-1"
+    )
+    gone, _ = await store.ensure_request(
+        tenant.id, "+13175550199", "old job, settled", source="sms", external_id="open-2"
+    )
+    await admin.hide_job(tenant.id, gone.ref)
+
+    requests = await store.requests(tenant.id, limit=10)
+    context = build_chat_context(tenant, sender=OWNER, requests=requests)
+    refs = [job.ref for job in context.open_jobs]
+    assert keep.ref in refs
+    assert gone.ref not in refs
+
+
+async def test_showing_a_hidden_job_again_puts_it_back_and_logs_it():
+    _agent, store, admin, _admin_store = make_agent()
+    tenant = shop()
+    request, _ = await store.ensure_request(
+        tenant.id, OWNER, "AC not cooling", source="sms", external_id="show-1"
+    )
+    await admin.hide_job(tenant.id, request.ref, actor="mani")
+    await admin.unhide_job(tenant.id, request.ref, actor="mani", note="hid it by mistake")
+
+    after = await store.request_by_ref(tenant.id, request.ref)
+    assert after.status == "pending_staff_review"
+    log = await admin.changelog(tenant.id, limit=3)
+    assert log[0].field == "status"
+    assert log[0].old_value == "hidden" and log[0].new_value == "pending_staff_review"
+
+
+async def test_showing_a_hidden_job_rolls_back_when_the_log_write_fails():
+    _agent, store, admin, admin_store = make_agent()
+    tenant = shop()
+    request, _ = await store.ensure_request(
+        tenant.id, OWNER, "AC not cooling", source="sms", external_id="show-2"
+    )
+    await admin.hide_job(tenant.id, request.ref)
+    admin_store.fail_log = True
+    with pytest.raises(MemoryAdminError):
+        await admin.unhide_job(tenant.id, request.ref)
+    after = await store.request_by_ref(tenant.id, request.ref)
+    assert after.status == "hidden"
+
+
 async def test_hiding_a_job_puts_it_back_when_the_log_write_fails():
     _agent, store, admin, admin_store = make_agent()
     tenant = shop()
@@ -2122,6 +2171,55 @@ def test_the_thread_shows_what_happened_to_an_outbound_reply():
     assert "<strong>delivery: undelivered:40003</strong>" in body
     # An inbound text has no delivery status to show.
     assert body.count("delivery:") == 2
+
+
+def test_the_thread_flags_an_urgent_client_text():
+    """Nothing pages the owner on a client text, so the thread marks the urgent ones."""
+    client, _service, store, tenant = make_client()
+    asyncio.run(store.upsert_contact(tenant.id, OWNER, "customer"))
+
+    async def build():
+        await store.add_event(
+            tenant.id, OWNER, "in-urgent", "message", "sms",
+            {"direction": "inbound", "text": "I can smell gas near the furnace"},
+            datetime.now(UTC),
+        )
+        await store.add_event(
+            tenant.id, OWNER, "in-calm", "message", "sms",
+            {"direction": "inbound", "text": "what time do you open tomorrow"},
+            datetime.now(UTC),
+        )
+        await store.add_event(
+            tenant.id, OWNER, "out-calm", "message", "sms",
+            {"direction": "outbound", "text": "we open at eight", "status": "delivered"},
+            datetime.now(UTC),
+        )
+
+    asyncio.run(build())
+    body = client.get("/admin/context").text
+    assert "<strong>urgent wording: smell gas</strong>" in body
+    # Only the message carrying the words is flagged, and the shop's own reply never is.
+    assert body.count("urgent wording:") == 1
+
+
+def test_the_jobs_list_shows_whose_job_it_is_and_can_be_undone():
+    """An owner needs to know whose job it is, and a mis-click must be reversible."""
+    client, service, store, tenant = make_client()
+    request = asyncio.run(
+        store.ensure_request(
+            tenant.id, OWNER, "AC not cooling", source="sms", external_id="job-page-1"
+        )
+    )[0]
+
+    body = client.get("/admin/context").text
+    assert "<th>Client</th>" in body
+    assert request.ref in body
+    assert 'value="show"' not in body
+
+    asyncio.run(service.hide_job(tenant.id, request.ref, actor="mani"))
+    hidden = client.get("/admin/context").text
+    assert 'value="show"' in hidden
+
 
 
 def test_a_paused_shop_says_plainly_that_texts_get_no_reply():

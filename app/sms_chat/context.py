@@ -14,6 +14,7 @@ from app.unified_sms.models import Contact, MemoryEvent, StaffRequest
 DEFAULT_CONTEXT_CHARS = 4000
 DEFAULT_HISTORY_TURNS = 12
 DEFAULT_JOBS = 8
+OPEN_JOB_STATUS = "pending_staff_review"
 
 
 def shop_fields(tenant: Tenant, overrides: dict[str, str] | None = None) -> dict[str, str]:
@@ -69,7 +70,12 @@ def build_chat_context(
     history_turns: int = DEFAULT_HISTORY_TURNS,
 ) -> ChatContext:
     fields = shop_fields(tenant, shop)
-    jobs = [_job_line(item) for item in (requests or []) if item.status != "done"][:DEFAULT_JOBS]
+    # Only a job still waiting for the shop counts as open. A hidden job is not
+    # open: the admin page tells the owner that hiding takes it out of the AI's
+    # open jobs, so anything else here would make that promise false.
+    jobs = [
+        _job_line(item) for item in (requests or []) if item.status == OPEN_JOB_STATUS
+    ][:DEFAULT_JOBS]
     ordered = sorted(events or [], key=lambda item: item.occurred_at)
     history = [_history_line(item) for item in ordered[-history_turns:]]
     older = max(0, len(ordered) - len(history))

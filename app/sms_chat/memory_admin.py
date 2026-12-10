@@ -28,6 +28,7 @@ from typing import Any, Protocol
 import psycopg
 from psycopg.types.json import Jsonb
 
+from app.sms_chat.context import OPEN_JOB_STATUS
 from app.sms_chat.models import ChangeRecord, ShopMemory, utc_now
 
 logger = logging.getLogger(__name__)
@@ -652,6 +653,31 @@ class MemoryAdminService:
 
         await self._record_or_restore(
             _change(tenant_id, "job", ref, "status", "set", was, "hidden", actor, note),
+            restore,
+        )
+
+    async def unhide_job(
+        self, tenant_id: str, ref: str, *, actor: str = "admin", note: str = ""
+    ) -> None:
+        """Put a hidden job back in the open jobs.
+
+        Hiding is the one admin action with no undo from the page, so a mis-click
+        left a client's job invisible to the assistant for good. This is the way
+        back, and it is logged like every other change.
+        """
+        previous = await self.memory.request_by_ref(tenant_id, ref)
+        if previous is None:
+            raise ValidationFailure("That job was not found for this shop.")
+        was = previous.status
+        request = await self.memory.set_request_status(tenant_id, ref, OPEN_JOB_STATUS)
+        if request is None:
+            raise ValidationFailure("That job was not found for this shop.")
+
+        async def restore() -> None:
+            await self.memory.set_request_status(tenant_id, ref, was)
+
+        await self._record_or_restore(
+            _change(tenant_id, "job", ref, "status", "set", was, OPEN_JOB_STATUS, actor, note),
             restore,
         )
 
