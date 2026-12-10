@@ -272,7 +272,7 @@ async def test_the_page_says_so_when_the_carrier_will_not_list_numbers(tmp_path,
     app = build(tmp_path, Store())
 
     async def refused(key, **kwargs):
-        return provisioning.Result(ok=False, message="Telnyx refused: unauthorized")
+        return provisioning.Result(ok=False, error="Telnyx refused: unauthorized")
 
     monkeypatch.setattr(provisioning, "list_owned_numbers", refused)
     body = (await page(app)).text
