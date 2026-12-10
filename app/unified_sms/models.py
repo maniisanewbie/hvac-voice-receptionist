@@ -66,6 +66,9 @@ class StaffRequest(BaseModel):
     status: RequestStatus = "pending_staff_review"
     source: Literal["sms", "voice", "owner"] = "sms"
     external_id: str | None = Field(default=None, max_length=128)
+    # Set only when a job is actually booked. A request with no booked time is
+    # a request, never an appointment, and the owner answer says so per job.
+    booked_for: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 

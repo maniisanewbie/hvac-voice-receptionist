@@ -149,6 +149,10 @@ class Settings(BaseSettings):
     unified_sms_viewer_token: SecretStr | None = None
     unified_sms_test_customer_number: str | None = None
     unified_sms_retention_days: int = Field(default=28, ge=1, le=365)
+    # Owner conversation: a model may word the answer, but every fact comes
+    # from the shop's stored records. Off by default, like every paid path.
+    owner_chat_enabled: bool = False
+    owner_chat_model: str = Field(default="", max_length=128)
     sms_chat_enabled: bool = False
     sms_chat_model: str = Field(default="", max_length=128)
     sms_chat_auto_reply: bool = False

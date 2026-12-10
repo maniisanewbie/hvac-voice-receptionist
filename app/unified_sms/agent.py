@@ -13,15 +13,18 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from httpx import AsyncClient
 from pydantic import BaseModel, ConfigDict
 
+from app.calls.trial import tenant_trial_usage_seconds
 from app.core.phone import normalize_e164
 from app.reporting.report import CallReport
 from app.reporting.sms_text import sms_text
 from app.tenants.models import Tenant
+from app.unified_sms import owner_chat
 from app.unified_sms.models import Contact, StaffRequest, utc_now
 from app.unified_sms.store import ContactMemoryStore, InMemoryContactMemoryStore
 
@@ -71,10 +74,10 @@ DRAFT_RE = re.compile(
 )
 CONFIRM_RE = re.compile(r"^confirm\s+([A-Za-z0-9]{4,12})$", re.IGNORECASE)
 DONE_RE = re.compile(r"^done\s+(?:REQ-)?([A-Za-z0-9-]{4,64})$", re.IGNORECASE)
-QUESTION_NAME_RE = re.compile(
-    r"\bwhat\s+did\s+([A-Za-z][A-Za-z'-]{0,39})\s+(?:need|want|say|report)\b",
-    re.IGNORECASE,
+NOTE_RE = re.compile(
+    r"^note\s+(?:for\s+|on\s+)?([^:]{2,60}):\s*(.{1,500})$", re.IGNORECASE | re.DOTALL
 )
+CALLBACK_RE = re.compile(r"^(?:call\s*back|callback)\s+(.{2,60})$", re.IGNORECASE)
 HVAC_WORDS = frozenset(
     {
         "ac",
@@ -404,6 +407,16 @@ class UnifiedSmsAgent:
             request = await self.store.mark_request_done(tenant.id, done.group(1))
             if request is None:
                 return UnifiedSmsResult(role="owner", reply="No pending request matched that Ref.")
+            now = occurred_at or utc_now()
+            await self.store.add_event(
+                tenant.id,
+                request.phone,
+                f"owner-done-{uuid4().hex}",
+                "event",
+                "system",
+                {"action": "request_done", "by": "owner", "ref": request.ref},
+                now,
+            )
             return UnifiedSmsResult(
                 role="owner",
                 reply=f"Ref {request.ref} marked done.",
@@ -453,51 +466,96 @@ class UnifiedSmsAgent:
                 reply=f"Draft send status: {status}.",
                 send_status=updated.status if updated else status,
             )
+        note = NOTE_RE.fullmatch(command)
+        if note:
+            return await self._owner_action(
+                tenant, "note", note.group(1), note.group(2).strip(), occurred_at
+            )
+        callback = CALLBACK_RE.fullmatch(command)
+        if callback:
+            return await self._owner_action(
+                tenant, "callback", callback.group(1), "", occurred_at
+            )
         if lower in {"help", "?"}:
             return UnifiedSmsResult(
                 role="owner",
                 reply=(
-                    "Owner controls: summary today, pending, done REF, pause, resume, "
-                    "draft text +15551234567: message, then confirm CODE. "
-                    "Requests stay pending for staff review."
+                    "Ask me in your own words: what came in today, what is booked tomorrow, "
+                    "who is this number, what did <name> need, trial time left. "
+                    "Commands: summary, pending, done REF, note <name>: text, "
+                    "callback <name>, pause, resume, draft text +1555...: message then "
+                    "confirm CODE. Requests stay pending for staff review."
                 ),
             )
 
-        answer = await self._answer_owner_question(tenant, command)
-        return UnifiedSmsResult(role="owner", reply=answer)
+        return UnifiedSmsResult(
+            role="owner", reply=await self._owner_answer(tenant, command, occurred_at)
+        )
 
-    async def _answer_owner_question(self, tenant: Tenant, question: str) -> str:
-        match = QUESTION_NAME_RE.search(question)
-        contact = (
-            await self.store.find_contact_by_name(tenant.id, match.group(1)) if match else None
-        )
-        if contact is None:
-            return (
-                "I do not have a matching contact in this shop's unified memory. "
-                "Try SUMMARY TODAY or PENDING."
-            )
-        facts = contact.facts
-        context = (
-            f"Contact: {facts.get('name', 'not given')}\n"
-            f"Phone: {contact.phone}\n"
-            f"Address: {facts.get('service_address', 'not given')}\n"
-            f"Issue: {facts.get('issue', 'not given')}\n"
-            f"Callback: {facts.get('callback_phone', contact.phone)} (unverified)\n"
-            "All requests remain pending staff review."
-        )
-        if self.model_client is not None:
+    async def _owner_answer(
+        self, tenant: Tenant, question: str, occurred_at: datetime | None
+    ) -> str:
+        """Answer an owner question from this shop's records, never from guesswork."""
+        now = occurred_at or utc_now()
+        focus = await owner_chat.resolve_focus(self.store, tenant.id, question)
+        trial = None
+        if tenant.trial is not None:
+            used: float | None = None
             try:
-                async with asyncio.timeout(8):
-                    answer = (await self.model_client.answer(question, context)).strip()
-                if answer:
-                    return sms_text(answer, 306)
+                async with asyncio.timeout(3):
+                    used = await tenant_trial_usage_seconds(
+                        self.settings, tenant.id, tenant.trial.started_at
+                    )
             except Exception as exc:
-                logger.warning("Unified owner answer unavailable (%s)", type(exc).__name__)
-        return (
-            f"{facts.get('name', 'The contact')} reported "
-            f"{facts.get('issue', 'an HVAC issue')} at "
-            f"{facts.get('service_address', 'an address not recorded')}. "
-            "It is pending staff review."
+                logger.warning("Trial usage unreadable (%s)", type(exc).__name__)
+            trial = owner_chat.trial_line(tenant, used)
+        context = await owner_chat.build_owner_context(
+            tenant, self.store, now=now, focus=focus, trial=trial
+        )
+        return await owner_chat.answer(tenant, question, context, self.model_client)
+
+    async def _owner_action(
+        self,
+        tenant: Tenant,
+        action: str,
+        who: str,
+        text: str,
+        occurred_at: datetime | None,
+    ) -> UnifiedSmsResult:
+        """Log an owner action against a client. Nothing is sent to the client."""
+        now = occurred_at or utc_now()
+        contact = await self.store.find_contact_by_name(tenant.id, who.strip())
+        if contact is None:
+            phone = normalize_e164(who.strip(), allow_missing_plus=True)
+            contact = await self.store.contact(tenant.id, phone) if phone else None
+        if contact is None:
+            return UnifiedSmsResult(
+                role="owner",
+                reply=(
+                    f"I do not have {sms_text(who.strip(), 40)} on file in this shop. "
+                    "Send the name as it appears on their record, or their number."
+                ),
+            )
+        name = contact.facts.get("name") or contact.phone
+        stamp = now.astimezone(ZoneInfo(tenant.business.timezone)).strftime("%I:%M %p").lstrip("0")
+        await self.store.add_event(
+            tenant.id,
+            contact.phone,
+            f"owner-{action}-{uuid4().hex}",
+            "event",
+            "system",
+            {"action": action, "by": "owner", "text": text, "logged_at": now.isoformat()},
+            now,
+        )
+        if action == "note":
+            noted = sms_text(text, 120)
+            return UnifiedSmsResult(
+                role="owner",
+                reply=f"Noted on {name} at {stamp}: {noted}. Nothing was sent to them.",
+            )
+        return UnifiedSmsResult(
+            role="owner",
+            reply=f"Callback for {name} logged at {stamp}. Nothing was sent to them.",
         )
 
     async def _deliver_reply(
@@ -631,7 +689,8 @@ class UnifiedSmsAgent:
         if not any(
             (
                 intake.issue_summary,
-                intake.appointment and intake.appointment.status == "pending_confirmation",
+                intake.appointment
+                and intake.appointment.status in {"pending_confirmation", "confirmed"},
                 intake.message_for_staff,
                 intake.urgency == "emergency",
             )
@@ -648,6 +707,18 @@ class UnifiedSmsAgent:
             source="voice",
             external_id=f"call:{report.call_id}",
         )
+        appointment = intake.appointment
+        if (
+            appointment is not None
+            and appointment.status == "confirmed"
+            and appointment.slot is not None
+        ):
+            booked = appointment.slot.start
+            if booked.tzinfo is None:
+                booked = booked.replace(tzinfo=UTC)
+            request = await self.store.set_booked_for(
+                tenant_id, request.ref, booked.astimezone(UTC)
+            ) or request
         await self.store.add_event(
             tenant_id,
             phone,

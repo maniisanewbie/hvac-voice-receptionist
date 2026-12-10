@@ -114,7 +114,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await unified_store.initialize()
             await unified_store.delete_older_than(settings.unified_sms_retention_days)
         app.state.unified_sms_store = unified_store
-        app.state.unified_sms_agent = UnifiedSmsAgent(settings, unified_store)
+        app.state.unified_sms_agent = UnifiedSmsAgent(
+            settings, unified_store, model_client=_owner_chat_model(settings)
+        )
         await _build_sms_chat(app, settings, unified_store)
     sms_tenants = await app.state.tenants.list_tenants()
     needs_sms_store = settings.owner_sms_enabled or any(
@@ -263,6 +265,22 @@ async def _postgres_recovery(
         logger.info("Postgres call state recovered; durable stores initialized")
         return
     logger.error("Postgres call state recovery gave up after %.0f minutes", deadline_seconds / 60)
+
+
+def _owner_chat_model(settings):
+    """Owner-facing chat model, or None to keep the free deterministic path."""
+    if not settings.owner_chat_enabled or settings.realtime_voice_api_key is None:
+        return None
+    from openai import AsyncOpenAI
+
+    from app.unified_sms.owner_chat import OpenAIOwnerModel
+
+    client = AsyncOpenAI(
+        api_key=settings.realtime_voice_api_key.get_secret_value(),
+        max_retries=0,
+        timeout=settings.sms_chat_timeout_seconds,
+    )
+    return OpenAIOwnerModel(client, settings.owner_chat_model or settings.openai_reasoning_model)
 
 
 async def _build_sms_chat(app, settings, unified_store) -> None:

@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS unified_requests (
     status TEXT NOT NULL,
     source TEXT NOT NULL,
     external_id TEXT,
+    booked_for TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant, request_id),
@@ -60,6 +61,7 @@ CREATE TABLE IF NOT EXISTS unified_requests (
 );
 CREATE INDEX IF NOT EXISTS unified_requests_contact
     ON unified_requests (tenant, phone, status, updated_at DESC);
+ALTER TABLE unified_requests ADD COLUMN IF NOT EXISTS booked_for TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS unified_shop_state (
     tenant TEXT PRIMARY KEY,
     agent_paused BOOLEAN NOT NULL DEFAULT FALSE,
@@ -111,6 +113,7 @@ def _request_from_row(row: tuple) -> StaffRequest:
         status=row[6],
         source=row[7],
         external_id=row[8],
+        booked_for=row[11] if len(row) > 11 else None,
         created_at=row[9],
         updated_at=row[10],
     )
@@ -196,6 +199,14 @@ class ContactMemoryStore(Protocol):
     async def requests(
         self, tenant_id: str, *, status: str | None = None, limit: int = 50
     ) -> list[StaffRequest]: ...
+
+    async def booked_between(
+        self, tenant_id: str, start: datetime, end: datetime
+    ) -> list[StaffRequest]: ...
+
+    async def set_booked_for(
+        self, tenant_id: str, ref: str, when: datetime | None
+    ) -> StaffRequest | None: ...
 
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None: ...
 
@@ -409,6 +420,39 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
                 if request.tenant_id == tenant_id and (status is None or request.status == status)
             ]
         return sorted(rows, key=lambda item: item.created_at, reverse=True)[:limit]
+
+    async def booked_between(
+        self, tenant_id: str, start: datetime, end: datetime
+    ) -> list[StaffRequest]:
+        async with self._lock:
+            rows = [
+                request
+                for request in self._requests.values()
+                if request.tenant_id == tenant_id
+                and request.booked_for is not None
+                and start <= request.booked_for < end
+                and request.status != "hidden"
+            ]
+        return sorted(rows, key=lambda item: item.booked_for or start)
+
+    async def set_booked_for(
+        self, tenant_id: str, ref: str, when: datetime | None
+    ) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with self._lock:
+            for key, request in self._requests.items():
+                if request.tenant_id != tenant_id:
+                    continue
+                if request.ref.casefold() != wanted and not request.request_id.startswith(wanted):
+                    continue
+                updated = request.model_copy(
+                    update={"booked_for": when, "updated_at": utc_now()}
+                )
+                self._requests[key] = updated
+                return updated
+        return None
 
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None:
         wanted = ref.strip().removeprefix("REQ-").casefold()
@@ -729,7 +773,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
                     if external_id:
                         cursor = await conn.execute(
                             "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                            "external_id,created_at,updated_at FROM unified_requests "
+                            "external_id,booked_for,created_at,updated_at FROM unified_requests "
                             "WHERE tenant=%s AND source=%s AND external_id=%s",
                             (tenant_id, source, external_id),
                         )
@@ -738,7 +782,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
                             return _request_from_row(row), "duplicate"
                     cursor = await conn.execute(
                         "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                        "external_id,created_at,updated_at FROM unified_requests "
+                        "external_id,booked_for,created_at,updated_at FROM unified_requests "
                         "WHERE tenant=%s AND phone=%s AND status='pending_staff_review' "
                         "ORDER BY created_at LIMIT 1 FOR UPDATE",
                         (tenant_id, phone),
@@ -791,7 +835,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,created_at,updated_at FROM unified_requests "
+                "external_id,booked_for,created_at,updated_at FROM unified_requests "
                 "WHERE tenant=%s AND source=%s AND external_id=%s",
                 (tenant_id, source, external_id),
             )
@@ -802,7 +846,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,created_at,updated_at FROM unified_requests "
+                "external_id,booked_for,created_at,updated_at FROM unified_requests "
                 "WHERE tenant=%s AND request_id=%s",
                 (tenant_id, request_id),
             )
@@ -819,13 +863,44 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,created_at,updated_at FROM unified_requests WHERE "
+                "external_id,booked_for,created_at,updated_at FROM unified_requests WHERE "
                 + where
                 + " ORDER BY created_at DESC LIMIT %s",
                 params,
             )
             rows = await cursor.fetchall()
         return [_request_from_row(row) for row in rows]
+
+    async def booked_between(
+        self, tenant_id: str, start: datetime, end: datetime
+    ) -> list[StaffRequest]:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,booked_for,created_at,updated_at FROM unified_requests "
+                "WHERE tenant=%s AND booked_for IS NOT NULL AND booked_for >= %s "
+                "AND booked_for < %s AND status <> 'hidden' ORDER BY booked_for LIMIT 100",
+                (tenant_id, start, end),
+            )
+            rows = await cursor.fetchall()
+        return [_request_from_row(row) for row in rows]
+
+    async def set_booked_for(
+        self, tenant_id: str, ref: str, when: datetime | None
+    ) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "UPDATE unified_requests SET booked_for=%s,updated_at=CURRENT_TIMESTAMP "
+                "WHERE tenant=%s AND (lower(ref)=%s OR request_id LIKE %s) "
+                "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,booked_for,created_at,updated_at",
+                (when, tenant_id, wanted, wanted + "%"),
+            )
+            row = await cursor.fetchone()
+        return _request_from_row(row) if row else None
 
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None:
         wanted = ref.strip().removeprefix("REQ-").casefold()
@@ -834,7 +909,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
                 "UPDATE unified_requests SET status='done',updated_at=CURRENT_TIMESTAMP "
                 "WHERE tenant=%s AND (lower(ref)=%s OR request_id LIKE %s) "
                 "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,created_at,updated_at",
+                "external_id,booked_for,created_at,updated_at",
                 (tenant_id, wanted, wanted + "%"),
             )
             row = await cursor.fetchone()
@@ -847,7 +922,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,created_at,updated_at FROM unified_requests "
+                "external_id,booked_for,created_at,updated_at FROM unified_requests "
                 "WHERE tenant=%s AND lower(ref)=%s LIMIT 1",
                 (tenant_id, wanted),
             )
@@ -865,7 +940,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
                 "UPDATE unified_requests SET status=%s,updated_at=CURRENT_TIMESTAMP "
                 "WHERE tenant=%s AND lower(ref)=%s "
                 "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,created_at,updated_at",
+                "external_id,booked_for,created_at,updated_at",
                 (status, tenant_id, wanted),
             )
             row = await cursor.fetchone()
