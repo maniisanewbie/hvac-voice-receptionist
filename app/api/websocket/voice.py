@@ -79,6 +79,7 @@ async def get_agent_dependencies(
         business=tenant.business,
         emergency_routing=tenant.emergency_alerts,
         call=CallContext(channel="browser", tenant_id=tenant.id),
+        tenant=tenant,
         calendar=calendar_for(tenant, websocket.app.state.settings),
         reporter=reporter_for(tenant, websocket.app.state.settings),
         unified_store=getattr(websocket.app.state, "unified_sms_store", None),

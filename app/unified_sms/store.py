@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS unified_requests (
     source TEXT NOT NULL,
     external_id TEXT,
     booked_for TIMESTAMPTZ,
+    booked_until TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant, request_id),
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS unified_requests (
 CREATE INDEX IF NOT EXISTS unified_requests_contact
     ON unified_requests (tenant, phone, status, updated_at DESC);
 ALTER TABLE unified_requests ADD COLUMN IF NOT EXISTS booked_for TIMESTAMPTZ;
+ALTER TABLE unified_requests ADD COLUMN IF NOT EXISTS booked_until TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS unified_shop_state (
     tenant TEXT PRIMARY KEY,
     agent_paused BOOLEAN NOT NULL DEFAULT FALSE,
@@ -103,6 +105,20 @@ def _draft_code() -> str:
 
 
 def _request_from_row(row: tuple) -> StaffRequest:
+    """Column order: ... external_id, booked_for, booked_until, created_at, updated_at.
+
+    Rows from a database that has not run the booking migration yet are shorter,
+    so the tail is read by width rather than assumed.
+    """
+    booked_for = booked_until = None
+    if len(row) >= 13:
+        booked_for, booked_until = row[9], row[10]
+        created_at, updated_at = row[11], row[12]
+    elif len(row) == 12:
+        booked_for = row[9]
+        created_at, updated_at = row[10], row[11]
+    else:
+        created_at, updated_at = row[9], row[10]
     return StaffRequest(
         request_id=row[0],
         ref=row[1],
@@ -113,9 +129,10 @@ def _request_from_row(row: tuple) -> StaffRequest:
         status=row[6],
         source=row[7],
         external_id=row[8],
-        booked_for=row[11] if len(row) > 11 else None,
-        created_at=row[9],
-        updated_at=row[10],
+        booked_for=booked_for,
+        booked_until=booked_until,
+        created_at=created_at,
+        updated_at=updated_at,
     )
 
 
@@ -205,7 +222,7 @@ class ContactMemoryStore(Protocol):
     ) -> list[StaffRequest]: ...
 
     async def set_booked_for(
-        self, tenant_id: str, ref: str, when: datetime | None
+        self, tenant_id: str, ref: str, when: datetime | None, until: datetime | None = None
     ) -> StaffRequest | None: ...
 
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None: ...
@@ -231,6 +248,8 @@ class ContactMemoryStore(Protocol):
     async def finish_draft(
         self, tenant_id: str, code: str, status: str
     ) -> OutboundDraft | None: ...
+
+    async def customer_texts_since(self, tenant_id: str, since: datetime) -> int: ...
 
     async def claim_outbound(
         self, tenant_id: str, message_key: str, to_number: str, body: str, parts: int
@@ -436,7 +455,7 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
         return sorted(rows, key=lambda item: item.booked_for or start)
 
     async def set_booked_for(
-        self, tenant_id: str, ref: str, when: datetime | None
+        self, tenant_id: str, ref: str, when: datetime | None, until: datetime | None = None
     ) -> StaffRequest | None:
         wanted = ref.strip().removeprefix("REQ-").casefold()
         if not wanted:
@@ -448,7 +467,7 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
                 if request.ref.casefold() != wanted and not request.request_id.startswith(wanted):
                     continue
                 updated = request.model_copy(
-                    update={"booked_for": when, "updated_at": utc_now()}
+                    update={"booked_for": when, "booked_until": until, "updated_at": utc_now()}
                 )
                 self._requests[key] = updated
                 return updated
@@ -548,6 +567,16 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
             updated = draft.model_copy(update={"status": status, "updated_at": utc_now()})  # type: ignore[arg-type]
             self._drafts[key] = updated
             return updated
+
+    async def customer_texts_since(self, tenant_id: str, since: datetime) -> int:
+        async with self._lock:
+            return sum(
+                1
+                for (tenant, key), item in self._outbound.items()
+                if tenant == tenant_id
+                and key.startswith("customer:")
+                and item["created_at"] >= since
+            )
 
     async def claim_outbound(
         self, tenant_id: str, message_key: str, to_number: str, body: str, parts: int
@@ -773,7 +802,8 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
                     if external_id:
                         cursor = await conn.execute(
                             "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                            "external_id,booked_for,created_at,updated_at FROM unified_requests "
+                            "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
                             "WHERE tenant=%s AND source=%s AND external_id=%s",
                             (tenant_id, source, external_id),
                         )
@@ -782,7 +812,8 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
                             return _request_from_row(row), "duplicate"
                     cursor = await conn.execute(
                         "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                        "external_id,booked_for,created_at,updated_at FROM unified_requests "
+                        "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
                         "WHERE tenant=%s AND phone=%s AND status='pending_staff_review' "
                         "ORDER BY created_at LIMIT 1 FOR UPDATE",
                         (tenant_id, phone),
@@ -835,7 +866,8 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at FROM unified_requests "
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
                 "WHERE tenant=%s AND source=%s AND external_id=%s",
                 (tenant_id, source, external_id),
             )
@@ -846,7 +878,8 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at FROM unified_requests "
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
                 "WHERE tenant=%s AND request_id=%s",
                 (tenant_id, request_id),
             )
@@ -863,7 +896,8 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at FROM unified_requests WHERE "
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                "FROM unified_requests WHERE "
                 + where
                 + " ORDER BY created_at DESC LIMIT %s",
                 params,
@@ -877,7 +911,8 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at FROM unified_requests "
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
                 "WHERE tenant=%s AND booked_for IS NOT NULL AND booked_for >= %s "
                 "AND booked_for < %s AND status <> 'hidden' ORDER BY booked_for LIMIT 100",
                 (tenant_id, start, end),
@@ -886,18 +921,19 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         return [_request_from_row(row) for row in rows]
 
     async def set_booked_for(
-        self, tenant_id: str, ref: str, when: datetime | None
+        self, tenant_id: str, ref: str, when: datetime | None, until: datetime | None = None
     ) -> StaffRequest | None:
         wanted = ref.strip().removeprefix("REQ-").casefold()
         if not wanted:
             return None
         async with await self._connection() as conn:
             cursor = await conn.execute(
-                "UPDATE unified_requests SET booked_for=%s,updated_at=CURRENT_TIMESTAMP "
+                "UPDATE unified_requests SET booked_for=%s,booked_until=%s,"
+                "updated_at=CURRENT_TIMESTAMP "
                 "WHERE tenant=%s AND (lower(ref)=%s OR request_id LIKE %s) "
                 "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at",
-                (when, tenant_id, wanted, wanted + "%"),
+                "external_id,booked_for,booked_until,created_at,updated_at",
+                (when, until, tenant_id, wanted, wanted + "%"),
             )
             row = await cursor.fetchone()
         return _request_from_row(row) if row else None
@@ -909,7 +945,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
                 "UPDATE unified_requests SET status='done',updated_at=CURRENT_TIMESTAMP "
                 "WHERE tenant=%s AND (lower(ref)=%s OR request_id LIKE %s) "
                 "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at",
+                "external_id,booked_for,booked_until,created_at,updated_at",
                 (tenant_id, wanted, wanted + "%"),
             )
             row = await cursor.fetchone()
@@ -922,7 +958,8 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at FROM unified_requests "
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
                 "WHERE tenant=%s AND lower(ref)=%s LIMIT 1",
                 (tenant_id, wanted),
             )
@@ -940,7 +977,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
                 "UPDATE unified_requests SET status=%s,updated_at=CURRENT_TIMESTAMP "
                 "WHERE tenant=%s AND lower(ref)=%s "
                 "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at",
+                "external_id,booked_for,booked_until,created_at,updated_at",
                 (status, tenant_id, wanted),
             )
             row = await cursor.fetchone()
@@ -1030,6 +1067,16 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
             )
             row = await cursor.fetchone()
         return _draft_from_row(row) if row else None
+
+    async def customer_texts_since(self, tenant_id: str, since: datetime) -> int:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT count(*) FROM unified_outbound WHERE tenant=%s "
+                "AND message_key LIKE 'customer:%%' AND created_at >= %s",
+                (tenant_id, since),
+            )
+            row = await cursor.fetchone()
+        return int(row[0]) if row else 0
 
     async def claim_outbound(
         self, tenant_id: str, message_key: str, to_number: str, body: str, parts: int

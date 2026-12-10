@@ -264,7 +264,7 @@ async def _report_call_locked(
 
             async with asyncio.timeout(deps.settings.call_state_timeout_seconds):
                 await UnifiedSmsAgent(deps.settings, deps.unified_store).record_call(
-                    call.tenant_id or "", report
+                    call.tenant_id or "", report, tenant=getattr(deps, "tenant", None)
                 )
         except Exception as exc:
             logger.warning("Unified contact memory update failed (%s)", type(exc).__name__)

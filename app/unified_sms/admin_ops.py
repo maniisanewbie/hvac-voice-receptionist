@@ -123,7 +123,7 @@ class PostgresAdminMemoryOpsMixin:
                 "UPDATE unified_requests SET description=%s, updated_at=CURRENT_TIMESTAMP "
                 "WHERE tenant=%s AND lower(ref)=%s "
                 "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at",
+                "external_id,booked_for,booked_until,created_at,updated_at",
                 (description, tenant_id, wanted),
             )
             row = await cursor.fetchone()
@@ -140,7 +140,7 @@ class PostgresAdminMemoryOpsMixin:
                 "UPDATE unified_requests SET status=%s, updated_at=CURRENT_TIMESTAMP "
                 "WHERE tenant=%s AND lower(ref)=%s "
                 "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,created_at,updated_at",
+                "external_id,booked_for,booked_until,created_at,updated_at",
                 (HIDDEN, tenant_id, wanted),
             )
             row = await cursor.fetchone()

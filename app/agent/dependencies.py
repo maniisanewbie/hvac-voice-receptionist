@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
     from app.business.profile import BusinessProfile
     from app.core.config import Settings
+    from app.tenants.models import Tenant
     from app.unified_sms.store import ContactMemoryStore
 
 
@@ -63,6 +64,9 @@ class AgentDependencies:
     calendar: WorkCalendar = field(default_factory=NoWorkCalendar)
     reporter: CallReporter = field(default_factory=NoCallReporter)
     unified_store: ContactMemoryStore | None = None
+    # The shop this call belongs to, when the caller knows it: the finished-call
+    # customer text needs the shop name and timezone.
+    tenant: Tenant | None = None
     # Bounded SMS/voice history for the caller, loaded once at call start.
     unified_memory: str = ""
     conversation: ConversationState = field(default_factory=ConversationState)

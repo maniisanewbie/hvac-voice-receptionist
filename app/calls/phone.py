@@ -527,6 +527,7 @@ class PhoneCallService:
                     provider_session_id=session_id,
                 ),
                 call_control=control,
+                tenant=tenant,
                 calendar=calendar_for(tenant, self._settings),
                 reporter=reporter_for(tenant, self._settings),
                 unified_store=self._unified_store,

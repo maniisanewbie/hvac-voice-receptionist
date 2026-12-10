@@ -112,9 +112,9 @@ async def test_owner_asks_what_is_booked_tomorrow_and_gets_the_booking():
 
     reply = await sms(agent, tenant, OWNER_NUMBER, "what is booked tomorrow")
 
-    assert "Booked tomorrow" in reply.reply
-    assert "9:00 AM" in reply.reply
-    assert "REQ-" in reply.reply
+    assert reply.reply.splitlines()[0].endswith(": 1 job")
+    assert "9-11am" in reply.reply
+    assert "REQ " in reply.reply
 
 
 async def test_booking_answer_flags_jobs_that_have_no_booked_time():
@@ -124,8 +124,8 @@ async def test_booking_answer_flags_jobs_that_have_no_booked_time():
 
     reply = await sms(agent, tenant, OWNER_NUMBER, "anything booked tomorrow?")
 
-    assert "Nothing is booked for tomorrow." in reply.reply
-    assert "1 pending request has no booked time" in reply.reply
+    assert reply.reply.startswith("Nothing booked for")
+    assert "1 request waiting" in reply.reply
 
 
 async def test_owner_asks_what_came_in_today():
@@ -135,10 +135,8 @@ async def test_owner_asks_what_came_in_today():
 
     reply = await sms(agent, tenant, OWNER_NUMBER, "what came in today?")
 
-    assert "Today so far" in reply.reply
-    assert "3 texts" in reply.reply
-    assert "1 new request" in reply.reply
-    assert "1 request still pending" in reply.reply
+    assert reply.reply.startswith("Today: 0 calls, 3 texts, 1 new request.")
+    assert "Reply OK " in reply.reply
 
 
 async def test_owner_asks_about_a_client_by_name_and_gets_their_record():
@@ -187,7 +185,7 @@ async def test_owner_question_without_a_record_says_so_instead_of_guessing():
 
     reply = await sms(agent, tenant, OWNER_NUMBER, "what is the weather like tomorrow?")
 
-    assert "not in the shop records" in reply.reply
+    assert reply.reply.startswith("That is not recorded.")
     assert "weather" not in reply.reply.lower()
 
 
@@ -231,7 +229,7 @@ async def test_model_claiming_it_contacted_a_client_is_discarded():
 
     assert "I told" not in reply.reply
     assert "Alex" in reply.reply
-    assert "pending staff review" in reply.reply.lower() or "furnace" in reply.reply.lower()
+    assert "furnace" in reply.reply.lower()
 
 
 # -- actions are logged, and nothing is texted to the client ---------------
@@ -244,8 +242,7 @@ async def test_owner_note_is_logged_and_nothing_is_sent_to_the_client():
 
     reply = await sms(agent, tenant, OWNER_NUMBER, "note Alex: gate code 4412")
 
-    assert "Noted on Alex" in reply.reply
-    assert "Nothing was sent to them" in reply.reply
+    assert reply.reply == "Saved on Alex. Nothing sent."
     events = await owner_events(store, tenant)
     notes = [item for item in events if item.payload.get("action") == "note"]
     assert notes and notes[0].payload["text"] == "gate code 4412"
@@ -263,8 +260,7 @@ async def test_owner_callback_request_is_logged():
 
     reply = await sms(agent, tenant, OWNER_NUMBER, "call back Alex")
 
-    assert "Callback for Alex logged" in reply.reply
-    assert "Nothing was sent to them" in reply.reply
+    assert reply.reply == "Callback logged for Alex. Nothing sent."
     events = await owner_events(store, tenant)
     assert any(item.payload.get("action") == "callback" for item in events)
 
@@ -319,4 +315,4 @@ async def test_a_customer_text_cannot_use_owner_actions():
     reply = await sms(agent, tenant, CUSTOMER_NUMBER, "note Alex: gate code 4412")
 
     assert reply.role == "customer"
-    assert "Nothing was sent" not in (reply.reply or "")
+    assert "Nothing sent" not in (reply.reply or "")

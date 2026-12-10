@@ -98,7 +98,7 @@ async def test_customer_sms_intake_collects_facts_once_and_creates_pending_reque
     result = await sms(agent, tenant, CUSTOMER_NUMBER, "Alex")
     assert "service address" in result.reply
     result = await sms(agent, tenant, CUSTOMER_NUMBER, "123 Main Street")
-    assert "pending for staff review" in result.reply
+    assert "Request received" in result.reply and "Reply to change" in result.reply
     assert result.request_ref
     contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
     assert contact.facts["name"] == "Alex"
@@ -125,7 +125,7 @@ async def test_customer_can_send_collected_facts_in_one_message():
             "callback +13179349201, tomorrow morning is good."
         ),
     )
-    assert "pending for staff review" in result.reply
+    assert "Request received" in result.reply and "Reply to change" in result.reply
     contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
     assert contact.facts["name"] == "Test Customer"
     assert contact.facts["service_address"] == "12 Test Street"
@@ -148,7 +148,7 @@ async def test_voice_call_and_sms_share_contact_memory_and_do_not_reask():
     request = await agent.record_call(tenant.id, call)
     assert request is not None
     followup = await sms(agent, tenant, CUSTOMER_NUMBER, "Can someone still come today?")
-    assert "pending for staff review" in followup.reply
+    assert "Request received" in followup.reply and "Reply to change" in followup.reply
     assert "What is your name" not in followup.reply
     assert "service address" not in followup.reply
     timeline = await store.timeline(tenant.id, CUSTOMER_NUMBER)
@@ -321,7 +321,7 @@ async def test_lowercase_name_phrases_are_captured_and_title_cased():
     result = await sms(
         agent, tenant, CUSTOMER_NUMBER, "my name is alex and my furnace is out at 123 Main Street."
     )
-    assert "pending for staff review" in result.reply
+    assert "Request received" in result.reply and "Reply to change" in result.reply
     contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
     assert contact.facts["name"] == "Alex"
 
@@ -371,7 +371,7 @@ async def test_store_persists_shared_memory_across_agent_instances():
     )
     second = UnifiedSmsAgent(config(), store)
     followup = await sms(second, tenant, CUSTOMER_NUMBER, "Can someone come today?")
-    assert "pending for staff review" in followup.reply
+    assert "Request received" in followup.reply and "Reply to change" in followup.reply
     contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
     assert contact.facts["name"] == "Alex"
     assert contact.facts["service_address"] == "123 Main Street"

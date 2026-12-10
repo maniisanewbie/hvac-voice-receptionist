@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.phone import normalize_e164
 from app.reporting.sms_text import sms_text
 from app.tenants.models import Tenant
+from app.unified_sms.customer_texts import day_text, window_text
 from app.unified_sms.models import Contact, MemoryEvent, StaffRequest
 from app.unified_sms.store import ContactMemoryStore
 
@@ -78,6 +79,7 @@ class OwnerContext(BaseModel):
     pending_without_time: int = 0
     paused: bool = False
     trial: str | None = None
+    now_day: datetime | None = None
     focus: Contact | None = None
     focus_history: list[str] = Field(default_factory=list)
     names: dict[str, str] = Field(default_factory=dict)
@@ -99,11 +101,42 @@ def local_windows(tenant: Tenant, now: datetime) -> tuple[datetime, datetime, da
     )
 
 
-def clock(tenant: Tenant, value: datetime | None) -> str:
-    if value is None:
-        return "no booked time"
-    local = value.astimezone(ZoneInfo(tenant.business.timezone))
-    return local.strftime("%I:%M %p").lstrip("0")
+def short_ref(request: StaffRequest) -> str:
+    """Four characters the owner can type back: 'REQ 52a0'."""
+    return f"REQ {request.ref[:4]}"
+
+
+def _when(tenant: Tenant, request: StaffRequest) -> str:
+    window = window_text(request.booked_for, tenant, request.booked_until)
+    return window or "no time set"
+
+
+def _who(context: OwnerContext, request: StaffRequest) -> str:
+    full = context.names.get(request.phone) or request.phone
+    return full.split(",")[0].split(" (")[0]
+
+
+def _what(context: OwnerContext, request: StaffRequest) -> str:
+    full = context.names.get(request.phone) or ""
+    if ", " in full:
+        return sms_text(full.split(", ", 1)[1], 22)
+    return sms_text(request.description, 22)
+
+
+def _street(context: OwnerContext, request: StaffRequest) -> str:
+    facts = context.focus.facts if context.focus and context.focus.phone == request.phone else {}
+    street = (facts.get("service_address") or "").split(",")[0].strip()
+    return sms_text(street, 22) if street else ""
+
+
+def _job_line(context: OwnerContext, tenant: Tenant, request: StaffRequest) -> str:
+    """One scannable line: time, name, street, what, code. No headings."""
+    parts = [_when(tenant, request), _who(context, request)]
+    street = _street(context, request)
+    if street:
+        parts.append(street)
+    parts.append(_what(context, request))
+    return ", ".join(part for part in parts if part) + " " + short_ref(request)
 
 
 def trial_line(tenant: Tenant, used_seconds: float | None) -> str | None:
@@ -204,6 +237,7 @@ async def build_owner_context(
         pending_without_time=sum(1 for item in pending if item.booked_for is None),
         paused=await store.is_paused(tenant.id),
         trial=trial,
+        now_day=now,
         focus=focus,
         focus_history=history[:MAX_HISTORY_LINES],
     )
@@ -234,7 +268,8 @@ def _request_line(
     """One job for a text. A booked line leads with its time and its client."""
     who = (names or {}).get(request.phone) or request.phone
     if with_time:
-        return f"{clock(tenant, request.booked_for)} {who}, {request.urgency} (REQ-{request.ref})"
+        window = window_text(request.booked_for, tenant, request.booked_until) or "no time"
+        return f"{window} {who}, {request.urgency} ({short_ref(request)})"
     return f"{who} {request.urgency}: {sms_text(request.description, 50)} (REQ-{request.ref})"
 
 
@@ -242,9 +277,10 @@ def _booked_render(
     tenant: Tenant, request: StaffRequest, names: dict[str, str] | None = None
 ) -> str:
     who = (names or {}).get(request.phone) or request.phone
+    window = window_text(request.booked_for, tenant, request.booked_until) or "no time"
     return (
-        f"{clock(tenant, request.booked_for)} {who} {request.urgency}: "
-        f"{sms_text(request.description, 60)} (REQ-{request.ref})"
+        f"{window} {who} {request.urgency}: "
+        f"{sms_text(request.description, 60)} ({short_ref(request)})"
     )
 
 
@@ -299,93 +335,104 @@ def _render(tenant: Tenant, context: OwnerContext, now: datetime) -> str:
     return text[:MAX_CONTEXT_CHARS]
 
 
-def _booked_answer(
-    tenant: Tenant,
-    rows: list[StaffRequest],
-    *,
-    label: str,
-    without_time: int,
-    names: dict[str, str] | None = None,
+def _header(
+    tenant: Tenant, day: datetime | None, count: int, *, empty_word: str = "Nothing"
 ) -> str:
-    if not rows:
-        answer = f"Nothing is booked for {label}."
-    else:
-        parts = [f"Booked {label}:"]
-        for request in rows[:4]:
-            parts.append(_request_line(tenant, request, with_time=True, names=names))
-        answer = "; ".join(parts) + "."
-    if without_time:
-        verb = "has" if without_time == 1 else "have"
-        answer += (
-            f" {_plural(without_time, 'pending request')} {verb} no booked time."
-        )
-    return answer
+    if count == 0:
+        return f"{empty_word} booked for {day_text(day, tenant)} yet."
+    return f"{day_text(day, tenant)}: {_plural(count, 'job')}"
+
+
+def _needs_ok(context: OwnerContext, tenant: Tenant) -> str:
+    """The last line, only when the owner has something to do."""
+    pending = [item for item in context.pending if item.booked_for is None]
+    if not pending:
+        return ""
+    first = pending[0]
+    return f"Reply OK {first.ref[:4]} to accept {_who(context, first)}."
 
 
 def answer_from_records(tenant: Tenant, question: str, context: OwnerContext) -> str:
-    """Deterministic answer: no model, no guessing, same rules as the model path."""
+    """Deterministic answer: answer first, one line per job, action only if needed."""
     text = question.strip()
     lowered = text.casefold()
     if _HELP_WORDS.match(lowered):
         return _capabilities()
     if _TRIAL_WORDS.search(lowered):
-        return context.trial or "No trial is configured for this shop."
+        return context.trial or "No trial configured for this shop."
     if _BOOKED_WORDS.search(lowered) and _TOMORROW_WORDS.search(lowered):
-        return _booked_answer(
-            tenant,
-            context.booked_tomorrow,
-            label="tomorrow",
-            without_time=context.pending_without_time,
-            names=context.names,
-        )
+        return _booked_answer(tenant, context, context.booked_tomorrow, "tomorrow")
     if _BOOKED_WORDS.search(lowered) and _TODAY_WORDS.search(lowered):
-        return _booked_answer(
-            tenant,
-            context.booked_today,
-            label="today",
-            without_time=context.pending_without_time,
-            names=context.names,
-        )
+        return _booked_answer(tenant, context, context.booked_today, "today")
     if _TODAY_WORDS.search(lowered):
         counts = context.today_counts
-        return (
-            f"Today so far: {_plural(counts.get('calls', 0), 'call')}, "
+        head = (
+            f"Today: {_plural(counts.get('calls', 0), 'call')}, "
             f"{_plural(counts.get('sms', 0), 'text')}, "
-            f"{_plural(counts.get('requests', 0), 'new request')}. "
-            f"{_plural(len(context.pending), 'request')} still pending."
+            f"{_plural(counts.get('requests', 0), 'new request')}."
         )
-    if context.focus is not None and (_NUMBER_WORDS.search(lowered) or not lowered):
-        facts = context.focus.facts
-        return (
-            f"That is {facts.get('name', 'a number with no name on file')} "
-            f"({context.focus.phone}). Address: {facts.get('service_address', 'not recorded')}. "
-            f"Issue: {facts.get('issue', 'not recorded')}."
-        )
+        lines = [head]
+        for request in context.pending[:2]:
+            lines.append(_job_line(context, tenant, request))
+        action = _needs_ok(context, tenant)
+        if action:
+            lines.append(action)
+        return "\n".join(lines)
     if context.focus is not None:
         facts = context.focus.facts
-        lines = [
-            f"{facts.get('name', 'That client')} ({context.focus.phone}). "
-            f"Issue: {facts.get('issue', 'not recorded')}. "
-            f"Address: {facts.get('service_address', 'not recorded')}."
-        ]
+        name = facts.get("name") or "That number"
+        street = (facts.get("service_address") or "").split(",")[0].strip()
+        head = f"{sms_text(name, 24)}"
+        if street:
+            head += f", {sms_text(street, 22)}"
+        lines = [head + "."]
+        issue = facts.get("issue")
+        if issue:
+            lines.append(sms_text(issue, 60) + ".")
         if context.focus_history:
             lines.append("Last: " + context.focus_history[0] + ".")
-        else:
-            lines.append("Nothing else is recorded for this number yet.")
-        return " ".join(lines)
+        action = _needs_ok(context, tenant)
+        if action:
+            lines.append(action)
+        return "\n".join(lines)
     return (
-        "That is not in the shop records I can read. I can check the calls and texts "
-        "from today, what is booked tomorrow, one client by name or number, and the "
-        "trial time left. Ask HELP for the commands."
+        "That is not recorded.\n"
+        "I can check today, tomorrow, one client, the trial."
     )
+
+
+def _booked_answer(
+    tenant: Tenant, context: OwnerContext, rows: list[StaffRequest], label: str
+) -> str:
+    day = None
+    if rows:
+        day = rows[0].booked_for
+    elif context.now_day is not None:
+        day = context.now_day
+    lines = [_header(tenant, day, len(rows))]
+    if rows:
+        for request in rows[:3]:
+            lines.append(_job_line(context, tenant, request))
+        if len(rows) > 3:
+            lines.append(f"{len(rows) - 3} more. Reply LIST.")
+    elif context.pending:
+        waiting = context.pending[:2]
+        summary = "; ".join(
+            f"{_who(context, item)} {_what(context, item)}" for item in waiting
+        )
+        lines.append(f"{_plural(len(context.pending), 'request')} waiting: {summary}.")
+        lines.append("Reply LIST to see them.")
+    action = _needs_ok(context, tenant)
+    if action:
+        lines.append(action)
+    return "\n".join(lines)
 
 
 def _capabilities() -> str:
     return (
-        "Ask me in your own words: what came in today, what is booked tomorrow, "
-        "who is this number, what did <name> need, how much trial time is left. "
-        "Actions: done REF, note <name>: text, callback <name>. "
-        "Anything that texts a client needs your CONFIRM code first."
+        "Ask: today, tomorrow, a client, trial.\n"
+        "OK 1234 accepts, NO 1234 declines.\n"
+        "NOTE name: text, CALLBACK name."
     )
 
 
@@ -403,7 +450,7 @@ async def answer(
             reply = ""
         if reply and not _CONTACT_CLAIM.search(reply):
             return sms_text(reply, MAX_ANSWER_CHARS)
-    return sms_text(answer_from_records(tenant, question, context), MAX_ANSWER_CHARS)
+    return answer_from_records(tenant, question, context)
 
 
 class OpenAIOwnerModel:
