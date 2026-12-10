@@ -9,5 +9,23 @@ Proposal only. Do not push, redeploy, change scale, or enable a carrier feature 
 - Number price confirmation requires the carrier's upfront and monthly prices and currency. The app rechecks the exact number before sending an order and stops if terms change or cannot be verified. The documented order request does not include a price lock, so this is a pre-order check, not an atomic carrier-side price guarantee. Keep portal purchasing off if a guaranteed price ceiling is required.
 - Voice webhook: if recording or loopback playback depends on Telnyx Call Control, validate the public signing key before routing events. Do not touch recording, playback or SMS flags under a scale/image-only approval. Recording remains off until the [recording retention gate](first-client-runbook.md#release-gate-keep-call-recording-off) is verified.
 
+## Follow-up: a bounded last-report lookup for larger shops
+
+Tonight's build can check all retained reports for up to 12 shops with at most
+50 retained reports per shop. Above the bound, Today and Queue use the recent
+view, which cannot prove the shop had no phone reports. "No saved phone report
+in the recent view" is not "no report ever" and is not a carrier traffic check.
+
+The current schema orders its primary key by `(tenant, call_id)`, not by time.
+In isolated Postgres, adding a 72-hour predicate and `LIMIT 1` still visited all
+5,000 rows for the selected tenant, for either `created_at` or the report end
+timestamp. Do not replace the current bound with that scan. Follow up with a
+reviewed, indexed per-shop time field or other bounded read. Choose and label
+the clock explicitly: report insertion time is not call end time. Verify the
+plan with realistic volume and cover delayed reports, unusable timestamps and
+empty windows. The new view should say "No saved phone report in the last 72
+hours" (or the verified window), not "No report ever." No schema or index change
+is part of this release candidate.
+
 Azure documentation: https://learn.microsoft.com/en-us/azure/container-apps/revisions
 Telnyx order status and customer reference: https://developers.telnyx.com/api-reference/phone-number-orders/create-a-number-order
