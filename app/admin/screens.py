@@ -458,6 +458,7 @@ def render_health(
     now: datetime,
     held_recipients: list[str] | None = None,
     inbox_off: bool = False,
+    phone_like_recipients: list[str] | None = None,
 ) -> str:
     """The detail behind the three lights: what is up, when it last worked, what deployed."""
     last_call = max((_call_when(c) for c in calls if _call_when(c)), default=None)
@@ -494,6 +495,16 @@ def render_health(
         ("Call data source", call_source, True),
         ("Shops in service", str(len([t for t in tenants if t.enabled])), True),
     ]
+    phone_like = phone_like_recipients or []
+    if phone_like:
+        rows.append(
+            (
+                "Owner addresses that look like a phone",
+                "digits-only local part, so an unlisted carrier gateway could hide "
+                "here: " + ", ".join(phone_like),
+                True,
+            )
+        )
     held = held_recipients or []
     if held:
         rows.append(

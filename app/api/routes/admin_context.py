@@ -158,6 +158,11 @@ def _session(request: Request) -> tuple[str, str]:
     return token, _csrf(token)
 
 
+def _stamp(moment: datetime) -> str:
+    """A time an operator reads: no microseconds, no offset."""
+    return moment.astimezone(UTC).strftime("%d %b %Y %H:%M UTC")
+
+
 def _memory_off_page(title: str) -> HTMLResponse:
     """Memory admin is off: a page saying so, never a JSON blob in the nav."""
     body = admin_shell(
@@ -563,7 +568,7 @@ texts are still saved to the thread above but get no reply at all.</p>
 def _log_section(records: list[Any]) -> str:
     rows = (
         "".join(
-            f"<tr><td class='muted'>{_e(record.created_at)}</td><td>{_e(record.scope)}</td>"
+            f"<tr><td class='muted'>{_e(_stamp(record.created_at))}</td><td>{_e(record.scope)}</td>"
             f"<td>{_e(record.subject)}</td><td><code>{_e(record.field)}</code></td>"
             f"<td>{_e(record.action)}</td><td>{_e(record.old_value)} &rarr; "
             f"{_e(record.new_value)}</td><td>{_e(record.actor)}</td><td>{_e(record.note)}</td></tr>"
@@ -615,7 +620,8 @@ logged with who made it and when.</p>
 <button type="submit">Switch</button>
 </form>
 {banner}
-<p class="muted">Shop <code>{_e(tenant.id)}</code> &middot; checked {_e(datetime.now(UTC))}</p>
+<p class="muted">Shop <code>{_e(tenant.id)}</code> &middot;
+checked {_e(_stamp(datetime.now(UTC)))}</p>
 {_shop_section(memory, csrf, tenant)}
 {_contact_section(tenant, contacts, threads, csrf)}
 {_consent_section(tenant, consent, csrf)}

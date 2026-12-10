@@ -148,11 +148,20 @@ def deliverable_recipients(to: list[str], settings: Any) -> list[str]:
     An email to 3175550100@txt.att.net lands on a phone as a text, so it has to
     obey the same switch as every other text. Ordinary addresses are untouched.
     """
-    from app.core.sms_switch import is_carrier_gateway, sms_sending_allowed
+    from app.core.sms_switch import (
+        is_blocked_recipient,
+        is_carrier_gateway,
+        sms_sending_allowed,
+    )
 
+    # A re-registered gateway domain is a stranger's inbox, so it is dropped in
+    # both switch states, not only while texting is off.
+    allowed = [address for address in to if not is_blocked_recipient(address)]
+    if len(allowed) != len(to):
+        logger.warning("Dropped %d blocked recipient(s)", len(to) - len(allowed))
     if sms_sending_allowed(settings):
-        return to
-    kept = [address for address in to if not is_carrier_gateway(address)]
+        return allowed
+    kept = [address for address in allowed if not is_carrier_gateway(address)]
     if len(kept) != len(to):
         logger.warning(
             "Held %d carrier gateway recipient(s): texting is switched off",

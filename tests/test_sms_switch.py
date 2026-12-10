@@ -18,7 +18,12 @@ from pydantic import ValidationError
 
 from app.core.alert_routes import EmergencyRouting
 from app.core.config import Settings
-from app.core.sms_switch import is_carrier_gateway, parse_switch, sms_sending_allowed
+from app.core.sms_switch import (
+    is_blocked_recipient,
+    is_carrier_gateway,
+    parse_switch,
+    sms_sending_allowed,
+)
 from app.reporting.email import deliverable_recipients
 from app.reporting.emergency import notify_emergency
 from app.reporting.sms import _send_owner_sms, send_owner_sms
@@ -361,7 +366,6 @@ def test_a_gateway_recipient_is_refused_at_startup_while_texting_is_off():
         "3175550100@sms.txt.att.net",
         "3175550100@ SMS.TXT.ATT.NET ",
         "3175550100@sms.cricketwireless.net",
-        "3175550100@mailmymobile.net",
         "3175550100@myboostmobile.com",
         "3175550100@pcs.rogers.com",
         "3175550100@txt.bell.ca",
@@ -453,3 +457,17 @@ def test_a_numeric_local_part_alone_is_not_a_text(address):
 
 def test_a_numeric_local_part_at_a_carrier_domain_is_still_a_text():
     assert is_carrier_gateway("2025503595@txt.att.net") is True
+
+
+def test_a_re_registered_gateway_domain_is_blocked_in_both_states():
+    """mailmymobile.net was re-registered by a stranger; mail there is not a text."""
+    address = "3175550100@mailmymobile.net"
+    assert is_blocked_recipient(address) is True
+    assert deliverable_recipients([address], settings(sms_outbound_enabled=False)) == []
+    assert deliverable_recipients([address], settings(sms_outbound_enabled=True)) == []
+
+
+def test_a_normal_owner_address_still_passes_with_texting_on():
+    assert deliverable_recipients(
+        ["2025503595@student.annauniv.edu"], settings(sms_outbound_enabled=True)
+    ) == ["2025503595@student.annauniv.edu"]

@@ -61,7 +61,6 @@ CARRIER_GATEWAY_SUFFIXES = frozenset(
         "email.uscc.net",
         "msg.fi.google.com",
         "sms.cricketwireless.net",
-        "mailmymobile.net",
         "myboostmobile.com",
         "pcs.rogers.com",
         "txt.bell.ca",
@@ -102,6 +101,22 @@ def is_carrier_gateway(address: str) -> bool:
     # addresses like 2025503595@student.annauniv.edu and silenced the owner's
     # own alerts. Only the domain decides now.
     return False
+
+
+# Domains that must never receive an owner alert in any switch state. This one
+# was Consumer Cellular's email-to-SMS gateway, but the domain was re-registered
+# in June 2025 by an unrelated owner: mail sent there reaches a stranger, not a
+# phone. Do not re-add it as a gateway; it is a block, not a route.
+BLOCKED_RECIPIENT_DOMAINS = frozenset({"mailmymobile.net"})
+
+
+def is_blocked_recipient(address: str) -> bool:
+    """True for an address that must never be mailed, whatever the switch says."""
+    domain = _domain_of(address)
+    return any(
+        domain == blocked or domain.endswith("." + blocked)
+        for blocked in BLOCKED_RECIPIENT_DOMAINS
+    )
 
 
 def gateway_recipients(addresses: Any) -> list[str]:

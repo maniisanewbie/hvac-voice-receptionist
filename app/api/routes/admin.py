@@ -233,6 +233,21 @@ def _held_recipients(tenants: list[Tenant], settings: Settings) -> list[str]:
     return held
 
 
+def _digits_only_recipients(tenants: list[Tenant]) -> list[str]:
+    """Owner addresses that look like a phone: an unlisted gateway leaves a trace.
+
+    The held list only knows the domains we name. This row catches the rest, so
+    an unknown carrier domain is visible on the screen an operator opens.
+    """
+    rows: list[str] = []
+    for tenant in tenants:
+        for address in tenant.owner_email.recipients():
+            local = address.split("@", 1)[0]
+            if local.isdigit():
+                rows.append(f"{tenant.id} {address}")
+    return rows
+
+
 def _webhook_missing(tenants: list[Tenant], settings: Settings) -> list[str]:
     """Enabled shops with no OpenAI webhook secret of their own or platform-wide."""
     from app.tenants.models import openai_webhook_secret_for
@@ -290,6 +305,7 @@ class _Panel:
     changes: list[tuple[str, str, datetime, str]]
     webhook_missing: list[str]
     held_recipients: list[str]
+    phone_like_recipients: list[str]
     inbox_error: str
     inbox_off: bool
     deploy_marker: str
@@ -324,6 +340,7 @@ async def _gather(request: Request, settings: Settings) -> _Panel:
         changes=changes,
         webhook_missing=_webhook_missing(tenants, settings),
         held_recipients=_held_recipients(tenants, settings),
+        phone_like_recipients=_digits_only_recipients(tenants),
         inbox_error=inbox_error,
         inbox_off=inbox_off,
         deploy_marker=os.environ.get("DEPLOY_BUMP", "?"),
@@ -389,6 +406,7 @@ async def admin_health(request: Request) -> HTMLResponse:
             deploy_marker=panel.deploy_marker,
             now=panel.now,
             held_recipients=panel.held_recipients,
+            phone_like_recipients=panel.phone_like_recipients,
             inbox_off=panel.inbox_off,
         ),
         headers={"Cache-Control": "no-store"},
