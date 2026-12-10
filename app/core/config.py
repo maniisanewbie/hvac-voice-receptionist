@@ -103,6 +103,7 @@ class Settings(BaseSettings):
     # API, anchoring the clip's timing to the answer webhook instead of an
     # operator racing the greeting. Unset keeps the sink a pure ack.
     telnyx_api_key: SecretStr | None = None
+    telnyx_call_webhook_public_key: str | None = None
     telnyx_loopback_playback_url: str | None = None
     # The openai-sip voice connection a shop's number is attached to, so calls
     # reach the agent. Set once per account; the admin page wires numbers to it.

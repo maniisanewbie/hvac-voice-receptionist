@@ -5,12 +5,14 @@ and `POST /webhooks/openai/{tenant_id}` (pin the tenant in the URL, the
 recommended multi-tenant setup with one OpenAI project per tenant).
 """
 
+import json
 import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
 
+from app.api.routes.owner_sms import verified
 from app.calls.phone import PhoneCallService
 from app.core.config import Settings, get_settings
 from app.telephony.loopback import start_loopback_playback
@@ -80,11 +82,28 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
     Telnyx bills recording storage). `call.recording.saved` events are
     parsed and logged; recordings are retrieved from Telnyx storage.
     """
+    settings = _settings(request)
+    public_key = settings.telnyx_call_webhook_public_key
+    if not public_key:
+        return JSONResponse({"status": "not_configured"}, status_code=503)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_WEBHOOK_BYTES:
+            return JSONResponse({"status": "too_large"}, status_code=413)
+        raw.extend(chunk)
+    if not verified(
+        bytes(raw),
+        request.headers.get("telnyx-signature-ed25519"),
+        request.headers.get("telnyx-timestamp"),
+        public_key,
+    ):
+        return JSONResponse({"status": "unauthorized"}, status_code=403)
+
     event_type = "unknown"
     call_control_id: str | None = None
     payload: dict | None = None
     try:
-        body = await request.json()
+        body = json.loads(raw)
         if isinstance(body, dict):
             payload = body
             data = body.get("data")
@@ -102,7 +121,6 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
     logger.info("Telnyx call-control event: %s", event_type)
 
     if event_type == "call.answered" and call_control_id is not None:
-        settings = _settings(request)
         media_url = settings.telnyx_loopback_playback_url
         api_key = settings.telnyx_api_key
         if media_url and api_key is not None:

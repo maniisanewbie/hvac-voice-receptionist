@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from app.core.config import Settings
 from app.main import app
 from app.telephony.recording import parse_recording_saved, start_call_recording
+from tests.telnyx_signing import PUBLIC_KEY, call_event
 
 CALL_CONTROL_ID = "v3:test-leg-id"
 ANSWERED = {
@@ -20,7 +21,9 @@ ANSWERED = {
 
 
 def _settings(**overrides) -> Settings:
-    return Settings(realtime_voice_api_key="test", **overrides)
+    return Settings(
+        realtime_voice_api_key="test", telnyx_call_webhook_public_key=PUBLIC_KEY, **overrides
+    )
 
 
 # -- HTTP layer -------------------------------------------------------------
@@ -157,7 +160,7 @@ def test_answered_event_starts_recording_when_enabled(monkeypatch, recorded) -> 
             "settings",
             _settings(telnyx_api_key="key-1", recording_enabled=True),
         )
-        response = client.post("/webhooks/telnyx", json=ANSWERED)
+        response = call_event(client, ANSWERED)
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert recorded == [
@@ -173,7 +176,7 @@ def test_answered_event_starts_recording_when_enabled(monkeypatch, recorded) -> 
 def test_recording_default_off_stays_pure_ack(monkeypatch, recorded) -> None:
     with TestClient(app) as client:
         monkeypatch.setattr(app.state, "settings", _settings(telnyx_api_key="key-1"))
-        response = client.post("/webhooks/telnyx", json=ANSWERED)
+        response = call_event(client, ANSWERED)
     assert response.status_code == 200
     assert recorded == []
 
@@ -181,7 +184,7 @@ def test_recording_default_off_stays_pure_ack(monkeypatch, recorded) -> None:
 def test_recording_enabled_without_api_key_stays_pure_ack(monkeypatch, recorded) -> None:
     with TestClient(app) as client:
         monkeypatch.setattr(app.state, "settings", _settings(recording_enabled=True))
-        response = client.post("/webhooks/telnyx", json=ANSWERED)
+        response = call_event(client, ANSWERED)
     assert response.status_code == 200
     assert recorded == []
 
@@ -195,7 +198,7 @@ def test_recording_saved_event_acks_and_never_starts_recording(
             "settings",
             _settings(telnyx_api_key="key-1", recording_enabled=True),
         )
-        response = client.post("/webhooks/telnyx", json=_saved_payload())
+        response = call_event(client, _saved_payload())
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert recorded == []

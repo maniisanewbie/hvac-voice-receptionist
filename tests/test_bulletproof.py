@@ -18,6 +18,8 @@ from app.api.routes.webhooks import router as webhook_router
 from app.core.config import Settings
 from app.reporting.report import report_call
 from app.voice.session import SessionEvent
+from tests.telnyx_signing import PUBLIC_KEY
+from tests.telnyx_signing import headers as telnyx_headers
 from tests.test_openai_sip import sign
 from tests.test_phone_calls import incoming_payload, make_service, make_tenant, wait_call
 from tests.test_reporting import make_deps
@@ -99,7 +101,10 @@ async def test_the_telnyx_ack_endpoint_never_fails_a_call_control_event(body: by
     """Telnyx retries anything it does not get a 200 for, so this must always ack."""
     service, _ = make_service([make_tenant("default")], default_tenant_id="default")
     app = app_for(service)
-    response = await post(app, "/webhooks/telnyx", body)
+    from app.core.config import Settings
+
+    app.state.settings = Settings(telnyx_call_webhook_public_key=PUBLIC_KEY)
+    response = await post(app, "/webhooks/telnyx", body, telnyx_headers(body))
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     await service.aclose()

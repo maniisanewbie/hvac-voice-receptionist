@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from app.core.config import Settings
 from app.main import app
 from app.telephony import loopback
+from tests.telnyx_signing import PUBLIC_KEY, call_event
 
 CALL_CONTROL_ID = "v3:test-leg-id"
 MEDIA_URL = "https://api.telnyx.com/v2/media/test-clip.mp3"
@@ -22,7 +23,9 @@ ANSWERED = {
 
 
 def _settings(**overrides) -> Settings:
-    return Settings(realtime_voice_api_key="test", **overrides)
+    return Settings(
+        realtime_voice_api_key="test", telnyx_call_webhook_public_key=PUBLIC_KEY, **overrides
+    )
 
 
 # -- HTTP layer -------------------------------------------------------------
@@ -125,7 +128,7 @@ def _configured(monkeypatch) -> None:
 def test_answered_event_starts_playback_when_configured(monkeypatch, recorded) -> None:
     with TestClient(app) as client:
         _configured(monkeypatch)
-        response = client.post("/webhooks/telnyx", json=ANSWERED)
+        response = call_event(client, ANSWERED)
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert recorded == [
@@ -136,7 +139,7 @@ def test_answered_event_starts_playback_when_configured(monkeypatch, recorded) -
 def test_answered_event_without_config_stays_pure_ack(monkeypatch, recorded) -> None:
     with TestClient(app) as client:
         monkeypatch.setattr(app.state, "settings", _settings())
-        response = client.post("/webhooks/telnyx", json=ANSWERED)
+        response = call_event(client, ANSWERED)
     assert response.status_code == 200
     assert recorded == []
 
@@ -150,7 +153,7 @@ def test_other_events_never_start_playback(monkeypatch, recorded) -> None:
     }
     with TestClient(app) as client:
         _configured(monkeypatch)
-        response = client.post("/webhooks/telnyx", json=payload)
+        response = call_event(client, payload)
     assert response.status_code == 200
     assert recorded == []
 
@@ -159,7 +162,7 @@ def test_answered_without_call_control_id_stays_pure_ack(monkeypatch, recorded) 
     payload = {"data": {"event_type": "call.answered", "payload": {}}}
     with TestClient(app) as client:
         _configured(monkeypatch)
-        response = client.post("/webhooks/telnyx", json=payload)
+        response = call_event(client, payload)
     assert response.status_code == 200
     assert recorded == []
 
@@ -171,6 +174,6 @@ def test_helper_failure_still_acks(monkeypatch) -> None:
     monkeypatch.setattr("app.api.routes.webhooks.start_loopback_playback", failing)
     with TestClient(app) as client:
         _configured(monkeypatch)
-        response = client.post("/webhooks/telnyx", json=ANSWERED)
+        response = call_event(client, ANSWERED)
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
