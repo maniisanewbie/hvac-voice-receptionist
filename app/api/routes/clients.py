@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from app.admin.ui import banner as banner_with_next
+from app.admin.ui import shell
 from app.api.routes.admin_context import _csrf, _csrf_ok, _form
 from app.api.routes.dashboard import _read_models, _render
 from app.owner_auth import OwnerSessions, verify_password
@@ -213,16 +215,19 @@ async def login_page(request: Request, tenant_id: str):
     tenant = await configured_tenant(request, tenant_id)
     # A validated tenant id contains only lower-case letters, digits and hyphens.
     return HTMLResponse(
-        f"""<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Client login</title>
-<style>body{{font:16px system-ui,sans-serif;max-width:26rem;margin:3rem auto;
-padding:1rem;line-height:1.5}}
-input,button{{font:inherit;box-sizing:border-box;width:100%;padding:.7rem;margin:.4rem 0}}
-small{{color:#555}}</style><h1>Client dashboard</h1><p>Shop: {tenant.id}</p>
-<form method="post" action="/client/{tenant.id}/login">
-<label>Password <input type="password" name="password" autocomplete="current-password"
- required maxlength="256"></label>
-<button>Sign in</button></form><small>Your session shows this shop's calls only.</small></html>""",
+        shell(
+            "Sign in",
+            f"""<h1>Sign in</h1>
+<p class="muted">Shop <code>{escape(tenant.id)}</code>. This shows this shop's calls and
+jobs only.</p>
+<form method="post" action="/client/{escape(tenant.id)}/login">
+<label for="password">Password</label>
+<input id="password" type="password" name="password" autocomplete="current-password"
+ required maxlength="256">
+<button class="primary" type="submit">Sign in</button></form>""",
+            brand="ServiceRing shop",
+            subtitle=tenant.business.name,
+        ),
         headers=HEADERS,
     )
 
@@ -319,18 +324,26 @@ async def staff_requests(
     tenant = await configured_tenant(request, tenant_id)
     require_session(request, tenant)
     settings = request.app.state.settings
-    if not settings.call_state_database_url:
-        raise HTTPException(503, detail="Persistent request store is not configured")
-    from app.owner_sms_store import OwnerSmsStore
-
     end = datetime.now(UTC)
-    try:
-        async with asyncio.timeout(5):
-            count, rows = await OwnerSmsStore(
-                settings.call_state_database_url.get_secret_value()
-            ).requests(tenant, end - timedelta(days=28), end, search, limit=limit)
-    except Exception:
-        raise HTTPException(503, detail="Persistent request store unavailable") from None
+    count, rows, store_error = 0, [], ""
+    if not settings.call_state_database_url:
+        store_error = (
+            "The 28-day request archive is not set up on this deployment, so only the jobs "
+            "and texts below are shown."
+        )
+    else:
+        from app.owner_sms_store import OwnerSmsStore
+
+        try:
+            async with asyncio.timeout(5):
+                count, rows = await OwnerSmsStore(
+                    settings.call_state_database_url.get_secret_value()
+                ).requests(tenant, end - timedelta(days=28), end, search, limit=limit)
+        except Exception:
+            store_error = (
+                "The request archive did not answer just now, so only the jobs and texts "
+                "below are shown. Nothing was changed. Try again in a minute."
+            )
     tenant = await configured_tenant(request, tenant_id)
     require_session(request, tenant)
     data = [
@@ -378,8 +391,13 @@ async def staff_requests(
             f"<li class='card'><strong>{escape(item['id'][:8])}</strong> "
             f"{escape(str(item['status']).replace('_', ' '))}{fields}</li>"
         )
+    archive = (
+        banner_with_next(store_error, next_step="The jobs below come from the live shop "
+                          "inbox and are current.") if store_error else ""
+    )
     content = (
         f"{banner}"
+        f"{archive}"
         f"<h2>Staff requests, last 28 days ({count})</h2>"
         "<p>Stored requests and call-booking records, not live availability or proof of purchase. "
         "SMS requests need staff action. Requested times are the owner's/caller's words. "
@@ -392,7 +410,6 @@ async def staff_requests(
         "</label> <button>Search</button></form>"
         f"<ul class='list'>{''.join(cards)}</ul>"
         f"{jobs_html}"
-        f"<p><a href='/client/{tenant.id}'>Back to calls</a></p>"
     )
     return HTMLResponse(
         _render([], [], 0, client_tenant_id=tenant.id, content_html=content), headers=HEADERS

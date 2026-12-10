@@ -15,8 +15,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import ValidationError
 
+from app.admin.ui import admin_shell
 from app.api.routes.admin_context import (
-    CSS,
     SECURITY_HEADERS,
     _client,
     _csrf,
@@ -68,11 +68,7 @@ def _store(request: Request) -> Any:
 
 
 def _page(body: str, *, title: str = "Shops") -> str:
-    return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title><style>{CSS}</style></head>
-<body>{body}</body></html>"""
+    return admin_shell(title, body, active="shops")
 
 
 def _shop_rows(tenants: list[Tenant]) -> str:
@@ -106,8 +102,8 @@ def _form_page(values: dict[str, str], csrf: str, error: str = "") -> str:
         )
     return _page(
         f"""<h1>Add a shop</h1>
-<p class="muted"><a href="/admin/shops">All shops</a> &middot;
-<a href="/admin/context">Memory admin</a></p>
+<p class="muted">A shop gets its own number, its own owner alerts and its own clients.
+The tabs above move between the admin screens.</p>
 {banner}
 <div class="card"><form method="post" action="/admin/shops">
 <input type="hidden" name="csrf" value="{csrf}">

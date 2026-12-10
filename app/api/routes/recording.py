@@ -14,6 +14,7 @@ from html import escape
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
+from app.admin.ui import shell
 from app.reporting import recordings
 from app.telephony.recordings_api import download_url, find_recording
 
@@ -30,15 +31,15 @@ HEADERS = {
 
 
 def _page(title: str, message: str, status: int) -> HTMLResponse:
-    body = (
-        "<!doctype html><html lang='en'><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>{escape(title)}</title>"
-        "<style>body{font:16px system-ui,sans-serif;max-width:32rem;margin:3rem auto;"
-        "padding:0 1rem;line-height:1.5}</style>"
-        f"<h1>{escape(title)}</h1><p>{escape(message)}</p></html>"
+    body = f"""<h1>{escape(title)}</h1>
+<p>{escape(message)}</p>
+<p class="muted">This link is private to the shop and expires on its own. It is not a
+login.</p>"""
+    return HTMLResponse(
+        shell(title, body, brand="ServiceRing call recording"),
+        status_code=status,
+        headers=HEADERS,
     )
-    return HTMLResponse(body, status_code=status, headers=HEADERS)
 
 
 @router.get("/r/{code}", include_in_schema=False)

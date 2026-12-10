@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app.admin.ui import admin_shell
 from app.api.routes.dashboard import (
     _by_tenant,
     _e,
@@ -219,33 +220,11 @@ def _render_page(
         f"<tr><td>Call data source</td><td>{_e(call_source)}</td></tr>"
         "</tbody></table>"
     )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ServiceRing admin</title>
-<style>
-body {{ font-family: system-ui, sans-serif; margin: 0 auto; max-width: 44rem;
-  padding: 1rem; line-height: 1.45; color: #1a1a1a;
-  overflow-wrap: anywhere; word-wrap: break-word; }}
-h1 {{ font-size: 1.4rem; }} h2 {{ font-size: 1.1rem; margin-top: 1.5rem; }}
-h3 {{ font-size: 1rem; margin-top: 1.25rem; }} h4 {{ font-size: 0.95rem;
-  margin: 0.75rem 0 0.5rem; font-weight: 600; }}
-table {{ border-collapse: collapse; width: 100%; }}
-td, th {{ border: 1px solid #d4d4d4; padding: 0.35rem 0.5rem; text-align: left;
-  font-size: 0.9rem; vertical-align: top; }}
-.list {{ list-style: none; padding: 0; margin: 0; }}
-.card {{ border: 1px solid #d4d4d4; border-radius: 0.5rem; padding: 0.75rem;
-  margin-bottom: 0.75rem; }}
-.muted {{ color: #555; font-size: 0.9rem; }}
-.empty {{ color: #555; }}
-pre {{ white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }}
-</style>
-</head>
-<body>
-<h1>ServiceRing admin</h1>
-<p class="muted">Read-only. Data as of page load.</p>
+    return admin_shell(
+        "Health and usage",
+        f"""
+<h1>Health and usage</h1>
+<p class="muted">Read-only, as of page load. Every shop, number and call on the system.</p>
 <h2>Numbers and clients</h2>
 {_render_numbers(tenants, calls)}
 <h2>Jobs (pending appointment requests, {len(all_pending)})</h2>
@@ -256,8 +235,9 @@ pre {{ white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }}
 {_render_costs(calls, call_source)}
 <h2>Recent calls</h2>
 {calls_block}
-</body>
-</html>"""
+""",
+        active="health",
+    )
 
 
 def _login_page() -> str:

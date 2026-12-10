@@ -144,7 +144,7 @@ def test_admin_lists_jobs_and_calls_from_jsonl(tmp_path: Path) -> None:
         response = client.get("/admin", headers=AUTH_COOKIE)
         assert response.status_code == 200
         assert "AC not cooling" in response.text
-        assert "42.0s" in response.text
+        assert "42s" in response.text
         # Usage rollup: one row per tenant, 42s billed each.
         assert response.text.count("42s (0.7 min)") == 2
 

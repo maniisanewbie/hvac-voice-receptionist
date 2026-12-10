@@ -13,8 +13,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
+from app.admin.ui import admin_shell
 from app.api.routes.admin_context import (
-    CSS,
     SECURITY_HEADERS,
     _client,
     _csrf_ok,
@@ -35,11 +35,7 @@ OPEN = (UNASSIGNED, AMBIGUOUS)
 
 
 def _page(body: str, title: str = "Texts with no shop") -> str:
-    return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title><style>{CSS}</style></head>
-<body>{body}</body></html>"""
+    return admin_shell(title, body, active="inbox")
 
 
 def _inbox(request: Request) -> Any:

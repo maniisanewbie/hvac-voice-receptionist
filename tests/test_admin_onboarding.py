@@ -116,8 +116,8 @@ async def test_search_shows_the_price_and_buys_nothing(monkeypatch):
 
     assert page.status_code == 200
     assert "+13175550142" in page.text
-    assert "Now: 1.00 USD" in page.text and "Monthly: 1.00 USD" in page.text
-    assert "Type the amount you are approving" in page.text
+    assert "Today 1.00 USD" in page.text and "then 1.00 USD" in page.text
+    assert "to approve this charge" in page.text
     assert bought == []
 
 

@@ -26,6 +26,7 @@ from urllib.parse import parse_qsl, quote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+from app.admin.ui import admin_shell
 from app.api.origin import request_hosts, same_origin
 from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated
 from app.requests_feed import feed
@@ -180,45 +181,6 @@ async def _form(request: Request) -> dict[str, str]:
     return dict(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))
 
 
-CSS = """
-:root { color-scheme: dark; }
-body { background:#0e1116; color:#e6e8eb; font-family:system-ui,-apple-system,sans-serif;
-  margin:0 auto; max-width:60rem; padding:1rem 1rem 4rem; line-height:1.45; }
-a { color:#7cc4ff; }
-h1 { font-size:1.3rem; margin:0 0 .25rem; }
-h2 { font-size:1.05rem; margin:1.6rem 0 .5rem; border-bottom:1px solid #232a33;
-  padding-bottom:.3rem; }
-h3 { font-size:.95rem; margin:1rem 0 .4rem; }
-.muted { color:#8b949e; font-size:.85rem; }
-.card { border:1px solid #232a33; border-radius:.5rem; padding:.7rem; margin:.6rem 0;
-  background:#131820; }
-table { border-collapse:collapse; width:100%; }
-td, th { border-bottom:1px solid #232a33; padding:.35rem .4rem; text-align:left;
-  font-size:.85rem; vertical-align:top; overflow-wrap:anywhere; }
-input, textarea, select, button { font:inherit; background:#0b0f14; color:#e6e8eb;
-  border:1px solid #2c343f; border-radius:.35rem; padding:.35rem .45rem; }
-input[type=text], input[type=password], textarea { width:100%; box-sizing:border-box; }
-button { background:#1b2430; cursor:pointer; }
-button.danger { border-color:#7a2b2b; color:#ffb4b4; }
-.banner { border-radius:.4rem; padding:.5rem .7rem; margin:.6rem 0; font-size:.9rem; }
-.ok { background:#10251a; border:1px solid #1f5136; }
-.err { background:#2a1414; border:1px solid #6b2b2b; }
-.row { display:flex; gap:.4rem; flex-wrap:wrap; align-items:center; }
-.grow { flex:1 1 14rem; }
-code { background:#0b0f14; padding:.05rem .25rem; border-radius:.25rem; }
-summary { cursor:pointer; }
-code { white-space:nowrap; }
-@media (max-width: 520px) {
-  table, tbody, tr, td { display:block; width:100%; box-sizing:border-box; }
-  tr { border-bottom:1px solid #232a33; padding:.4rem 0; }
-  th { display:none; }
-  td { border:0; padding:.15rem 0; }
-  td[data-label]::before { content: attr(data-label) ": "; color:#8b949e; }
-  .row { display:block; }
-  .row > * { width:100%; box-sizing:border-box; margin:.2rem 0; }
-  button { width:100%; }
-}
-"""
 
 
 CONTEXT_FIELDS = (
@@ -626,16 +588,12 @@ def _page(
         f"{_e(item.business.name)} ({_e(item.id)})</option>"
         for item in tenants
     )
-    return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Memory admin</title><style>{CSS}</style></head>
-<body>
-<h1>Memory admin</h1>
-<p class="muted">Everything the AI remembers, editable. <a href="/admin">Back to admin</a>
-&middot; <a href="/admin/shops">Shops</a>
-&middot; <a href="/admin/inbox">Texts with no shop</a>
-&middot; <a href="/admin/context/log?tenant_id={quote(tenant.id)}">Change log JSON</a></p>
+    return admin_shell(
+        "What the AI remembers",
+        f"""
+<h1>What the AI remembers</h1>
+<p class="muted">Everything the assistant knows about this shop, editable. Every change is
+logged with who made it and when.</p>
 <form method="get" action="/admin/context" class="row">
 <label class="muted" for="tenant_id">Shop</label>
 <select id="tenant_id" name="tenant_id">{options}</select>
@@ -649,7 +607,10 @@ def _page(
 {_job_section(tenant, requests, csrf)}
 {_settings_section(tenant, paused, csrf)}
 {_log_section(records)}
-</body></html>"""
+""",
+        active="memory",
+        subtitle=tenant.id,
+    )
 
 
 def _redirect(tenant_id: str, message: str = "", error: str = "") -> RedirectResponse:

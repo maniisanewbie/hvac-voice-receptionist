@@ -10,14 +10,15 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
 from app.admin.setup import checklist
+from app.admin.ui import admin_shell, banner, provider_banner
 from app.api.routes.admin_context import (
-    CSS,
     SECURITY_HEADERS,
     _client,
     _csrf_ok,
@@ -41,11 +42,7 @@ _QUOTES: dict[tuple[str, str], tuple[str, float]] = {}
 
 
 def _page(body: str, *, title: str = "Shop setup") -> str:
-    return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title><style>{CSS}</style></head>
-<body>{body}</body></html>"""
+    return admin_shell(title, body, active="shops")
 
 
 def _setup_store(request: Request) -> Any:
@@ -73,8 +70,17 @@ def _banner(result: provisioning.Result | None, success: str = "") -> str:
     if result is None:
         return ""
     if result.ok:
-        return f'<div class="banner">{_e(success or "Done.")}</div>'
-    return f'<div class="banner err">Telnyx said: {_e(result.message)}</div>'
+        return banner(success or "Done.", next_step="The checklist above shows what is left.")
+    return provider_banner(result.message)
+
+
+def _when(stamp: str) -> str:
+    """A setup step's time in words the operator reads, not an ISO stamp."""
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return stamp
+    return moment.astimezone(UTC).strftime("%d %b, %I:%M %p UTC").replace(" 0", " ")
 
 
 def _steps_html(rows: list[dict[str, Any]]) -> str:
@@ -84,7 +90,7 @@ def _steps_html(rows: list[dict[str, Any]]) -> str:
         label = "done" if row["done"] else ("the shop does this" if row["manual"] else "not done")
         detail = f'<br><span class="muted">{_e(row["detail"])}</span>' if row["detail"] else ""
         who = (
-            f'<br><span class="muted">{_e(row["actor"])} {_e(row["at"][:16])}</span>'
+            f'<br><span class="muted">{_e(row["actor"])} {_e(_when(row["at"]))}</span>'
             if row["actor"]
             else ""
         )
@@ -114,24 +120,33 @@ async def _shop_page(
             numbers = '<p class="muted">No numbers came back for that search.</p>'
         for choice in choices:
             numbers += (
-                f'<div class="card"><strong>{_e(choice["number"])}</strong>'
-                f'<br>{_e(choice["place"])}'
-                f'<br>Now: {_e(choice["upfront"])} &middot; Monthly: {_e(choice["monthly"])}'
+                f'<li class="card"><strong>{_e(choice["number"])}</strong> '
+                f'<span class="pill">{_e(choice["place"])}</span>'
+                f'<br><span class="muted">Today {_e(choice["upfront"])} &middot; '
+                f'then {_e(choice["monthly"])}</span>'
                 f"<form method='post' action='/admin/shops/{_e(tenant.id)}/buy'>"
                 f"<input type='hidden' name='csrf' value='{_e(csrf)}'>"
                 f"<input type='hidden' name='number' value='{_e(choice['number'])}'>"
                 f"<input type='hidden' name='quoted' value='{_e(choice['upfront'])}'>"
-                f"<p><label class='muted'>Type the amount you are approving, exactly "
-                f"as quoted ({_e(choice['upfront'])})</label>"
-                "<input type='text' name='confirm_amount' maxlength='40' "
-                "placeholder='1.00 USD'></p>"
-                "<button type='submit'>Buy this number</button></form></div>"
+                "<label for='amt-"
+                + "{_e(choice['number'])}'>Type "
+                + f"{_e(choice['upfront'])}"
+                + " to approve this charge</label>"
+                f"<input id='amt-{_e(choice['number'])}' type='text' "
+                "name='confirm_amount' maxlength='40' "
+                f"placeholder='{_e(choice['upfront'])}' autocomplete='off'>"
+                "<button class='primary' type='submit'>Buy this number</button></form></li>"
             )
+    message_banner = banner(
+        message,
+        kind="err",
+        next_step="Nothing was bought. Fix the value and search again.",
+    )
     body = f"""<h1>{_e(tenant.business.name)}</h1>
-<p class="muted"><a href="/admin/shops">All shops</a> &middot;
-<a href="/admin/context?tenant_id={_e(tenant.id)}">Context form</a></p>
+<p class="muted">Shop <code>{_e(tenant.id)}</code>. Everything below is a real carrier
+call; nothing is charged until you type the amount and confirm.</p>
 {_banner(result, success)}
-{f'<div class="banner err">{_e(message)}</div>' if message else ''}
+{message_banner}
 <div class="card"><h2>Setup checklist</h2>{_steps_html(rows)}
 <p class="muted">Forwarding is the one step that stays with the shop: their phone
 system has to point at the new number, and no API can do that for them.</p></div>
@@ -140,8 +155,8 @@ system has to point at the new number, and no API can do that for them.</p></div
 <p><label class="muted">Area code</label>
 <input type="text" name="area_code" maxlength="3" value="">
 <button type="submit">Search numbers</button></p></form>
-<p class="muted">Searching is free. Nothing is bought until you type the amount and
-confirm it.</p>{numbers}</div>
+<p class="muted">Searching is free and does not reserve anything. A number is bought
+only after you type the exact amount.</p>{numbers}</div>
 <div class="card"><h2>Wire this shop</h2>
 <form method="post" action="/admin/shops/{_e(tenant.id)}/wire">
 <input type="hidden" name="csrf" value="{_e(csrf)}">

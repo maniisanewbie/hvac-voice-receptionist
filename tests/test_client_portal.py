@@ -115,7 +115,7 @@ def test_local_report_filter_and_html_escaping(tmp_path):
     assert "&lt;script&gt;heating&lt;/script&gt;" in page.text
     assert "<script>heating</script>" not in page.text
     assert "Deferred shop questions: equipment: declined" in page.text
-    assert "accepted (not delivery confirmation)" in page.text
+    assert "not proof it was delivered" in page.text
     assert "/client/shop-a/logout" in page.text
     response = client.get("/client/shop-a/reports?tenant_id=shop-b")
     assert len(response.json()["reports"]) == 1

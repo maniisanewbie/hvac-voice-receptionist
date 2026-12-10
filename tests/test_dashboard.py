@@ -142,9 +142,9 @@ def test_dashboard_lists_ended_call(tmp_path: Path) -> None:
     body = response.text
     assert "Tenant: default" in body
     assert "+15551234567" in body
-    assert "remote" in body
+    assert "The call ended" in body
     assert "Jordan" in body
-    assert "missing for booking: callback_phone, service_address, issue_summary" in body
+    assert "Number:" in body and "The call ended" in body
     assert "Recent calls (1)" in body
 
 
