@@ -22,6 +22,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
+from app.reporting.emergency import alert_outcome_text, recorded_alert_status
 from app.reporting.report import CallReport
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,13 @@ def build_message(
         f"Urgency: {_field(intake.urgency)}"
         + (f" — {intake.urgency_reason}" if intake.urgency_reason else ""),
     ]
+    alert = recorded_alert_status(intake)
+    if (
+        alert not in {"not_requested", "not_recorded"}
+        or intake.urgency == "emergency"
+        or intake.safety_hazard
+    ):
+        lines.append(f"Owner alert: {alert_outcome_text(alert)}")
     if intake.appointment is not None:
         lines.append(f"Preferred window: {intake.appointment.preferred_window}")
         if report.appointment_calendar_ref:

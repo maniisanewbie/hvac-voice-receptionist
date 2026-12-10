@@ -20,6 +20,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
 
 from app.agent.intake import CallIntake
+from app.reporting.emergency import alert_outcome_text
 
 
 class SummaryFact(BaseModel):
@@ -60,9 +61,30 @@ def stored_facts(intake: CallIntake) -> dict[str, str]:
     return facts
 
 
+_BOOKING_WORDS = {
+    "none recorded": "no booking requested",
+    "not_submitted": "not submitted",
+    "pending_confirmation": "requested, waiting for staff",
+    "confirmed": "confirmed on the calendar",
+    "unknown": "outcome unknown, staff must check",
+}
+
+
+def _readable_fact(key: str, value: str) -> str:
+    """Stored facts are internal tokens; this is the sentence a person reads."""
+    if key == "emergency_alert_status":
+        return alert_outcome_text(value)
+    if key == "booking_status":
+        return _BOOKING_WORDS.get(value, value.replace("_", " "))
+    if key == "transfer_requested":
+        return "yes" if value == "true" else "no"
+    return value
+
+
 def render_facts(facts: dict[str, str]) -> str:
     return "\n".join(
-        f"{key.replace('_', ' ').capitalize()}: {value}" for key, value in facts.items()
+        f"{key.replace('_', ' ').capitalize()}: {_readable_fact(key, value)}"
+        for key, value in facts.items()
     )
 
 

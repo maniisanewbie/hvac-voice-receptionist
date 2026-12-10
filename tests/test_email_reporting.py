@@ -239,3 +239,18 @@ async def test_partial_smtp_refusal_is_not_reported_as_accepted(monkeypatch):
     monkeypatch.setattr("smtplib.SMTP_SSL", PartialSMTP)
     with pytest.raises(smtplib.SMTPRecipientsRefused):
         await make_reporter(dry_run=False).report(make_report())
+
+
+def test_the_report_email_says_what_happened_to_the_owner_alert() -> None:
+    held = make_report(urgency="emergency", emergency_alert_status="held_configuration")
+    body = build_message(held, to=["o@x.com"], sender="s@x.com").get_content()
+    assert "Owner alert: The owner alert was not sent: no recipient" in body
+
+    accepted = make_report(urgency="emergency", emergency_alert_status="accepted")
+    body = build_message(accepted, to=["o@x.com"], sender="s@x.com").get_content()
+    assert "Owner alert: The carrier accepted the owner alert. That is not proof" in body
+
+
+def test_a_routine_report_email_carries_no_alert_line() -> None:
+    body = build_message(make_report(urgency="routine"), to=["o@x.com"], sender="s@x.com")
+    assert "Owner alert" not in body.get_content()
