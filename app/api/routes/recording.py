@@ -90,6 +90,10 @@ async def recording_link(request: Request, code: str) -> Response:
             503,
         )
     key = api_key.get_secret_value()
+    # A pinned id skips the selector below entirely. Ids pinned before the
+    # selector required a unique candidate came from a closest-duration guess,
+    # so they are not proof of identity; see the recording-off gate in
+    # docs/first-client-runbook.md before any playback is enabled.
     recording_id = link.recording_id
     if recording_id is None:
         if not (link.from_number and link.to_number and link.started_at):

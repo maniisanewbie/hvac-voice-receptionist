@@ -73,6 +73,17 @@ stores, and the app does not keep it on the call. Until that identifier is
 verified end to end on a real call, treat every recording link as unproven and
 keep playback off.
 
+Pinned ids bypass the selector. Any recording id stored on a link before this
+build is used as-is: the playback route does not re-check it, because a pinned
+id short-circuits the lookup. Those ids were written by the old closest-duration
+guess, so they are not proof that the audio belongs to that call. Before
+playback is enabled, every pinned id must be revalidated against an exact
+call-to-recording identifier, or invalidated, meaning the recording is deleted
+at the carrier or the link is made permanently unusable. This build does
+neither: it only stops new guesses. Revalidating or invalidating existing rows
+needs a separately approved pass with its own evidence, and no migration, reset,
+lookup or deletion is part of this release.
+
 The current cleanup is not proof of either condition: it can only select rows
 with a known carrier recording ID, which may be filled only after someone opens
 a link, and uses link expiry rather than capture time. Do not promise that
