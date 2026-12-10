@@ -455,3 +455,51 @@ The deployment remains suspended and unchanged. Listening approval is pending.
 The successful session finalized at 7.0 billed seconds, with no retries or
 reasoning-backend requests. The dashboard's rounded total was still $0.11
 immediately afterward. Do not label the calculated $0.00583 as a posted charge.
+
+## Switching call recording on (at deploy, only with his word)
+
+Recording is built and off. Four steps, in this order, and the first two are
+the ones that get forgotten.
+
+1. **Make the notice clip inside the container**, where the OpenAI key already
+   lives. This is the one billable take, about a fifth of a cent ($0.001-0.002
+   at GPT-Live pricing; the recorder reports the billed seconds). It must
+   happen before the flag goes on, because a recorded call without the spoken
+   notice is the state that carries legal risk:
+
+   ```bash
+   python -m app.voice.greeting_recorder \
+     --config-file assets/greetings/notice-config.json \
+     --output assets/notices/recording-notice.pcm \
+     --api-key-file /run/secrets/openai_key \
+     --text "This call is recorded." \
+     --billable-approved
+   ```
+
+   The config file needs `business_name`, `assistant_name` and
+   `approval_message_id` (the message where he approved the spend). The recorder
+   refuses to overwrite an existing output and makes one attempt, no retries.
+   Copy the printed clip length into `RECORDING_NOTICE_SECONDS`.
+
+2. **Turn on Telnyx "Record Inbound Calls" on the shop's number.** Real calls go
+   Telnyx to OpenAI over SIP, so there is no Call Control leg to command and our
+   own flag cannot start a recording. It is a Telnyx-side setting on the number
+   (portal: the number's Voice settings, or `PATCH /v2/phone_numbers/{id}/voice`).
+   $0.002 per minute, storage $0 per minute on Telnyx's own card, kept one year
+   unless deleted.
+
+3. **Set the app flags**: `RECORDING_ENABLED=true`,
+   `RECORDING_NOTICE_FILE=assets/notices/recording-notice.pcm`,
+   `RECORDING_NOTICE_SECONDS=<clip length>`,
+   `PUBLIC_BASE_URL=https://<the public host>`, and confirm `TELNYX_API_KEY` is
+   present (the lookup, the link and the delete all need it). With the flag off,
+   or the clip missing, the app logs an error at startup and records nothing.
+
+4. **Confirm after the first real call**: a recording exists for it in Telnyx
+   (Reporting, Recordings), the owner text carried a link if the call was
+   urgent, a complaint or a first-time caller, and the link page opens and
+   plays. The page mints a fresh Telnyx link on tap; Telnyx's own link expires in
+   ten minutes, so never text it.
+
+Rollback: set `RECORDING_ENABLED=false` and turn the number setting off. Existing
+links then answer with a plain "switched off" page instead of a dead link.
