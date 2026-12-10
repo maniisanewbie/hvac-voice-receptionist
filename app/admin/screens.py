@@ -27,7 +27,6 @@ from app.admin.ui import admin_shell, banner
 QUEUE_DECAY_DAYS = 7
 QUIET_SHOP_HOURS = 48
 SHORT_CALL_SECONDS = 30.0
-PLAN_WARN_FRACTION = 0.8
 
 
 def e(value: Any) -> str:
@@ -68,6 +67,16 @@ def _call_when(call: Any) -> datetime | None:
     return _aware(getattr(call, "ended_at", None))
 
 
+def report_duration(call: Any) -> float | None:
+    duration = getattr(call, "billed_seconds", None)
+    return duration if duration is not None and math.isfinite(duration) and duration >= 0 else None
+
+
+def report_length(call: Any) -> str:
+    duration = report_duration(call)
+    return "Unknown" if duration is None else f"{duration:.0f}s"
+
+
 def build_queue(
     tenants: Iterable[Any],
     calls: Iterable[Any],
@@ -94,9 +103,7 @@ def build_queue(
         address = getattr(intake, "service_address", "") or ""
         shop = call.tenant_id or "no shop"
         href = f"/admin/calls?call={e(call.call_id)}"
-        duration = getattr(call, "billed_seconds", None)
-        known_duration = duration is not None and math.isfinite(duration) and duration >= 0
-        billed = duration if known_duration else None
+        billed = report_duration(call)
         hazard = getattr(intake, "safety_hazard", "") or ""
         if hazard and not address:
             items.append(
@@ -142,41 +149,35 @@ def build_queue(
     for tenant in shops.values():
         shop_calls = [call for call in calls if call.tenant_id == tenant.id]
         newest = max((_call_when(call) for call in shop_calls), default=None)
-        if tenant.phone_numbers and newest is not None:
-            silent_since = now - timedelta(hours=QUIET_SHOP_HOURS)
-            if newest < silent_since:
-                items.append(
-                    QueueItem(
-                        "quiet_shop",
-                        "Last saved report over 48 hours ago",
-                        tenant.id,
-                        newest,
-                        f"Last report {newest.strftime('%d %b %H:%M')} UTC."
-                        " Check the line and report pipeline; carrier traffic is not verified.",
-                        f"/admin/shops/{e(tenant.id)}",
-                    )
+        has_line = bool(tenant.phone_numbers or getattr(tenant.owner_sms, "number", None))
+        if has_line and newest is None:
+            items.append(
+                QueueItem(
+                    "no_saved_reports", "Assigned line with no reports in this view",
+                    tenant.id, now,
+                    "No saved report in the recent list. Check the report source and the line; "
+                    "carrier traffic is not verified.",
+                    f"/admin/shops/{e(tenant.id)}",
                 )
-        trial = getattr(tenant, "trial", None)
-        if trial is not None:
-            used_min = sum(
-                float(getattr(call, "billed_seconds", 0.0) or 0.0)
-                for call in shop_calls
-                if getattr(call, "channel", None) == "phone"
-                and (_call_when(call) or now) >= _aware(trial.started_at)
-            ) / 60.0
-            limit = float(getattr(trial, "max_minutes", 0) or 0)
-            if limit and used_min >= limit * PLAN_WARN_FRACTION:
-                items.append(
-                    QueueItem(
-                        "near_plan",
-                        "Sampled phone time at least 80% of the configured cap",
-                        tenant.id,
-                        now,
-                        f"{used_min:.0f} of {limit:.0f} minutes in the recent report list,"
-                        " not a full usage or billing total",
-                        f"/admin/money?tenant_id={e(tenant.id)}",
-                    )
+            )
+        elif has_line and newest is not None and newest < now - timedelta(hours=QUIET_SHOP_HOURS):
+            items.append(
+                QueueItem(
+                    "quiet_shop", "Last saved report over 48 hours ago", tenant.id, newest,
+                    f"Last report {newest.strftime('%d %b %H:%M')} UTC. "
+                    "Check the line and report pipeline; carrier traffic is not verified.",
+                    f"/admin/shops/{e(tenant.id)}",
                 )
+            )
+        if getattr(tenant, "trial", None) is not None:
+            items.append(
+                QueueItem(
+                    "trial_usage_unavailable", "Trial usage unavailable from recent reports",
+                    tenant.id, now,
+                    "The recent list cannot verify full trial usage or the cap.",
+                    f"/admin/money?tenant_id={e(tenant.id)}",
+                )
+            )
 
     for request in unfinished_requests:
         when = _aware(getattr(request, "created_at", None) or getattr(request, "when", None))
@@ -429,15 +430,17 @@ sign-ins are not logged here.</p>
 
 
 def render_queue(
-    items: list[QueueItem], *, now: datetime, inbox_error: str = "", inbox_off: bool = False
+    items: list[QueueItem], *, now: datetime, inbox_error: str = "", inbox_off: bool = False,
+    source: str = "",
 ) -> str:
     """Everything waiting for a person, oldest first, grouped by kind."""
+    source_note = f'<p class="muted">Report source: {e(source)}.</p>' if source else ""
     if not items and not inbox_error and not inbox_off:
         return admin_shell(
             "Queue",
             "<h1>Queue</h1><p class='muted'>Nothing is waiting. Rows appear here on their own"
             " from recent saved reports, unassigned texts and unfinished requests."
-            " This is not a carrier traffic check.</p>",
+            " This is not a carrier traffic check.</p>" + source_note,
             active="queue",
         )
     blocks: list[str] = []
@@ -468,7 +471,7 @@ def render_queue(
     body = (
         "<h1>Queue</h1><p class='muted'>Call flags use recent saved reports, not carrier traffic."
         " Rows are derived from available records and fold away after"
-        f" {QUEUE_DECAY_DAYS} days.</p>" + "".join(blocks)
+        f" {QUEUE_DECAY_DAYS} days.</p>" + source_note + "".join(blocks)
     )
     return admin_shell("Queue", body, active="queue")
 
@@ -597,17 +600,18 @@ def render_calls(calls: list[Any], *, source: str, now: datetime, focus: str = "
         address = getattr(intake, "service_address", "") or "no address"
         highlighted = ' class="card"' if focus and call.call_id == focus else ""
         stamp = e(when.strftime("%d %b %H:%M") if when else "?")
-        length = float(getattr(call, "billed_seconds", 0.0) or 0.0)
+        length = report_length(call)
         rows.append(
             f'<tr{highlighted}><td data-label="When">{stamp}</td>'
             f'<td data-label="Shop">{e(call.tenant_id or "no shop")}</td>'
             f'<td data-label="Caller">{e(name)}</td>'
             f'<td data-label="Address">{e(address)}</td>'
-            f'<td data-label="Length">{length:.0f}s</td>'
+            f'<td data-label="Length">{e(length)}</td>'
             f'<td data-label="Ended">{e(getattr(call, "end_reason", "") or "")}</td></tr>'
         )
     body = (
-        f"<h1>Calls</h1><p class='muted'>Newest first, from {e(source)}.</p>"
+        "<h1>Calls</h1><p class='muted'>Newest saved reports first. "
+        f"Report source: {e(source)}.</p>"
         + (
             "<table><thead><tr><th>When</th><th>Shop</th><th>Caller</th><th>Address</th>"
             "<th>Length</th><th>Ended</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"

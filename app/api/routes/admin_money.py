@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import math
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
+from app.admin.screens import report_duration
 from app.admin.ui import admin_shell, banner
 from app.api.routes.admin import _load_period_calls
 from app.api.routes.admin_context import SECURITY_HEADERS, _client, _e, _rate_ok, _session
@@ -26,8 +26,8 @@ def _money(value: float) -> str:
 
 def estimate_voice(calls: list[CallReport]) -> float | None:
     phone = [c for c in calls if c.channel == "phone"]
-    durations = [c.billed_seconds for c in phone]
-    if any(d is None or not math.isfinite(d) or d < 0 for d in durations):
+    durations = [report_duration(c) for c in phone]
+    if any(d is None for d in durations):
         return None
     return sum(d for d in durations if d is not None) / 60
 

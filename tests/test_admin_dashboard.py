@@ -352,3 +352,51 @@ def test_queue_does_not_call_missing_duration_short_or_missing_reports_no_calls(
     assert "carrier traffic is not verified" in page.text
     assert "duration unknown" in page.text
     assert "Call under 30 seconds" not in page.text
+
+
+def test_queue_names_assigned_line_without_reports_and_database_fallback(tmp_path, monkeypatch):
+    from pydantic import SecretStr
+
+    from app.reporting.outbox import ReportOutbox
+
+    async def down(*args, **kwargs):
+        raise RuntimeError("offline stub")
+
+    monkeypatch.setattr(ReportOutbox, "recent_reports", down)
+    settings = _settings(tmp_path)
+    settings.call_log_path.write_text("")
+    with _client(settings) as client:
+        app.state.settings.call_state_database_url = SecretStr("local-test-only")
+        page = client.get("/admin/queue", headers=AUTH_COOKIE)
+        settings.call_log_path.unlink()
+        missing = client.get("/admin/queue", headers=AUTH_COOKIE)
+    assert page.status_code == missing.status_code == 200
+    assert "Assigned line with no reports in this view" in page.text
+    assert "Last saved report over 48 hours ago" not in page.text
+    assert "Database report read failed; using local report file" in page.text
+    assert "Database report read failed; no local report file available" in missing.text
+
+
+def test_queue_suppresses_trial_sample_and_calls_show_unknown_nonfinite_length(tmp_path):
+    now = datetime.now(UTC)
+    usage = _call_report().model_copy(update={"ended_at": now - timedelta(minutes=1)})
+    invalid = usage.model_copy(update={"call_id": "unknown-time", "billed_seconds": None})
+    settings = _settings(tmp_path)
+    _write_calls(settings.call_log_path, usage, invalid)
+    with settings.call_log_path.open("a") as handle:
+        handle.write(invalid.model_copy(update={"call_id": "invalid-time"}).model_dump_json()
+                     .replace('"billed_seconds":null', '"billed_seconds":NaN') + "\n")
+    with _client(settings) as client:
+        app.state.tenants = InMemoryTenantRegistry([Tenant(
+            id="demo", business={"name": "Test shop"}, phone_numbers=("+13175587752",),
+            trial={"started_at": now - timedelta(days=1), "ends_at": now + timedelta(days=1),
+                   "max_minutes": 0.5, "max_call_seconds": 30},
+        )])
+        queue = client.get("/admin/queue", headers=AUTH_COOKIE)
+        calls = client.get("/admin/calls", headers=AUTH_COOKIE)
+        money = client.get("/admin/money", headers=AUTH_COOKIE)
+    assert queue.status_code == calls.status_code == money.status_code == 200
+    assert "Trial usage unavailable from recent reports" in queue.text
+    assert "Call under 30 seconds" not in queue.text
+    assert calls.text.count('data-label="Length">Unknown') == 2
+    assert 'data-label="Voice estimate"><strong>Unavailable</strong>' in money.text

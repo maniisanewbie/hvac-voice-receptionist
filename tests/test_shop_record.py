@@ -332,3 +332,21 @@ async def test_the_verdict_comes_from_a_filtered_question(tmp_path, monkeypatch)
     assert "Telnyx confirms the account owns +13175587752" in body
     assert "does not list" not in body
     assert "first page" in body
+
+
+async def test_shop_calls_show_missing_and_nonfinite_lengths_as_unknown(tmp_path, monkeypatch):
+    from app.api.routes import admin_onboarding
+    from app.telephony.provisioning import Result
+
+    async def owned(*args, **kwargs):
+        return Result(ok=True, data={"phone_numbers": []})
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "list_owned_numbers", owned)
+    app = build(tmp_path)
+    rows = [call(caller="Missing", seconds=None).model_dump_json(),
+            call(caller="Invalid", seconds=None).model_dump_json()
+            .replace('"billed_seconds":null', '"billed_seconds":Infinity')]
+    app.state.settings.call_log_path.write_text("\n".join(rows) + "\n")
+    response = await page(app)
+    assert response.status_code == 200
+    assert response.text.count('data-label="Length">Unknown') == 2

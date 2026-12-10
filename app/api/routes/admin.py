@@ -24,7 +24,6 @@ from datetime import UTC, datetime, timedelta
 from html import escape
 from typing import Any
 from urllib.parse import parse_qsl
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -38,8 +37,6 @@ from app.admin.screens import (
     render_today,
 )
 from app.api.routes.dashboard import (
-    _by_tenant,
-    _e,
     _read_models,
 )
 from app.core.config import Settings
@@ -87,10 +84,20 @@ async def _load_calls(settings: Settings) -> tuple[list[CallReport], str]:
             return [CallReport.model_validate(item) for item in stored], "postgres"
         except Exception as exc:
             logger.warning("Admin report store unavailable (%s)", type(exc).__name__)
-    calls, _ = await asyncio.to_thread(
-        _read_models, settings.call_log_path, CallReport.model_validate_json
-    )
-    return calls, "jsonl (resets on deploy)"
+    database_failed = settings.call_state_database_url is not None
+    prefix = "Database report read failed; " if database_failed else ""
+    path = settings.call_log_path
+    try:
+        if path is None or not path.is_file():
+            return [], prefix + "no local report file available"
+        calls, skipped = await asyncio.to_thread(_read_models, path, CallReport.model_validate_json)
+    except Exception as exc:
+        logger.warning("Could not read the local report file (%s)", type(exc).__name__)
+        return [], prefix + "local report file could not be read"
+    local = "using local report file; it can reset on deploy"
+    if skipped:
+        local += "; some entries could not be read"
+    return calls, prefix + local
 
 
 _PERIOD_LIMIT = 1000
@@ -147,90 +154,6 @@ async def _postgres_up(settings: Settings) -> bool:
         return True
     except Exception:
         return False
-
-
-# Rough per-minute estimate for the trial display (OpenAI realtime + Telnyx +
-# backend share), NOT an invoice figure.
-TRIAL_COST_PER_MIN_USD = 0.067
-
-
-def _trial_cell(tenant: Tenant, calls: list[CallReport], now: datetime) -> str:
-    if tenant.trial is None:
-        return "none"
-    trial = tenant.trial
-    started = trial.started_at
-    if started.tzinfo is None:
-        started = started.replace(tzinfo=UTC)
-    used_seconds = sum(
-        c.billed_seconds or 0.0
-        for c in calls
-        if c.tenant_id == tenant.id
-        and (c.ended_at if c.ended_at.tzinfo else c.ended_at.replace(tzinfo=UTC))
-        >= started
-    )
-    used_min = used_seconds / 60.0
-    tz = ZoneInfo(str(tenant.business.timezone))
-    ends_local = trial.ends_at.astimezone(tz).strftime("%b %d %H:%M %Z")
-    est_cost = used_min * TRIAL_COST_PER_MIN_USD
-    state = "ended" if now >= trial.ends_at or used_min >= trial.max_minutes else "active"
-    return (
-        f"{state}: {used_min:.1f}/{trial.max_minutes:.0f} min, ends {ends_local}, "
-        f"~${est_cost:.2f} est"
-    )
-
-
-def _render_numbers(tenants: list[Tenant], calls: list[CallReport]) -> str:
-    rows = []
-    now = datetime.now(UTC)
-    for tenant in tenants:
-        numbers = ", ".join(tenant.phone_numbers) or "none"
-        sms = tenant.owner_sms
-        sms_state = (
-            f"on -> {sms.owner_number}" if sms.enabled and sms.owner_number else "off"
-        )
-        persona = "custom" if tenant.instructions else "default"
-        rows.append(
-            "<tr>"
-            f'<td data-label="Shop">{_e(tenant.id)}</td>'
-            f'<td data-label="Name">{_e(tenant.business.name)}</td>'
-            f'<td data-label="Numbers">{_e(numbers)}</td>'
-            f'<td data-label="Owner texts">{_e(sms_state)}</td>'
-            f'<td data-label="Voice">{_e(tenant.voice or "default")}</td>'
-            f'<td data-label="Instructions">{_e(persona)}</td>'
-            f'<td data-label="Trial">{_e(_trial_cell(tenant, calls, now))}</td>'
-            "</tr>"
-        )
-    return (
-        "<table><thead><tr><th>Tenant</th><th>Client</th><th>Numbers</th>"
-        "<th>Owner SMS</th><th>Voice</th><th>Persona</th><th>Trial</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table>"
-        "<p class='muted'>Trial est = trial minutes x $"
-        f"{TRIAL_COST_PER_MIN_USD}/min, an estimate from call records, not an invoice.</p>"
-    )
-
-
-def _render_costs(calls: list[CallReport], source: str) -> str:
-    groups = _by_tenant(calls)
-    if not groups:
-        return "<p class='empty'>No calls in the current data source.</p>"
-    rows = []
-    for tenant_id, tenant_calls in groups.items():
-        billed = sum(c.billed_seconds or 0.0 for c in tenant_calls)
-        rows.append(
-            "<tr>"
-            f"<td>{_e(tenant_id)}</td>"
-            f"<td>{len(tenant_calls)}</td>"
-            f"<td>{billed:.0f}s ({billed / 60:.1f} min)</td>"
-            "</tr>"
-        )
-    return (
-        "<table><thead><tr><th>Tenant</th><th>Calls</th><th>Billed time"
-        "</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table>"
-        f"<p class='muted'>Source: {_e(source)}. Billed seconds come from call"
-        " records, not invoices; dollar costs are on the Telnyx and OpenAI"
-        " dashboards.</p>"
-    )
 
 
 def _db_state(db_up: bool, settings: Settings) -> str:
@@ -445,7 +368,7 @@ async def admin_queue(request: Request) -> HTMLResponse:
     return HTMLResponse(
         render_queue(
                 panel.items, now=panel.now, inbox_error=panel.inbox_error,
-                inbox_off=panel.inbox_off,
+                inbox_off=panel.inbox_off, source=panel.call_source,
             ),
         headers={"Cache-Control": "no-store"},
     )

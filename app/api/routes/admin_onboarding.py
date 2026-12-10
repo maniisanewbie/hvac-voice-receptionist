@@ -18,6 +18,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
+from app.admin.screens import report_length
 from app.admin.setup import PostgresSetupStore, ShopSetup, checklist
 from app.admin.ui import admin_shell, banner, provider_banner
 from app.api.routes.admin_context import (
@@ -346,7 +347,7 @@ async def _readonly_sections(request: Request, tenant: Tenant) -> str:
             f"<tr><td data-label=\"When\">{_e(report.ended_at.strftime('%d %b %H:%M'))}</td>"
             f"<td data-label=\"Caller\">{_e(report.intake.caller_name or 'no name')}</td>"
             f"<td data-label=\"Issue\">{_e(report.intake.issue_summary or '')}</td>"
-            f"<td data-label=\"Length\">{float(report.billed_seconds or 0.0):.0f}s</td></tr>"
+            f"<td data-label=\"Length\">{_e(report_length(report))}</td></tr>"
             for report in mine
         ) or f'<tr><td class="muted">No calls recorded in {_e(source)} yet.</td></tr>'
     except Exception as exc:
