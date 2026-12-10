@@ -47,6 +47,9 @@ class QueueItem:
     def age(self, now: datetime) -> str:
         delta = now - self.since
         hours = delta.total_seconds() / 3600
+        if hours <= 0:
+            # A clock skew or a record stamped ahead of us is not "minus 64 min".
+            return "just now"
         if hours < 1:
             return f"{int(delta.total_seconds() // 60)} min"
         if hours < 48:

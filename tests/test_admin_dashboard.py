@@ -210,3 +210,17 @@ def test_a_call_timestamped_in_the_future_does_not_read_as_a_negative_age() -> N
     page = _lights("up", True, now + timedelta(hours=2), now)
     assert "just now" in page
     assert "min ago" not in page
+
+
+def test_a_queue_row_from_the_future_reads_as_just_now() -> None:
+    from app.admin.screens import QueueItem
+
+    now = datetime.now(UTC)
+    ahead = QueueItem(
+        "short_call", "Call under 30 seconds", "demo", now + timedelta(hours=1), "", ""
+    )
+    assert ahead.age(now) == "just now"
+    older = QueueItem(
+        "short_call", "Call under 30 seconds", "demo", now - timedelta(minutes=5), "", ""
+    )
+    assert older.age(now) == "5 min"
