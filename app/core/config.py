@@ -156,6 +156,11 @@ class Settings(BaseSettings):
     sms_chat_timeout_seconds: float = Field(default=8, ge=0.1, le=15)
     sms_chat_max_reply_chars: int = Field(default=306, ge=80, le=900)
     sms_chat_context_max_chars: int = Field(default=4000, ge=500, le=8000)
+    # Sweep for stored texts that never got an answer (crash between store and reply).
+    sms_sweep_enabled: bool = False
+    sms_sweep_interval_seconds: float = Field(default=300, ge=30, le=86400)
+    sms_sweep_grace_seconds: float = Field(default=120, ge=0, le=3600)
+    sms_sweep_lookback_hours: float = Field(default=24, ge=1, le=168)
     # Separate SMS key and two off/dry-run gates. Never reuse the voice key.
     emergency_sms_enabled: bool = False
     emergency_sms_dry_run: bool = True

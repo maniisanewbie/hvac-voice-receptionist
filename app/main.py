@@ -178,6 +178,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
             worker = OwnerSmsWorker(settings, app.state.tenants)
             resources.push_async_callback(_stop_task, asyncio.create_task(worker.run()))
+        if settings.sms_sweep_enabled and getattr(app.state, "sms_chat_agent", None) is not None:
+            from app.sms_chat.sweep import UnansweredSweep
+
+            sweep = UnansweredSweep(settings, app.state.tenants, app.state.sms_chat_agent)
+            resources.push_async_callback(_stop_task, asyncio.create_task(sweep.run()))
         yield
 
 
