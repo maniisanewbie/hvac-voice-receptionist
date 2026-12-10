@@ -284,7 +284,9 @@ def _lights(
 
     age = "never"
     if last_call is not None:
-        age = f"{int((now - last_call).total_seconds() // 60)} min ago"
+        minutes = int((now - last_call).total_seconds() // 60)
+        # A clock skew or a record from the future must not read as a negative age.
+        age = "just now" if minutes <= 0 else f"{minutes} min ago"
     rows = [
         ("App", pill(True, "up", "down")),
         ("Database", pill(db_state == "up", "up", db_state.replace("_", " "))),

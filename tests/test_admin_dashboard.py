@@ -2,7 +2,7 @@
 
 import contextlib
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -201,3 +201,12 @@ def test_admin_escapes_caller_supplied_html(tmp_path: Path) -> None:
         response = client.get("/admin/calls", headers=AUTH_COOKIE)
         assert "<script>alert(1)</script>" not in response.text
         assert "&lt;script&gt;" in response.text
+
+
+def test_a_call_timestamped_in_the_future_does_not_read_as_a_negative_age() -> None:
+    from app.admin.screens import _lights
+
+    now = datetime.now(UTC)
+    page = _lights("up", True, now + timedelta(hours=2), now)
+    assert "just now" in page
+    assert "min ago" not in page
