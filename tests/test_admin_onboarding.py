@@ -653,6 +653,14 @@ async def test_number_order_hold_survives_restart_and_refreshed_quote(monkeypatc
         assert called[0] in page.text
         duplicate = await client.post(path + "/buy", data=form)
     assert "already recorded" in duplicate.text
+    restarted.state.settings.telnyx_api_key = None
+    async with client_for(restarted) as client:
+        no_key = await client.get(path)
+        assert called[0] in no_key.text
+        assert "Search numbers" not in no_key.text
+        assert "Purchasing is unavailable" in no_key.text
+        denied = await client.post(path + "/buy", data=form)
+    assert "Number purchasing is unavailable" in denied.text
     assert len(called) == 1
 
 

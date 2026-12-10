@@ -56,10 +56,14 @@ def _setup_store(request: Request) -> Any:
 
 
 
-def _purchase_store(request: Request) -> PostgresSetupStore | None:
+def _order_store(request: Request) -> PostgresSetupStore | None:
     store = getattr(request.app.state, "setup_store", None)
+    return store if isinstance(store, PostgresSetupStore) else None
+
+
+def _purchase_store(request: Request) -> PostgresSetupStore | None:
     key = getattr(request.app.state.settings, "telnyx_api_key", None)
-    return store if isinstance(store, PostgresSetupStore) and key is not None else None
+    return _order_store(request) if key is not None else None
 
 
 def _api_key(request: Request) -> str:
@@ -389,9 +393,10 @@ async def _shop_page(
         rows = checklist(ShopSetup(tenant_id=tenant.id))
         message = message or "The setup checklist could not be loaded."
     orders_html = ""
-    if store is not None:
+    history_store = _order_store(request)
+    if history_store is not None:
         try:
-            orders = await store.recent_number_orders(tenant.id)
+            orders = await history_store.recent_number_orders(tenant.id)
         except Exception:
             store = None
             orders_html = '<p class="muted">Saved order status could not be loaded.</p>'
