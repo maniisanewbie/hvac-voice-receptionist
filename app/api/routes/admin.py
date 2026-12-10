@@ -233,6 +233,12 @@ def _held_recipients(tenants: list[Tenant], settings: Settings) -> list[str]:
     return held
 
 
+def _sms_on(settings: Settings) -> bool:
+    from app.core.sms_switch import sms_sending_allowed
+
+    return sms_sending_allowed(settings)
+
+
 def _digits_only_recipients(tenants: list[Tenant]) -> list[str]:
     """Owner addresses that look like a phone: an unlisted gateway leaves a trace.
 
@@ -340,7 +346,11 @@ async def _gather(request: Request, settings: Settings) -> _Panel:
         changes=changes,
         webhook_missing=_webhook_missing(tenants, settings),
         held_recipients=_held_recipients(tenants, settings),
-        phone_like_recipients=_digits_only_recipients(tenants),
+        # Only meaningful while texting is off: with it on, a phone-like address
+        # is delivered like any other.
+        phone_like_recipients=(
+            [] if _sms_on(settings) else _digits_only_recipients(tenants)
+        ),
         inbox_error=inbox_error,
         inbox_off=inbox_off,
         deploy_marker=os.environ.get("DEPLOY_BUMP", "?"),

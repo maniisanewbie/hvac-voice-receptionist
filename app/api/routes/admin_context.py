@@ -319,7 +319,7 @@ def _thread_row(event: Any, phone: str, tenant: Tenant, csrf: str) -> str:
     payload = getattr(event, "payload", None) or {}
     direction = str(payload.get("direction") or "") if isinstance(payload, dict) else ""
     status = str(payload.get("status") or "") if isinstance(payload, dict) else ""
-    head = f'<tr><td class="muted">{_e(event.occurred_at)}<br>{_e(kind)}'
+    head = f'<tr><td class="muted">{_e(_stamp(event.occurred_at))}<br>{_e(kind)}'
     if direction == "inbound" and kind == "message":
         # Nothing pages the owner when a client texts, so the thread itself has to make
         # the urgent ones obvious: the same words the SMS agent escalates on are shown

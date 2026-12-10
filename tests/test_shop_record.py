@@ -239,3 +239,42 @@ async def test_two_different_numbers_are_named_as_a_mismatch(tmp_path) -> None:
     assert "the number bought was +13175550142" in body
     assert "configured for +13175587752" in body
     assert "Calls and texts use +13175587752" in body
+
+
+async def test_the_page_names_what_the_carrier_says_the_account_owns(tmp_path, monkeypatch):
+    """A restart inside the buy window loses our bookkeeping, not the carrier's."""
+    from app.telephony import provisioning
+
+    app = build(tmp_path, Store(fail=True))  # the store raises, as a restart looks
+
+    async def owned(key, **kwargs):
+        return provisioning.Result(
+            ok=True,
+            data={
+                "phone_numbers": [
+                    {"phone_number": "+13175589999", "status": "active"},
+                    {"phone_number": "+13175587752", "status": "active"},
+                ]
+            },
+        )
+
+    monkeypatch.setattr(provisioning, "list_owned_numbers", owned)
+    body = (await page(app)).text
+    assert "Numbers Telnyx says this account owns" in body
+    assert "+13175589999" in body
+    assert "Telnyx confirms the account owns it" in body
+    assert "if one of those was just bought" in body
+
+
+async def test_the_page_says_so_when_the_carrier_will_not_list_numbers(tmp_path, monkeypatch):
+    from app.telephony import provisioning
+
+    app = build(tmp_path, Store())
+
+    async def refused(key, **kwargs):
+        return provisioning.Result(ok=False, message="Telnyx refused: unauthorized")
+
+    monkeypatch.setattr(provisioning, "list_owned_numbers", refused)
+    body = (await page(app)).text
+    assert "would not list this account&#39;s numbers" in body or "would not list" in body
+    assert "Telnyx refused: unauthorized" in body

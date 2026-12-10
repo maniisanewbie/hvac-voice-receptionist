@@ -208,10 +208,77 @@ async def _readonly_sections(request: Request, tenant: Tenant) -> str:
         logger.warning("Shop calls unavailable for %s (%s)", tenant.id, type(exc).__name__)
         calls = '<tr><td class="muted">The call log did not answer just now.</td></tr>'
 
+    # What Telnyx says the account owns. This is the only record a restart
+    # cannot lose, so the page can be corrected from the carrier rather than
+    # from our own bookkeeping.
+    owned_html = ""
+    try:
+        owned = await provisioning.list_owned_numbers(_api_key(request))
+        payload = owned.data if isinstance(owned.data, dict) else {}
+        rows_owned = [
+            item for item in (payload.get("phone_numbers") or [])
+            if isinstance(item, dict) and item.get("phone_number")
+        ]
+        if not owned.ok:
+            owned_html = banner(
+                f"Telnyx would not list this account's numbers: {owned.message}",
+                kind="err",
+                next_step="The numbers below are the ones this panel recorded.",
+            )
+        elif not rows_owned:
+            owned_html = '<p class="muted">Telnyx says this account owns no numbers.</p>'
+        else:
+            configured = tenant.owner_sms.number or ""
+            def _owned_row(item: dict[str, Any]) -> str:
+                number = str(item["phone_number"])
+                mine = " <span class=pill>this shop</span>" if number == configured else ""
+                status = str(item.get("status") or "unknown")
+                return (
+                    f'<tr><td data-label="Number"><code>{_e(number)}</code>{mine}</td>'
+                    f'<td data-label="Carrier status">{_e(status)}</td></tr>'
+                )
+
+            cells = "".join(_owned_row(item) for item in rows_owned)
+            verdict = (
+                f"This shop is configured for {_e(configured)}, and Telnyx confirms the "
+                "account owns it."
+                if configured and any(str(i["phone_number"]) == configured for i in rows_owned)
+                else f"This shop is configured for {_e(configured or 'no number')}, which "
+                "Telnyx does not list as owned on this account."
+            )
+            others = [
+                str(i["phone_number"]) for i in rows_owned
+                if configured and str(i["phone_number"]) != configured
+            ]
+            extra = (
+                " The account also owns " + ", ".join(_e(n) for n in others)
+                + ": if one of those was just bought, put it on the shop and re-wire."
+                if others
+                else ""
+            )
+            owned_html = (
+                "<table><thead><tr><th>Number</th><th>Carrier status</th></tr></thead>"
+                f"<tbody>{cells}</tbody></table><p>{verdict}{extra}</p>"
+            )
+    except HTTPException:
+        owned_html = (
+            '<p class="muted">No carrier key on this deployment, so the numbers Telnyx '
+            "holds cannot be listed here.</p>"
+        )
+    except Exception as exc:
+        logger.warning("Owned numbers unavailable for %s (%s)", tenant.id, type(exc).__name__)
+        owned_html = (
+            '<p class="muted">The carrier did not answer just now, so the numbers it '
+            "holds are not shown.</p>"
+        )
+
     warning = (
         banner(problem, kind="err", next_step="Nothing below was changed.") if problem else ""
     )
     return f"""{warning}
+<div class="card"><h2>Numbers Telnyx says this account owns</h2>{owned_html}
+<p class="muted">Read straight from the carrier, so a restart cannot lose it. If a
+purchase is missing from the checklist above, this is the record to trust.</p></div>
 <div class="card"><h2>Who has texted this shop</h2>
 <table><thead><tr><th>Number</th><th>Name</th><th>Address</th></tr></thead>
 <tbody>{people}</tbody></table>
