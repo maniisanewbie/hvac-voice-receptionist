@@ -23,8 +23,12 @@ Onboarding a real shop (buy the number through acceptance): see
 ## Numbers
 - +1 (317) 558-7752 = demo line (River City casual AI persona), connected to the
   Telnyx voice connection `openai-sip`
-- +1 (888) 676-3285 = the old client line. Released at Telnyx on 2026-12-10 and no
-  longer on the client shop's record, so nothing routes to it.
+- +1 (877) 690-0871 = the toll-free client line, still on the Telnyx account
+  (console checked 2026-12-10 6:10 PM IST: both numbers present, balance $4.60,
+  $4.50 spent this month, auto-recharge off, toll-free verification still
+  Waiting For Vendor). No shop record claims it, so nothing routes to it yet.
+  An earlier note here said the toll-free was 888 676 3285 and had been
+  released; that was wrong and is superseded by the console reading above.
 - Admin dashboard: https://servicering-hvac3.gentlebeach-c40c14f7.koreacentral.azurecontainerapps.io/admin (owner dashboard token)
 
 ## Limits live now

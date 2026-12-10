@@ -377,6 +377,7 @@ def test_the_shipped_prod_shops_file_loads() -> None:
     assert "demo" in by_id
     # The demo line: the number Telnyx has on the openai-sip voice connection.
     assert by_id["demo"].phone_numbers == ("+13175587752",)
-    # The released 888 must not be claimed by any shop.
+    # The toll-free line (live on the Telnyx account) is not claimed by a shop,
+    # so no call to it is answered as the demo shop.
     claimed = {number for tenant in tenants for number in tenant.phone_numbers}
-    assert "+18886763285" not in claimed
+    assert "+18776900871" not in claimed
