@@ -16,6 +16,7 @@ from app.api.routes.admin import router as admin_router
 from app.api.routes.admin_context import SECURITY_HEADERS
 from app.api.routes.admin_context import router as admin_context_router
 from app.api.routes.admin_inbox import router as admin_inbox_router
+from app.api.routes.admin_onboarding import router as admin_onboarding_router
 from app.api.routes.admin_shops import router as admin_shops_router
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
@@ -70,6 +71,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     app.state.tenants = load_tenant_registry(settings)
     app.state.tenant_store = None
+    app.state.setup_store = None
     if settings.call_state_database_url is not None:
         # Shops added on the admin page live in the database, next to the shops
         # the server file describes. If the table cannot be reached the app keeps
@@ -87,6 +89,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "Shop records unavailable (%s); using the server file only",
                 type(exc).__name__,
             )
+    # The shop setup checklist: durable when there is a database, in memory
+    # otherwise, so the admin page still renders on a preview deploy.
+    from app.admin.setup import InMemorySetupStore, PostgresSetupStore
+
+    setup_store: object = InMemorySetupStore()
+    if settings.call_state_database_url is not None:
+        candidate = PostgresSetupStore(settings.call_state_database_url.get_secret_value())
+        try:
+            async with asyncio.timeout(settings.call_state_timeout_seconds):
+                await candidate.initialize()
+            setup_store = candidate
+        except Exception as exc:
+            logger.error(
+                "Shop setup records unavailable (%s); checklist will not persist",
+                type(exc).__name__,
+            )
+    app.state.setup_store = setup_store
     app.state.sms_inbox = None
     app.state.unified_sms_store = None
     app.state.unified_sms_agent = None
@@ -432,6 +451,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_router)
     app.include_router(admin_context_router)
     app.include_router(admin_shops_router)
+    app.include_router(admin_onboarding_router)
     # The owner's recording link. 404s with a plain message while recording is
     # switched off, so it is safe to mount everywhere.
     app.include_router(recording_router)

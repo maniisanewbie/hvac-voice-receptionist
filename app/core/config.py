@@ -97,6 +97,9 @@ class Settings(BaseSettings):
     # operator racing the greeting. Unset keeps the sink a pure ack.
     telnyx_api_key: SecretStr | None = None
     telnyx_loopback_playback_url: str | None = None
+    # The openai-sip voice connection a shop's number is attached to, so calls
+    # reach the agent. Set once per account; the admin page wires numbers to it.
+    telnyx_voice_connection_id: str | None = None
 
     # Inbound call recording (Telnyx Call Control). Off by default: Telnyx
     # bills recording storage, so it is enabled deliberately. When on and a

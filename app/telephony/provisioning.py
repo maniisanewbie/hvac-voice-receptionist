@@ -246,3 +246,13 @@ async def list_verifications(
 ) -> Result:
     """Every verification request on the account, newest first."""
     return await _call("GET", "/verification_requests", api_key, client=client)
+
+
+async def list_owned_numbers(
+    api_key: str, *, number: str | None = None, client: httpx.AsyncClient | None = None
+) -> Result:
+    """The account's own numbers, so a shop's number can be given its record id."""
+    params: dict[str, Any] = {"page[size]": 50}
+    if number:
+        params["filter[phone_number]"] = number
+    return await _call("GET", "/phone_numbers", api_key, params=params, client=client)
