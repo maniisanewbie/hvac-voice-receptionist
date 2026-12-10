@@ -1,0 +1,101 @@
+"""The registry the app reads: file shops first, database shops on top.
+
+A shop added on the admin page is written to the database and shows up here
+within a few seconds, with no restart. If the table is empty this behaves
+exactly like the file registry the app already used.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any
+from uuid import uuid4
+
+from app.tenants.models import Tenant
+from app.tenants.registry import InMemoryTenantRegistry, TenantConfigError
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_TTL_SECONDS = 5.0
+
+
+class DbTenantRegistry:
+    def __init__(self, base: Any, store: Any, *, ttl_seconds: float = DEFAULT_TTL_SECONDS) -> None:
+        self._base = base
+        self._store = store
+        self._ttl = ttl_seconds
+        self._snapshot: InMemoryTenantRegistry | None = None
+        self._loaded_at = 0.0
+        self.session_generation = getattr(base, "session_generation", None) or uuid4().hex
+
+    async def _build(self) -> InMemoryTenantRegistry:
+        tenants: list[Tenant] = list(await self._base.list_tenants()) if self._base else []
+        by_id = {tenant.id: tenant for tenant in tenants}
+        for row in await self._store.list():
+            tenant = Tenant.model_validate(row)
+            by_id[tenant.id] = tenant
+        merged = list(by_id.values())
+        default_id: str | None = None
+        if self._base is not None:
+            current = await self._base.get_default()
+            if current is not None and current.id in by_id:
+                default_id = current.id
+        if default_id is None and len(merged) == 1:
+            default_id = merged[0].id
+        try:
+            return InMemoryTenantRegistry(merged, default_tenant_id=default_id)
+        except TenantConfigError as exc:
+            raise TenantConfigError(f"Shop records conflict: {exc}") from exc
+
+    async def _current(self, *, force: bool = False) -> InMemoryTenantRegistry:
+        now = time.monotonic()
+        if not force and self._snapshot is not None and now - self._loaded_at <= self._ttl:
+            return self._snapshot
+        try:
+            snapshot = await self._build()
+        except TenantConfigError as exc:
+            # One bad row must not take calls down: keep serving the last good
+            # set of shops, and say loudly what is wrong.
+            logger.error("Shop records conflict (%s)", exc)
+            if self._snapshot is not None:
+                return self._snapshot
+            fallback = self._base if self._base is not None else InMemoryTenantRegistry([])
+            self._snapshot = fallback
+            self._loaded_at = now
+            return self._snapshot
+        self._snapshot = snapshot
+        self._loaded_at = now
+        return self._snapshot
+
+    async def refresh(self) -> None:
+        await self._current(force=True)
+
+    async def get(self, tenant_id: str) -> Tenant | None:
+        return await (await self._current()).get(tenant_id)
+
+    async def get_by_phone_number(self, number: str) -> Tenant | None:
+        return await (await self._current()).get_by_phone_number(number)
+
+    async def get_default(self) -> Tenant | None:
+        return await (await self._current()).get_default()
+
+    async def list_tenants(self) -> list[Tenant]:
+        return await (await self._current()).list_tenants()
+
+    async def watch(self, interval_seconds: float) -> None:  # pragma: no cover - background loop
+        """Keep the snapshot warm, and keep reloading the shops file underneath."""
+        import asyncio
+
+        base_watch = getattr(self._base, "watch", None)
+        watcher = asyncio.create_task(base_watch(interval_seconds)) if base_watch else None
+        try:
+            while True:
+                await asyncio.sleep(interval_seconds)
+                try:
+                    await self.refresh()
+                except Exception as exc:
+                    logger.warning("Shop records refresh failed (%s)", type(exc).__name__)
+        finally:
+            if watcher is not None:
+                watcher.cancel()

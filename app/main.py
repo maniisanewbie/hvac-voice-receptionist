@@ -14,6 +14,7 @@ from app.api.routes import voice_gate
 from app.api.routes.admin import router as admin_router
 from app.api.routes.admin_context import SECURITY_HEADERS
 from app.api.routes.admin_context import router as admin_context_router
+from app.api.routes.admin_shops import router as admin_shops_router
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
@@ -28,8 +29,10 @@ from app.calls.phone import PhoneCallService
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.telephony.openai_sip import OpenAISipProvider
+from app.tenants.db_registry import DbTenantRegistry
 from app.tenants.models import openai_api_key_for, openai_webhook_secret_for
 from app.tenants.registry import ReloadingTenantRegistry, load_tenant_registry
+from app.tenants.store import PostgresTenantRecordStore
 from app.unified_sms.agent import UnifiedSmsAgent
 from app.unified_sms.store import InMemoryContactMemoryStore, PostgresContactMemoryStore
 
@@ -62,6 +65,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
 
     app.state.tenants = load_tenant_registry(settings)
+    app.state.tenant_store = None
+    if settings.call_state_database_url is not None:
+        # Shops added on the admin page live in the database, next to the shops
+        # the server file describes. If the table cannot be reached the app keeps
+        # running on the file alone; calls must not depend on the admin page.
+        tenant_store = PostgresTenantRecordStore(
+            settings.call_state_database_url.get_secret_value()
+        )
+        try:
+            async with asyncio.timeout(settings.call_state_timeout_seconds):
+                await tenant_store.initialize()
+            app.state.tenant_store = tenant_store
+            app.state.tenants = DbTenantRegistry(app.state.tenants, tenant_store)
+        except Exception as exc:
+            logger.error(
+                "Shop records unavailable (%s); using the server file only",
+                type(exc).__name__,
+            )
     app.state.unified_sms_store = None
     app.state.unified_sms_agent = None
     if settings.unified_sms_enabled:
@@ -122,7 +143,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             resources.push_async_callback(_stop_task, retention_watch)
         if (
-            isinstance(app.state.tenants, ReloadingTenantRegistry)
+            isinstance(app.state.tenants, (ReloadingTenantRegistry, DbTenantRegistry))
             and settings.tenants_reload_interval_seconds > 0
         ):
             tenant_watch = asyncio.create_task(
@@ -315,6 +336,7 @@ def create_app() -> FastAPI:
     app.include_router(dashboard_router)
     app.include_router(admin_router)
     app.include_router(admin_context_router)
+    app.include_router(admin_shops_router)
 
     @app.middleware("http")
     async def _memory_admin_headers(request: Request, call_next):
