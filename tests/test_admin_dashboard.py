@@ -336,3 +336,19 @@ def test_today_suppresses_period_totals_over_safe_limit(tmp_path, monkeypatch):
     assert "the period exceeds the safe reporting limit" in page.text
     assert "Period estimates unavailable" in page.text
     assert 'data-label="Call reports"' not in page.text
+
+
+def test_queue_does_not_call_missing_duration_short_or_missing_reports_no_calls(tmp_path):
+    now = datetime.now(UTC)
+    old = _call_report().model_copy(update={
+        "ended_at": now - timedelta(hours=49), "billed_seconds": None,
+    })
+    settings = _settings(tmp_path)
+    _write_calls(settings.call_log_path, old)
+    with _client(settings) as client:
+        page = client.get("/admin/queue", headers=AUTH_COOKIE)
+    assert page.status_code == 200
+    assert "Last saved report over 48 hours ago" in page.text
+    assert "carrier traffic is not verified" in page.text
+    assert "duration unknown" in page.text
+    assert "Call under 30 seconds" not in page.text

@@ -15,6 +15,7 @@ touched in a week is a decision about the product, not a task.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -93,7 +94,9 @@ def build_queue(
         address = getattr(intake, "service_address", "") or ""
         shop = call.tenant_id or "no shop"
         href = f"/admin/calls?call={e(call.call_id)}"
-        billed = float(getattr(call, "billed_seconds", 0.0) or 0.0)
+        duration = getattr(call, "billed_seconds", None)
+        known_duration = duration is not None and math.isfinite(duration) and duration >= 0
+        billed = duration if known_duration else None
         hazard = getattr(intake, "safety_hazard", "") or ""
         if hazard and not address:
             items.append(
@@ -118,11 +121,12 @@ def build_queue(
                     "Call missing a name or address",
                     shop,
                     when,
-                    f"no {missing} captured on a {billed:.0f}s call",
+                    f"no {missing} captured"
+                    + (f" on a {billed:.0f}s call" if billed is not None else "; duration unknown"),
                     href,
                 )
             )
-        if billed < SHORT_CALL_SECONDS and not hazard:
+        if billed is not None and billed < SHORT_CALL_SECONDS and not hazard:
             items.append(
                 QueueItem(
                     "short_call",
@@ -144,11 +148,11 @@ def build_queue(
                 items.append(
                     QueueItem(
                         "quiet_shop",
-                        "Shop with no calls in 48 hours",
+                        "Last saved report over 48 hours ago",
                         tenant.id,
                         newest,
-                        f"last call {newest.strftime('%d %b %H:%M')} UTC;"
-                        " a dead line looks like this",
+                        f"Last report {newest.strftime('%d %b %H:%M')} UTC."
+                        " Check the line and report pipeline; carrier traffic is not verified.",
                         f"/admin/shops/{e(tenant.id)}",
                     )
                 )
@@ -157,17 +161,19 @@ def build_queue(
             used_min = sum(
                 float(getattr(call, "billed_seconds", 0.0) or 0.0)
                 for call in shop_calls
-                if (_call_when(call) or now) >= _aware(trial.started_at)
+                if getattr(call, "channel", None) == "phone"
+                and (_call_when(call) or now) >= _aware(trial.started_at)
             ) / 60.0
             limit = float(getattr(trial, "max_minutes", 0) or 0)
             if limit and used_min >= limit * PLAN_WARN_FRACTION:
                 items.append(
                     QueueItem(
                         "near_plan",
-                        "Shop past 80% of its plan",
+                        "Sampled phone time at least 80% of the configured cap",
                         tenant.id,
                         now,
-                        f"{used_min:.0f} of {limit:.0f} minutes used",
+                        f"{used_min:.0f} of {limit:.0f} minutes in the recent report list,"
+                        " not a full usage or billing total",
                         f"/admin/money?tenant_id={e(tenant.id)}",
                     )
                 )
@@ -430,8 +436,8 @@ def render_queue(
         return admin_shell(
             "Queue",
             "<h1>Queue</h1><p class='muted'>Nothing is waiting. Rows appear here on their own"
-            " when a call is missing a detail, a text matches no shop, or a shop goes quiet,"
-            " and they clear themselves when the underlying thing is fixed.</p>",
+            " from recent saved reports, unassigned texts and unfinished requests."
+            " This is not a carrier traffic check.</p>",
             active="queue",
         )
     blocks: list[str] = []
@@ -460,8 +466,8 @@ def render_queue(
             "deployment, so texts with no shop are not listed here.</p>",
         )
     body = (
-        "<h1>Queue</h1><p class='muted'>Oldest first. Every row is derived from the data, so it"
-        " clears itself when the thing it names is fixed, and folds away after"
+        "<h1>Queue</h1><p class='muted'>Call flags use recent saved reports, not carrier traffic."
+        " Rows are derived from available records and fold away after"
         f" {QUEUE_DECAY_DAYS} days.</p>" + "".join(blocks)
     )
     return admin_shell("Queue", body, active="queue")
