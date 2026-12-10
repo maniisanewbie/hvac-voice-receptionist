@@ -218,3 +218,23 @@ def test_division_routing_never_takes_a_number_from_caller_data_and_sms_is_one_s
     assert len(text) <= 160 and text.isascii()
     assert all(char not in text for char in "[]{}^\\|~")
     assert "unverified" in text
+
+
+@pytest.mark.parametrize(
+    ("name", "display"),
+    [
+        ("River City Heating & Air", "River City Heating and Air"),
+        ("Müller & Søn Varme", "Muller and Son Varme"),
+        ("Ærø Varme", "AEro Varme"),
+        ("O\u2019Brien & Sons", "O'Brien and Sons"),
+    ],
+)
+def test_emergency_message_keeps_the_shop_name_and_shared_reference(name, display):
+    from app.reporting.sms_text import call_reference
+
+    deps = deps_for()
+    deps.business = deps.business.model_copy(update={"name": name})
+    text = message_body(deps)
+    assert text.startswith(f"URGENT {display}.")
+    assert text.endswith(f"Ref {call_reference(deps.call.call_id)}.")
+    assert deps.call.call_id not in text

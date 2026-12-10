@@ -48,7 +48,7 @@ _LETTER_FOLD = str.maketrans(
 def sms_text(value: str | None, limit: int, *, missing: str = "not given") -> str:
     if limit < 4:
         raise ValueError("SMS field limit must be at least four characters")
-    value = value or missing
+    value = (value or missing).replace("\u2019", "'")
     # Fold accents to their letters rather than dropping them: a shop called
     # "Müller & Søn" must not arrive as "Muller Sn". NFKD plus dropping the
     # combining marks keeps ø and æ, which have no decomposition, so the table
@@ -57,7 +57,7 @@ def sms_text(value: str | None, limit: int, *, missing: str = "not given") -> st
     without_marks = "".join(c for c in decomposed if not unicodedata.combining(c))
     normalized = without_marks.translate(_LETTER_FOLD)
     normalized = normalized.replace("&", " and ")
-    normalized = " ".join(re.sub(r"[^a-zA-Z0-9 .,:+()/?!-]", " ", normalized).split())
+    normalized = " ".join(re.sub(r"[^a-zA-Z0-9 .,:+()/?!'-]", " ", normalized).split())
     if not normalized:
         normalized = "see full report"
     if len(normalized) <= limit:
@@ -65,8 +65,12 @@ def sms_text(value: str | None, limit: int, *, missing: str = "not given") -> st
     return normalized[: limit - 3].rstrip() + "..."
 
 
+def call_reference(call_id: str) -> str:
+    return hashlib.sha256(call_id.encode()).hexdigest()[:8]
+
+
 def report_reference(report: CallReport) -> str:
-    return hashlib.sha256(report.call_id.encode()).hexdigest()[:8]
+    return call_reference(report.call_id)
 
 
 def booking_status(report: CallReport) -> str:

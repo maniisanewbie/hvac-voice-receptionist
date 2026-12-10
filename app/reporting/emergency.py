@@ -10,13 +10,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import re
 
 from httpx import AsyncClient
 
 from app.agent.state import PostgresCallStateStore, state_key
 from app.core.phone import normalize_e164
 from app.core.sms_switch import sms_sending_allowed
+from app.reporting.sms_text import call_reference, sms_text
 
 logger = logging.getLogger(__name__)
 SMS_URL = "https://api.telnyx.com/v2/messages"
@@ -66,12 +66,11 @@ def message_body(deps) -> str:
         "_", " "
     )
     callback = intake.callback_phone or deps.call.caller_number or "unknown"
-    value = (
-        f"URGENT {deps.business.name[:35]}. {reason[:55]}. "
-        f"Callback {callback[:22]} (unverified). Call {deps.call.call_id[:18]}"
-    )
-    # Single GSM-7 segment. Avoid the extension-table characters that count twice.
-    return re.sub(r"[^a-zA-Z0-9 .,:+()/?!-]", " ", value)[:160]
+    name = sms_text(deps.business.name, 35)
+    reference = call_reference(deps.call.call_id)
+    head = f"URGENT {name}. "
+    tail = f" Callback {sms_text(callback, 22)} (unverified). Ref {reference}."
+    return head + sms_text(reason, 159 - len(head) - len(tail)).rstrip(".") + "." + tail
 
 
 async def notify_emergency(deps) -> str:
