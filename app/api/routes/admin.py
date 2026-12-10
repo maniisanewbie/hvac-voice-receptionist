@@ -93,6 +93,47 @@ async def _load_calls(settings: Settings) -> tuple[list[CallReport], str]:
     return calls, "jsonl (resets on deploy)"
 
 
+_PERIOD_LIMIT = 1000
+
+
+async def _load_period_calls(
+    settings: Settings, start: datetime, end: datetime, *, tenant_id: str | None = None
+) -> tuple[list[CallReport] | None, str]:
+    """Exact period within the saved source, or unavailable; never a capped sample."""
+    try:
+        async with asyncio.timeout(3):
+            if settings.call_state_database_url is not None:
+                from app.reporting.outbox import ReportOutbox
+
+                stored = await ReportOutbox(
+                    settings.call_state_database_url.get_secret_value()
+                ).reports_in_period(start, end, tenant_id=tenant_id, limit=_PERIOD_LIMIT + 1)
+                if len(stored) > _PERIOD_LIMIT:
+                    return None, "the period exceeds the safe reporting limit"
+                calls = [CallReport.model_validate(item) for item in stored]
+                return calls, "saved database reports"
+            path = settings.call_log_path
+            if path is None or not path.is_file():
+                return None, "no local report file is available"
+            if path.stat().st_size > 8 * 1024 * 1024:
+                return None, "the local report file exceeds the safe reporting limit"
+            calls, skipped = await asyncio.to_thread(
+                _read_models, path, CallReport.model_validate_json
+            )
+            if skipped:
+                return None, "the local report file could not be read in full"
+            scoped = {
+                (c.tenant_id, c.call_id): c for c in calls
+                if (tenant_id is None or c.tenant_id == tenant_id) and start <= c.ended_at < end
+            }
+            if len(scoped) > _PERIOD_LIMIT:
+                return None, "the period exceeds the safe reporting limit"
+            return list(scoped.values()), "local report file, which can reset on deploy"
+    except Exception as exc:
+        logger.warning("Admin period reports unavailable (%s)", type(exc).__name__)
+        return None, "the saved report source is unavailable"
+
+
 async def _postgres_up(settings: Settings) -> bool:
     if settings.call_state_database_url is None:
         return False
@@ -375,6 +416,8 @@ async def admin_today(request: Request) -> HTMLResponse:
     _authorised(request)
     settings: Settings = request.app.state.settings
     panel = await _gather(request, settings)
+    month_start = panel.now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    period_calls, period_source = await _load_period_calls(settings, month_start, panel.now)
     return HTMLResponse(
         render_today(
             tenants=panel.tenants,
@@ -387,6 +430,9 @@ async def admin_today(request: Request) -> HTMLResponse:
             now=panel.now,
             inbox_error=panel.inbox_error,
             inbox_off=panel.inbox_off,
+            period_calls=period_calls,
+            period_source=period_source,
+            recording_on=settings.recording_enabled,
         ),
         headers={"Cache-Control": "no-store"},
     )

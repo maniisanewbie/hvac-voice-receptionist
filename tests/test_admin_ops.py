@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -102,7 +102,7 @@ def call(minutes: float, *, sms="accepted", email="dry_run", tenant="shop-a") ->
         called_number=SHOP_NUMBER,
         end_reason="completed",
         billed_seconds=minutes * 60,
-        ended_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
+        ended_at=datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0),
         intake=CallIntake(issue_summary="No heat"),
         missing_for_booking=[],
         appointment_calendar_ref=None,
@@ -124,13 +124,14 @@ async def test_money_counts_the_minutes_we_recorded_and_prices_them(tmp_path):
 
 async def test_money_says_recording_is_off_when_it_is_off(tmp_path):
     page = await get(app_with(settings(tmp_path)), "/admin/money")
-    assert "recording is switched off" in page.text
+    assert "Recording is switched off" in page.text
 
 
 async def test_money_says_so_when_there_is_nothing_yet(tmp_path):
     page = await get(app_with(settings(tmp_path)), "/admin/money")
-    assert "<strong>0</strong>" in page.text
-    assert "$0.00" in page.text
+    assert "Month-to-date report totals unavailable" in page.text
+    assert "<strong>0</strong>" not in page.text
+    assert "$0.00" not in page.text
 
 
 # -- change log page ---------------------------------------------------------
@@ -220,7 +221,7 @@ async def test_the_number_charge_shows_the_amount_that_was_typed(tmp_path):
     page = await get(app, "/admin/money")
     assert "1.00 USD" in page.text
     assert "+13175550142" in page.text
-    assert "typed to approve the charge" in page.text
+    assert "typed to approve the order" in page.text
 
 
 # The numbers and verification screens are gone: both are properties of one
@@ -236,3 +237,14 @@ async def test_the_retired_screens_send_you_to_the_shops(path: str, tmp_path) ->
         response = await client.get(path, follow_redirects=False)
     assert response.status_code == 307
     assert response.headers["location"] == "/admin/shops"
+
+
+async def test_money_does_not_count_dry_run_or_claim_human_delivery(tmp_path):
+    config = settings(tmp_path)
+    older = call(3).model_copy(update={"ended_at": call(3).ended_at - timedelta(seconds=1)})
+    write_calls(config.call_log_path, [call(1), call(2, sms="dry_run", email="accepted"), older])
+    page = await get(app_with(config), "/admin/money")
+    assert 'data-label="Reports with SMS accepted"><strong>1</strong>' in page.text
+    assert 'data-label="Reports with email accepted"><strong>1</strong>' in page.text
+    assert "Dry runs excluded; receipt not verified" in page.text
+    assert 'data-label="Text spend"><strong>Unavailable</strong>' in page.text

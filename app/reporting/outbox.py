@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime
 from typing import Any
 
 from psycopg.types.json import Jsonb
@@ -112,6 +113,19 @@ class ReportOutbox(PostgresCallStateStore):
                 "ORDER BY r.payload->>'ended_at' DESC LIMIT %s",
                 (tenant_id, tenant_id, limit),
             )
+            return [row[0] for row in await cursor.fetchall()]
+
+    async def reports_in_period(
+        self, start: datetime, end: datetime, *, tenant_id: str | None, limit: int
+    ) -> list[dict]:
+        sql = "SELECT payload FROM call_reports WHERE (payload->>'ended_at')::timestamptz >= %s "
+        sql += "AND (payload->>'ended_at')::timestamptz < %s "
+        params: tuple[Any, ...] = (start, end)
+        if tenant_id is not None:
+            sql += "AND tenant=%s AND payload->>'tenant_id'=%s "
+            params += (tenant_id, tenant_id)
+        async with await self._connection() as conn:
+            cursor = await conn.execute(sql + "LIMIT %s", (*params, limit))
             return [row[0] for row in await cursor.fetchall()]
 
     async def enqueue(self, report: Any, reporters: list[Any]) -> None:

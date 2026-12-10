@@ -223,14 +223,12 @@ def queue_counts(items: Iterable[QueueItem]) -> dict[str, tuple[str, int]]:
 # ------------------------------------------------------------------ the screens
 
 
-def _spend(estimate: dict[str, Any]) -> float:
-    return estimate["voice"] + estimate["recording"] + estimate["texts"]
-
-
-def _verdict(tenants: int, calls_today: int, items: list[QueueItem], db_state: str) -> str:
+def _verdict(tenants: int, calls_today: int | None, items: list[QueueItem], db_state: str) -> str:
     shop_word = "shop" if tenants == 1 else "shops"
     report_word = "report" if calls_today == 1 else "reports"
-    snapshot = f"{tenants} {shop_word}, {calls_today} call {report_word} since midnight"
+    reports = (f"{calls_today} call {report_word} since midnight" if calls_today is not None
+               else "call report totals unavailable")
+    snapshot = f"{tenants} {shop_word}, {reports}"
     if db_state == "down":
         return (
             f"{snapshot}. "
@@ -247,6 +245,8 @@ def _verdict(tenants: int, calls_today: int, items: list[QueueItem], db_state: s
 
 
 def _today_by_shop(tenants: list[Any], calls: list[Any], now: datetime) -> str:
+    from app.api.routes.admin_money import estimate_voice
+
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     rows = []
     for tenant in tenants:
@@ -257,7 +257,8 @@ def _today_by_shop(tenants: list[Any], calls: list[Any], now: datetime) -> str:
         ]
         named = sum(1 for call in today if getattr(call.intake, "caller_name", ""))
         addressed = sum(1 for call in today if getattr(call.intake, "service_address", ""))
-        minutes = sum(float(getattr(c, "billed_seconds", 0.0) or 0.0) for c in today) / 60
+        minutes = estimate_voice(today)
+        duration = f"{minutes:.1f} min" if minutes is not None else "Unavailable"
         flag = " <span class='pill off'>no reports</span>" if not today else ""
         link = f'<a href="/admin/shops/{e(tenant.id)}">{e(tenant.id)}</a>{flag}'
         rows.append(
@@ -266,14 +267,14 @@ def _today_by_shop(tenants: list[Any], calls: list[Any], now: datetime) -> str:
             f'<td data-label="Call reports">{len(today)}</td>'
             f'<td data-label="With caller name">{named}</td>'
             f'<td data-label="With address">{addressed}</td>'
-            f'<td data-label="Reported call time">{minutes:.1f} min</td>'
+            f'<td data-label="Reported phone time">{duration}</td>'
             "</tr>"
         )
     if not rows:
         return "<p class='muted'>No shops configured yet.</p>"
     return (
         "<table><thead><tr><th>Shop</th><th>Call reports</th><th>With caller name</th>"
-        "<th>With address</th><th>Reported call time</th></tr></thead>"
+        "<th>With address</th><th>Reported phone time</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
         "<p class='muted'>These counts use saved call reports since midnight UTC. A call can reach"
         " the carrier without a report, so no reports does not prove the line was quiet.</p>"
@@ -327,10 +328,13 @@ def render_today(
     now: datetime,
     inbox_error: str = "",
     inbox_off: bool = False,
+    period_calls: list[Any] | None = None,
+    period_source: str = "source unavailable",
+    recording_on: bool = False,
 ) -> str:
     """The morning screen: one page, six blocks, read in about twenty seconds."""
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    calls_today = [c for c in calls if (_call_when(c) or now) >= midnight]
+    calls_today = [c for c in period_calls or [] if (_call_when(c) or now) >= midnight]
     last_call = max((_call_when(c) for c in calls if _call_when(c)), default=None)
     counts = queue_counts(items)
     queue_rows = "".join(
@@ -355,25 +359,36 @@ def render_today(
             "<p class='muted'>Texts to the shared number are switched off on this "
             "deployment, so texts with no shop are not part of this queue.</p>"
         )
-    from app.api.routes.admin_money import estimate
+    from app.api.routes.admin_money import VOICE_PER_MIN_USD, estimate_voice
 
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    today_spend = estimate(
-        [c for c in calls if (_call_when(c) or now) >= midnight], recording_on=True
+    def voice(rows: list[Any]) -> str:
+        minutes = estimate_voice(rows)
+        return "Unavailable" if minutes is None else f"${minutes * VOICE_PER_MIN_USD:.2f}"
+
+    money_block = '<p class="muted">Period estimates unavailable.</p>'
+    shop_block = (
+        f'<p class="muted">Saved report totals unavailable: {e(period_source)}. '
+        'Calls can reach the carrier without a report.</p>'
     )
-    month_spend = estimate(
-        [c for c in calls if (_call_when(c) or now) >= month_start], recording_on=True
+    if period_calls is not None:
+        money_block = (
+            '<table><tbody>'
+            f'<tr><td data-label="Today, voice estimate">{voice(calls_today)}</td></tr>'
+            f'<tr><td data-label="Month to date, voice estimate">{voice(period_calls)}</td></tr>'
+            '</tbody></table>'
+        )
+        shop_block = (
+            f'<p class="muted">Source: {e(period_source)}.</p>'
+            + _today_by_shop(tenants, calls_today, now)
+        )
+    recording_note = " Recording is switched off now." if not recording_on else ""
+    money_block += (
+        '<p class="muted">Voice estimate from saved reports only, not total spend. '
+        f'Text and recording spend are unavailable.{recording_note} '
+        'See <a href="/admin/money">Money</a>.</p>'
     )
-    money_block = (
-        "<table><tbody>"
-        f'<tr><td data-label="Today">${_spend(today_spend):.2f}'
-        " <span class='muted'>(estimate from our own call records)</span></td></tr>"
-        f'<tr><td data-label="This month">${_spend(month_spend):.2f}</td></tr>'
-        "</tbody></table>"
-        '<p class="muted">Runway needs the carrier balance, which this page does not read:'
-        ' see <a href="/admin/money">Money</a> for the figures we hold.</p>'
-    )
-    verdict = _verdict(len(tenants), len(calls_today), items, db_state)
+    verdict = _verdict(len(tenants), len(calls_today) if period_calls is not None else None,
+                       items, db_state)
     recent = [row for row in changes if row[2] >= now - timedelta(hours=24)]
     changes_block = (
         "".join(
@@ -388,9 +403,10 @@ def render_today(
 <p class="muted">{e(now.strftime("%A %d %B, %H:%M"))} UTC. Read-only, as of page load.</p>
 <div class="card"><strong>{e(verdict)}</strong></div>
 <h2>Waiting for you</h2>
+<p class="muted">Call flags use the recent report list.</p>
 {queue_block}
 <h2>Since midnight, by shop</h2>
-{_today_by_shop(tenants, calls, now)}
+{shop_block}
 <h2>Money now</h2>
 {money_block}
 <h2>Lights</h2>

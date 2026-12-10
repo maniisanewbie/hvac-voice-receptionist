@@ -1,65 +1,42 @@
-"""Money: what one shop has cost, from our own call records.
-
-The carrier and the model provider own the invoices; this page never invents a
-bill. It counts the minutes and the messages we recorded and multiplies them by
-the published rates, and it says plainly that the result is an estimate. The one
-figure that is exact is the price quoted when a number was bought, because that
-is the amount the operator typed to approve the charge.
-"""
+"""Month-to-date activity from saved shop reports, not provider billing."""
 
 from __future__ import annotations
 
-import asyncio
-import logging
+import math
 from datetime import UTC, datetime
-from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from app.admin.ui import admin_shell, banner
-from app.api.routes.admin import _load_calls
+from app.api.routes.admin import _load_period_calls
 from app.api.routes.admin_context import SECURITY_HEADERS, _client, _e, _rate_ok, _session
 from app.reporting.report import CallReport
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
 
 READ_LIMIT = 60
 # Published rates at the time of writing. Estimates only; the invoices are the truth.
 VOICE_PER_MIN_USD = 0.067
-RECORDING_PER_MIN_USD = 0.002
-SMS_PER_PART_USD = 0.004
 
 
 def _money(value: float) -> str:
     return f"${value:,.2f}" if value >= 0.01 else f"${value:,.4f}"
 
 
-def _shop_calls(calls: list[CallReport], tenant_id: str) -> list[CallReport]:
-    return [call for call in calls if call.tenant_id == tenant_id]
+def estimate_voice(calls: list[CallReport]) -> float | None:
+    phone = [c for c in calls if c.channel == "phone"]
+    durations = [c.billed_seconds for c in phone]
+    if any(d is None or not math.isfinite(d) or d < 0 for d in durations):
+        return None
+    return sum(d for d in durations if d is not None) / 60
 
 
-def estimate(calls: list[CallReport], *, recording_on: bool) -> dict[str, Any]:
-    """Count what we recorded and price it at the published rates."""
-    minutes = sum((call.billed_seconds or 0.0) for call in calls) / 60
-    alerts = sum(
-        1 for call in calls if call.delivery_status.get("sms") in {"accepted", "dry_run"}
-    )
-    emails = sum(
-        1 for call in calls if call.delivery_status.get("email") in {"accepted", "dry_run"}
-    )
-    recording_minutes = minutes if recording_on else 0.0
-    return {
-        "calls": len(calls),
-        "minutes": minutes,
-        "voice": minutes * VOICE_PER_MIN_USD,
-        "recording_minutes": recording_minutes,
-        "recording": recording_minutes * RECORDING_PER_MIN_USD,
-        "alerts": alerts,
-        "emails": emails,
-        "texts": (alerts * SMS_PER_PART_USD),
-    }
+def _acceptance(calls: list[CallReport], channel: str, *, local: bool) -> tuple[str, str]:
+    mode = "Explicit legacy report statuses only. Dry runs excluded; receipt not verified."
+    if not local or not any(channel in c.delivery_status for c in calls):
+        return "Unavailable", "Saved outcomes do not identify this channel reliably."
+    return str(sum(c.delivery_status.get(channel) == "accepted" for c in calls)), mode
 
 
 def _table(rows: list[tuple[str, str, str]]) -> str:
@@ -86,18 +63,10 @@ async def money_page(request: Request, tenant_id: str = "") -> HTMLResponse:
         raise HTTPException(status_code=404, detail="No shops configured")
     chosen = next((item for item in tenants if item.id == tenant_id), tenants[0])
     settings = request.app.state.settings
-    problem = ""
-    try:
-        async with asyncio.timeout(6):
-            calls, source = await _load_calls(settings)
-    except Exception as exc:
-        logger.warning("Money page could not read calls (%s)", type(exc).__name__)
-        calls, source, problem = [], "unavailable", (
-            "The call records did not answer just now, so these figures are incomplete."
-        )
-    scoped = _shop_calls(calls, chosen.id)
+    now = datetime.now(UTC)
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    scoped, source = await _load_period_calls(settings, start, now, tenant_id=chosen.id)
     recording_on = bool(getattr(settings, "recording_enabled", False))
-    totals = estimate(scoped, recording_on=recording_on)
     purchase = ""
     setup_store = getattr(request.app.state, "setup_store", None)
     if setup_store is not None:
@@ -107,30 +76,37 @@ async def money_page(request: Request, tenant_id: str = "") -> HTMLResponse:
             purchase = step.detail or ""
         except Exception:
             purchase = ""
-    rows = [
-        ("Calls", f"{totals['calls']}", "every ended call we recorded"),
-        ("Billed minutes", f"{totals['minutes']:.1f}", "from the carrier's own duration"),
-        ("Voice, estimated", _money(totals["voice"]),
-         f"{_money(VOICE_PER_MIN_USD)} a minute"),
-        ("Recording, estimated", _money(totals["recording"]),
-         f"{_money(RECORDING_PER_MIN_USD)} a minute"
-         + ("" if recording_on else ", recording is switched off")),
-        ("Owner alert texts", f"{totals['alerts']}", "accepted or dry run, from the call record"),
-        ("Texts, estimated", _money(totals["texts"]), f"{_money(SMS_PER_PART_USD)} a message"),
-        ("Owner alert emails", f"{totals['emails']}", "no per-message charge from us"),
-    ]
+    rows = []
+    if scoped is not None:
+        minutes = estimate_voice(scoped)
+        local = settings.call_state_database_url is None
+        rows.extend([
+            ("Saved call reports", str(len(scoped)), "Month to date, UTC, in this report source"),
+            ("Reported phone minutes", f"{minutes:.1f}" if minutes is not None else "Unavailable",
+             "From saved call reports, not verified carrier usage"),
+            ("Voice estimate", _money(minutes * VOICE_PER_MIN_USD)
+             if minutes is not None else "Unavailable",
+             f"${VOICE_PER_MIN_USD:.3f} per reported phone minute"),
+            ("Reports with SMS accepted", *_acceptance(scoped, "sms", local=local)),
+            ("Reports with email accepted", *_acceptance(scoped, "email", local=local)),
+        ])
+    rows.extend([
+        ("Recording spend", "Unavailable",
+         "Recording is switched off now; past recording spend is not known here."
+         if not recording_on else "The reports do not establish which calls were recorded."),
+        ("Text spend", "Unavailable", "No reliable billed segment count in the saved reports."),
+    ])
     if purchase and "(" in purchase and purchase.endswith(")"):
         number, _, price = purchase.partition(" (")
         rows.append(
-            ("Number bought", price.rstrip(")"),
-             f"{number}, the amount typed to approve the charge")
+            ("Approved number quote", price.rstrip(")"),
+             f"{number}, terms typed to approve the order, not an invoice")
         )
     elif purchase:
         rows.append(
             ("Purchase record", purchase,
              "what the shop was bought for; the live number is on the shop page")
         )
-    total = totals["voice"] + totals["recording"] + totals["texts"]
     options = "".join(
         f'<option value="{_e(item.id)}"{" selected" if item.id == chosen.id else ""}>'
         f"{_e(item.business.name)}</option>"
@@ -144,19 +120,15 @@ async def money_page(request: Request, tenant_id: str = "") -> HTMLResponse:
         if len(tenants) > 1
         else ""
     )
-    problem_banner = banner(
-        problem, kind="err", next_step="Try again in a minute; nothing was charged."
-    )
+    problem_banner = banner(f"Month-to-date report totals unavailable: {source}.", kind="err")
     body = f"""<h1>Money</h1>
-<p class="muted">What {_e(chosen.business.name)} has used, counted from our own call records.
-The carrier and the model provider hold the invoices; the amounts here are estimates at the
-published rates, not a bill.</p>
+<p class="muted">{_e(chosen.business.name)}. Month to date, UTC, based on saved reports.
+Calls missing from that source are not included. No combined spend total is available.
+The exact charges are on the Telnyx and OpenAI dashboards.</p>
 {switcher}
-{problem_banner if problem else ""}
+{problem_banner if scoped is None else f'<p class="muted">Source: {_e(source)}.</p>'}
 {_table(rows)}
-<p class="muted">Estimated total this period: <strong>{_money(total)}</strong>, from
-{_e(source)} call records. The exact charges are on the Telnyx and OpenAI dashboards.</p>
-<p class="muted">Checked {_e(datetime.now(UTC).strftime("%d %b, %Y %I:%M %p UTC"))}.</p>"""
+<p class="muted">Checked {_e(now.strftime("%d %b, %Y %I:%M %p UTC"))}.</p>"""
     return HTMLResponse(
         admin_shell("Money", body, active="money", subtitle=chosen.id),
         headers=dict(SECURITY_HEADERS),

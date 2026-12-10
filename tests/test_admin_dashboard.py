@@ -144,7 +144,7 @@ def test_today_is_the_landing_page_and_names_the_shops(tmp_path: Path) -> None:
         assert response.status_code == 200
         assert "<h1>Today</h1>" in response.text
         assert "2 shops" in response.text
-        assert any(f"call {word} since midnight" in response.text for word in ("report", "reports"))
+        assert "call report totals unavailable" in response.text
         assert "without a report" in response.text
         assert "Reached a person" not in response.text
         # The five-screen nav, and none of the retired eleven-area nav.
@@ -269,3 +269,70 @@ def test_the_queue_says_when_the_inbox_could_not_be_read(tmp_path: Path) -> None
             assert "Could not read the inbox" in today.text
         finally:
             app.state.sms_inbox = None
+
+
+
+def test_money_and_today_include_shop_outside_global_recent_sample(tmp_path, monkeypatch):
+    from app.api.routes import admin, admin_money
+    from app.reporting.outbox import ReportOutbox
+
+    now = datetime(2026, 12, 11, 12, tzinfo=UTC)
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(admin, "datetime", Fixed)
+    monkeypatch.setattr(admin_money, "datetime", Fixed)
+    old = _call_report("client").model_copy(update={
+        "ended_at": now - timedelta(hours=6), "billed_seconds": 120.0,
+        "delivery_status": {"opaque-sms": "accepted", "opaque-email": "dry_run"},
+    })
+    sample = [_call_report().model_copy(update={
+        "call_id": f"newer-{i}", "ended_at": now - timedelta(minutes=i + 1),
+    }) for i in range(51)]
+    assert old not in sample[:50]
+
+    async def recent(self, limit):
+        return [c.model_dump(mode="json") for c in sample[:limit]]
+
+    async def period(self, start, end, *, tenant_id, limit):
+        assert start == datetime(2026, 12, 1, tzinfo=UTC)
+        assert end == now
+        return [c.model_dump(mode="json") for c in [*sample, old]
+                if tenant_id is None or c.tenant_id == tenant_id][:limit]
+
+    monkeypatch.setattr(ReportOutbox, "recent_reports", recent)
+    monkeypatch.setattr(ReportOutbox, "reports_in_period", period)
+    settings = _settings(tmp_path).model_copy(update={"call_state_database_url": None})
+    with _client(settings) as client:
+        from pydantic import SecretStr
+
+        app.state.settings.call_state_database_url = SecretStr("unused-local-stub")
+        today = client.get("/admin", headers=AUTH_COOKIE)
+        money = client.get("/admin/money?tenant_id=client", headers=AUTH_COOKIE)
+    assert today.status_code == money.status_code == 200
+    assert "52 call reports since midnight" in today.text
+    assert '$2.53' in today.text  # 51 x 42 s and 120 s, voice only at $0.067/min
+    assert "Recording is switched off now" in today.text
+    assert 'data-label="Saved call reports"><strong>1</strong>' in money.text
+    assert 'data-label="Reported phone minutes"><strong>2.0</strong>' in money.text
+    assert 'data-label="Reports with SMS accepted"><strong>Unavailable</strong>' in money.text
+    assert 'data-label="Reports with email accepted"><strong>Unavailable</strong>' in money.text
+
+
+def test_today_suppresses_period_totals_over_safe_limit(tmp_path, monkeypatch):
+    from app.api.routes import admin
+
+    now = datetime.now(UTC)
+    template = _call_report().model_copy(update={"ended_at": now})
+    settings = _settings(tmp_path)
+    _write_calls(settings.call_log_path, template, template.model_copy(update={"call_id": "other"}))
+    monkeypatch.setattr(admin, "_PERIOD_LIMIT", 1)
+    with _client(settings) as client:
+        page = client.get("/admin", headers=AUTH_COOKIE)
+    assert page.status_code == 200
+    assert "the period exceeds the safe reporting limit" in page.text
+    assert "Period estimates unavailable" in page.text
+    assert 'data-label="Call reports"' not in page.text
