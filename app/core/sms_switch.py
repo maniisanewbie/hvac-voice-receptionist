@@ -72,18 +72,7 @@ CARRIER_GATEWAY_SUFFIXES = frozenset(
         "vmobl.com",
         "text.republicwireless.com",
         "mmst5.tracfone.com",
-        "mmst7.tracfone.com",
-        "txt.att.net.mobile",
-        "sms.mycricket.com",
-        "textnow.me",
-        "sms.uscc.net",
-        "message.ting.com",
-        "tmomail.com",
-        "text.metropcs.com",
         "sms.sprintpcs.com",
-        "msg.tracfone.com",
-        "email.tracfone.com",
-        "sms.att.net",
     }
 )
 

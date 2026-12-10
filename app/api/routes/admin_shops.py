@@ -67,6 +67,18 @@ def _store(request: Request) -> Any:
     return store
 
 
+def _no_store_page() -> HTMLResponse:
+    """No shop store: say so instead of offering a form that cannot succeed."""
+    body = _page(
+        "<h1>Add a shop</h1>"
+        "<p class='muted'>Shops are configured from the server file on this deployment, "
+        "so this form cannot save anything yet. Nothing was changed.</p>"
+        "<p class='muted'>Set the shop store, then this page will add shops. Until then "
+        "<a href='/admin/shops'>the shops list</a> shows what the server file holds.</p>"
+    )
+    return HTMLResponse(body, status_code=200, headers=dict(SECURITY_HEADERS))
+
+
 def _page(body: str, *, title: str = "Shops") -> str:
     return admin_shell(title, body, active="shops")
 
@@ -171,6 +183,12 @@ async def admin_shops_page(request: Request) -> HTMLResponse:
     from app.core.sms_switch import sms_sending_allowed
 
     allowed = sms_sending_allowed(request.app.state.settings)
+    add_shop = (
+        '<p><a href="/admin/shops/new">Add a shop</a></p>'
+        if getattr(request.app.state, "tenant_store", None) is not None
+        else '<p class="muted">Shops are configured from the server file on this '
+        "deployment, so they cannot be added here.</p>"
+    )
     inbox = getattr(request.app.state, "sms_inbox", None)
     waiting = await inbox.open_count() if inbox is not None else 0
     inbox_link = (
@@ -185,13 +203,15 @@ async def admin_shops_page(request: Request) -> HTMLResponse:
 {_shop_rows(tenants, sms_allowed=allowed)}</table>
 <p class="muted">Adding a shop gives it its own number, owner number, context, clients and
 jobs. It still needs its own carrier verification before it can text anyone.</p>
-<p><a href="/admin/shops/new">Add a shop</a></p></div>"""
+{add_shop}</div>"""
     return HTMLResponse(_page(body), headers=dict(SECURITY_HEADERS))
 
 
 @router.get("/admin/shops/new", include_in_schema=False)
 async def admin_shops_new(request: Request) -> HTMLResponse:
     _token, csrf = _session(request)
+    if getattr(request.app.state, "tenant_store", None) is None:
+        return _no_store_page()
     return HTMLResponse(_form_page({}, csrf), headers=dict(SECURITY_HEADERS))
 
 
@@ -204,6 +224,8 @@ async def admin_shops_create(request: Request) -> Response:
     if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
         raise HTTPException(status_code=403, detail="Stale or missing form token")
     _same_origin(request)
+    if getattr(request.app.state, "tenant_store", None) is None:
+        return _no_store_page()
     store = _store(request)
     try:
         tenant = _build(form)
@@ -260,7 +282,7 @@ async def admin_shops_create(request: Request) -> Response:
         await refresh()
     logger.info("shop created: %s", tenant.id)
     return RedirectResponse(
-        url=f"/admin/context?tenant_id={tenant.id}&msg=Shop+created",
+        url=f"/admin/shops/{tenant.id}",
         status_code=303,
         headers=dict(SECURITY_HEADERS),
     )

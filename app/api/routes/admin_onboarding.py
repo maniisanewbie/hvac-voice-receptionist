@@ -283,11 +283,9 @@ async def _shop_page(
                 "re-wire. Until then the configured number is the one that rings."
             ),
         )
-    message_banner = banner(
-        message,
-        kind="err",
-        next_step="Nothing was bought. Fix the value and search again.",
-    )
+    # Each message already says what happened and what to do. Appending a fixed
+    # "nothing was bought" line made refusals read as a stutter.
+    message_banner = banner(message, kind="err") if message else ""
     body = f"""<h1>{_e(tenant.business.name)}</h1>
 <p class="muted">Shop <code>{_e(tenant.id)}</code>. Everything below is a real carrier
 call; nothing is charged until you type the amount and confirm.</p>
@@ -408,6 +406,11 @@ async def buy_number(request: Request, tenant_id: str) -> Response:
     _QUOTES.pop((tenant.id, number), None)
     try:
         result = await provisioning.buy_number(_api_key(request), number)
+    except BaseException:
+        # The carrier call raised instead of answering: give the quote back so
+        # the operator can retry, then let the error surface.
+        _QUOTES[(tenant.id, number)] = (quoted, at)
+        raise
     finally:
         _INFLIGHT.discard((tenant.id, number))
     if not result.ok:

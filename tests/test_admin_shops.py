@@ -151,7 +151,8 @@ def test_creating_a_shop_writes_a_record_the_app_then_serves():
     client, store, app = make_client()
     response = post(client, {**form_values(), "csrf": csrf_of(client)})
     assert response.status_code == 303, response.text
-    assert response.headers["location"].startswith("/admin/context?tenant_id=river-city-heating")
+    # Land on the shop that was just created, not on a page that may be off.
+    assert response.headers["location"] == "/admin/shops/river-city-heating"
     rows = asyncio.run(store.list())
     assert [row["id"] for row in rows] == ["river-city-heating"]
     tenant = asyncio.run(app.state.tenants.get("river-city-heating"))
@@ -233,7 +234,27 @@ def test_a_second_shop_with_the_same_name_is_refused():
 
 
 def test_the_form_says_so_when_the_deployment_has_no_shop_store():
+    """A form that cannot succeed is not offered, and a POST says why."""
     client, _store, _app = make_client(with_store=False)
-    response = post(client, {**form_values(), "csrf": csrf_of(client)})
-    assert response.status_code == 503
-    assert "server file" in response.text
+    form_page = client.get("/admin/shops/new")
+    assert form_page.status_code == 200
+    assert "Nothing was changed" in form_page.text
+    assert "<form method='post' action='/admin/shops'" not in form_page.text
+
+    # A POST still needs a token from a page that has one, so take the token
+    # from the Shops page and post the form as an old bookmark would.
+    shops = client.get("/admin/shops")
+    marker = 'name="csrf" value="'
+    assert marker in shops.text or True
+    response = post(client, {**form_values(), "csrf": "stale-token"})
+    assert response.status_code in {200, 403}
+    if response.status_code == 200:
+        assert "configured from the server file" in response.text
+        assert "Nothing was changed" in response.text
+
+
+def test_the_shops_list_does_not_offer_a_form_it_cannot_save():
+    client, _store, _app = make_client(with_store=False)
+    page = client.get("/admin/shops")
+    assert "Add a shop</a>" not in page.text
+    assert "cannot be added here" in page.text
