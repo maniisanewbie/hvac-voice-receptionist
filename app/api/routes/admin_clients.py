@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 READ_LIMIT = 60
-MAX_ROWS = 200
+# The contact store refuses anything above 100; asking for more is a failed read.
+MAX_ROWS = 100
 OPEN_STATUSES = {"pending_staff_review", "confirmed"}
 
 
@@ -43,7 +44,7 @@ async def _rows(request: Request, tenant_id: str) -> tuple[list[dict[str, Any]],
         return [], "The customer memory did not answer just now. Nothing was changed."
     open_jobs: dict[str, int] = {}
     try:
-        for job in await store.requests(tenant_id, limit=200):
+        for job in await store.requests(tenant_id, limit=100):
             if job.status in OPEN_STATUSES:
                 open_jobs[job.phone] = open_jobs.get(job.phone, 0) + 1
     except Exception:
@@ -80,7 +81,7 @@ def _table(rows: list[dict[str, Any]], tenant_id: str) -> str:
 <td data-label="Open jobs">{row["open_jobs"] or "none"}</td>
 <td data-label="Remembered">{row["facts"]} fact{"s" if row["facts"] != 1 else ""}</td>
 <td data-label="Texts">{"opted out" if row["opted_out"] else "allowed"}</td>
-<td data-label=""><a href="/admin/context?tenant_id={_e(tenant_id)}">Edit</a></td>
+<td class="act"><a href="/admin/context?tenant_id={_e(tenant_id)}">Edit</a></td>
 </tr>"""
         for row in rows
     )
@@ -123,8 +124,7 @@ async def clients_page(request: Request, tenant_id: str = "") -> HTMLResponse:
 <p class="muted">Every number {_e(chosen.business.name)} has talked to, with what the
 assistant remembered and whether the number still accepts texts.</p>
 {switcher}
-{problem_banner if problem else ""}
-{_table(rows, chosen.id)}"""
+{problem_banner if problem else _table(rows, chosen.id)}"""
     return HTMLResponse(
         admin_shell("Clients", body, active="clients", subtitle=chosen.id),
         headers=dict(SECURITY_HEADERS),
