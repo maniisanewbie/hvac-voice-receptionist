@@ -8,6 +8,7 @@ longer matches a fresh quote.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import UTC, datetime
@@ -30,6 +31,7 @@ from app.api.routes.admin_context import (
 )
 from app.core.phone import normalize_e164
 from app.telephony import provisioning
+from app.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -101,6 +103,82 @@ def _steps_html(rows: list[dict[str, Any]]) -> str:
     return f"<ul>{''.join(items)}</ul>"
 
 
+async def _readonly_sections(request: Request, tenant: Tenant) -> str:
+    """The read-only record: who has texted, what they asked for, what changed.
+
+    These used to be three separate admin areas. They are properties of one
+    shop, so they live on the shop and there is one place to look.
+    """
+    store = getattr(request.app.state, "unified_sms_store", None)
+    contacts: list[Any] = []
+    requests: list[Any] = []
+    problem = ""
+    if store is None:
+        problem = "Contact memory is not configured, so the client list is empty."
+    else:
+        try:
+            async with asyncio.timeout(3):
+                contacts = await store.contacts(tenant.id, limit=20)
+                requests = await store.requests(tenant.id, limit=20)
+        except Exception as exc:
+            logger.warning("Shop record unavailable for %s (%s)", tenant.id, type(exc).__name__)
+            problem = f"The shop record did not answer just now ({type(exc).__name__})."
+
+    people = "".join(
+        f"<tr><td data-label=\"Number\"><code>{_e(contact.phone)}</code></td>"
+        f"<td data-label=\"Name\">"
+        f"{_e(contact.facts.get('name') or 'not given')}</td>"
+        f"<td data-label=\"Address\">"
+        f"{_e(contact.facts.get('service_address') or 'not given')}</td></tr>"
+        for contact in contacts
+    ) or '<tr><td class="muted">Nobody has texted this shop yet.</td></tr>'
+
+    jobs = "".join(
+        f"<tr><td data-label=\"Ref\"><code>{_e(item.ref)}</code></td>"
+        f"<td data-label=\"What\">{_e(item.description[:80])}</td>"
+        f"<td data-label=\"Status\">{_e(item.status)}</td>"
+        f"<td data-label=\"Urgency\">{_e(item.urgency)}</td></tr>"
+        for item in requests
+    ) or '<tr><td class="muted">No requests recorded.</td></tr>'
+
+    calls = ""
+    try:
+        from app.api.routes.admin import _load_calls
+
+        reports, source = await _load_calls(request.app.state.settings)
+        mine = [report for report in reports if report.tenant_id == tenant.id][-20:]
+        calls = "".join(
+            f"<tr><td data-label=\"When\">{_e(report.ended_at.strftime('%d %b %H:%M'))}</td>"
+            f"<td data-label=\"Caller\">{_e(report.intake.caller_name or 'no name')}</td>"
+            f"<td data-label=\"Issue\">{_e((report.intake.issue_summary or '')[:60])}</td>"
+            f"<td data-label=\"Length\">{float(report.billed_seconds or 0.0):.0f}s</td></tr>"
+            for report in mine
+        ) or f'<tr><td class="muted">No calls recorded in {_e(source)} yet.</td></tr>'
+    except Exception as exc:
+        logger.warning("Shop calls unavailable for %s (%s)", tenant.id, type(exc).__name__)
+        calls = '<tr><td class="muted">The call log did not answer just now.</td></tr>'
+
+    warning = (
+        banner(problem, kind="err", next_step="Nothing below was changed.") if problem else ""
+    )
+    return f"""{warning}
+<div class="card"><h2>Who has texted this shop</h2>
+<table><thead><tr><th>Number</th><th>Name</th><th>Address</th></tr></thead>
+<tbody>{people}</tbody></table>
+<p class="muted">Read-only here. A client's details change by the client telling the
+assistant, never by editing them on this page.</p></div>
+<div class="card"><h2>Requests</h2>
+<table><thead><tr><th>Ref</th><th>What</th><th>Status</th><th>Urgency</th></tr></thead>
+<tbody>{jobs}</tbody></table></div>
+<div class="card"><h2>Recent calls</h2>
+<table><thead><tr><th>When</th><th>Caller</th><th>Issue</th><th>Length</th></tr></thead>
+<tbody>{calls}</tbody></table>
+<p class="muted">Every call: <a href="/admin/calls">the call log</a>. Every change ever
+made to this shop:
+<a href="/admin/changelog?tenant_id={_e(tenant.id)}">its change log</a>.</p></div>
+"""
+
+
 async def _shop_page(
     request: Request,
     tenant_id: str,
@@ -149,7 +227,7 @@ call; nothing is charged until you type the amount and confirm.</p>
 {message_banner}
 <div class="card"><h2>Setup checklist</h2>{_steps_html(rows)}
 <p class="muted">Forwarding is the one step that stays with the shop: their phone
-system has to point at the new number, and no API can do that for them.</p></div>
+system has to point at the new number, and no API can do that for them.</p></div>"
 <div class="card"><h2>Buy a number</h2>
 <form method="get" action="/admin/shops/{_e(tenant.id)}">
 <p><label class="muted">Area code</label>
@@ -174,7 +252,8 @@ profile: {_e(tenant.owner_sms.messaging_profile_id or "none")}</p></div>
 <input type="text" name="use_case" maxlength="80" value="customer_care"></p>
 <button type="submit">File the verification</button></form>
 <p class="muted">Telnyx and the carrier decide the outcome. The page shows their
-status; it cannot speed it up.</p></div>"""
+status; it cannot speed it up.</p></div>
+{await _readonly_sections(request, tenant)}"""
     return HTMLResponse(_page(body), headers=dict(SECURITY_HEADERS))
 
 

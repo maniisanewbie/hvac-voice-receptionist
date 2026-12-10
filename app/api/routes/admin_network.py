@@ -13,8 +13,8 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.admin.ui import admin_shell, banner, provider_banner
 from app.api.routes.admin_context import SECURITY_HEADERS, _client, _e, _rate_ok, _session
@@ -116,8 +116,10 @@ async def _owners(request: Request) -> dict[str, str]:
 
 
 @router.get("/admin/numbers", include_in_schema=False)
-async def numbers_page(request: Request) -> HTMLResponse:
+async def numbers_page(request: Request) -> Response:
+    """Retired: a shop's numbers are on the shop's own page."""
     _session(request)
+    return RedirectResponse("/admin/shops", status_code=307)
     if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
         raise HTTPException(status_code=429)
     try:
@@ -154,8 +156,10 @@ async def numbers_page(request: Request) -> HTMLResponse:
 
 
 @router.get("/admin/verifications", include_in_schema=False)
-async def verifications_page(request: Request) -> HTMLResponse:
+async def verifications_page(request: Request) -> Response:
+    """Retired: a shop's verification is on the shop's own page."""
     _session(request)
+    return RedirectResponse("/admin/shops", status_code=307)
     if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
         raise HTTPException(status_code=429)
     try:

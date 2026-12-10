@@ -11,8 +11,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.admin.ui import admin_shell, banner
 from app.api.routes.admin_context import (
@@ -93,8 +93,12 @@ def _table(rows: list[dict[str, Any]], tenant_id: str) -> str:
 
 
 @router.get("/admin/clients", include_in_schema=False)
-async def clients_page(request: Request, tenant_id: str = "") -> HTMLResponse:
+async def clients_page(request: Request, tenant_id: str = "") -> Response:
+    """Retired: a client list is part of one shop's record, not its own page."""
     _session(request)
+    if tenant_id:
+        return RedirectResponse(f"/admin/shops/{tenant_id}", status_code=307)
+    return RedirectResponse("/admin/shops", status_code=307)
     if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
         raise HTTPException(status_code=429)
     tenants = await request.app.state.tenants.list_tenants()

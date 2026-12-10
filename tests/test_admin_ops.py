@@ -17,7 +17,6 @@ from app.api.routes.admin_money import router as money_router
 from app.api.routes.admin_network import router as network_router
 from app.reporting.report import CallReport
 from app.sms_chat.memory_admin import ChangeRecord
-from app.telephony import provisioning
 from app.tenants.registry import InMemoryTenantRegistry
 from tests.test_customer_texts import BUSINESS_NUMBER, shop
 
@@ -71,72 +70,17 @@ def number_row(number=BUSINESS_NUMBER, created="2026-12-10T06:44:00Z"):
 # -- numbers -----------------------------------------------------------------
 
 
-async def test_numbers_lists_each_one_and_says_which_shop_uses_it(monkeypatch, tmp_path):
-    async def fake(key, **kwargs):
-        rows = [number_row(), number_row("+13175559999")]
-        return provisioning.Result(ok=True, data={"data": rows})
-
-    monkeypatch.setattr(provisioning, "list_owned_numbers", fake)
-    page = await get(app_with(settings(tmp_path)), "/admin/numbers")
-    assert page.status_code == 200
-    assert BUSINESS_NUMBER in page.text and "+13175559999" in page.text
-    assert "shop-a" in page.text
-    assert "no shop uses it" in page.text  # the second number belongs to nobody yet
 
 
-async def test_a_refused_number_list_shows_what_telnyx_said(monkeypatch, tmp_path):
-    async def fake(key, **kwargs):
-        return provisioning.Result(ok=False, error='{"errors":[{"detail":"Unauthorized"}]}')
-
-    monkeypatch.setattr(provisioning, "list_owned_numbers", fake)
-    page = await get(app_with(settings(tmp_path)), "/admin/numbers")
-    assert page.status_code == 200
-    assert "Telnyx refused this: Unauthorized" in page.text
-    assert "TELNYX_API_KEY" in page.text  # the hint, not just the error
-    assert "<details>" in page.text  # the raw response is there, folded away
-    assert page.text.count("Unauthorized") == 2  # once in the sentence, once in the raw
 
 
-async def test_numbers_without_a_key_says_what_to_set(tmp_path):
-    page = await get(app_with(settings(tmp_path, telnyx_api_key=None)), "/admin/numbers")
-    assert page.status_code == 200
-    assert "TELNYX_API_KEY" in page.text
 
 
 # -- verifications -----------------------------------------------------------
 
 
-async def test_verifications_lists_status_and_reason(monkeypatch, tmp_path):
-    async def fake(key, **kwargs):
-        return provisioning.Result(
-            ok=True,
-            data={
-                "data": [
-                    {
-                        "phone_number": "+13175550001",
-                        "business_name": "River City Heating",
-                        "status": "rejected",
-                        "rejection_reason": "Use case does not match the website",
-                        "created_at": "2026-12-09T10:00:00Z",
-                    }
-                ]
-            },
-        )
-
-    monkeypatch.setattr(provisioning, "list_verifications", fake)
-    page = await get(app_with(settings(tmp_path)), "/admin/verifications")
-    assert "rejected" in page.text
-    assert "Use case does not match the website" in page.text
-    assert "cannot speed it up" in page.text
 
 
-async def test_a_refused_verification_list_is_shown_not_swallowed(monkeypatch, tmp_path):
-    async def fake(key, **kwargs):
-        return provisioning.Result(ok=False, error='{"errors":[{"detail":"Not found"}]}')
-
-    monkeypatch.setattr(provisioning, "list_verifications", fake)
-    page = await get(app_with(settings(tmp_path)), "/admin/verifications")
-    assert "Telnyx refused this: Not found" in page.text
 
 
 # -- money -------------------------------------------------------------------
@@ -274,3 +218,18 @@ async def test_the_number_charge_shows_the_amount_that_was_typed(tmp_path):
     assert "1.00 USD" in page.text
     assert "+13175550142" in page.text
     assert "typed to approve the charge" in page.text
+
+
+# The numbers and verification screens are gone: both are properties of one
+# shop, so they live on the shop's own page. The old URLs still resolve so a
+# bookmark or an old link does not 404 at somebody.
+@pytest.mark.parametrize("path", ["/admin/numbers", "/admin/verifications"])
+async def test_the_retired_screens_send_you_to_the_shops(path: str, tmp_path) -> None:
+    async with AsyncClient(
+        transport=ASGITransport(app=app_with(settings(tmp_path))),
+        base_url="https://testserver",
+        headers={"Authorization": "Bearer " + TOKEN},
+    ) as client:
+        response = await client.get(path, follow_redirects=False)
+    assert response.status_code == 307
+    assert response.headers["location"] == "/admin/shops"

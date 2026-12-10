@@ -1,0 +1,185 @@
+"""One shop, one page: its numbers, its verification, its clients, its calls.
+
+The three standalone screens that used to hold this are gone. These tests hold
+the shop page to the same promises: it reads the real store, it says which shop
+a thing belongs to, and a failure is shown rather than swallowed.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from app.admin.setup import InMemorySetupStore
+from app.agent.intake import CallIntake
+from app.api.routes import admin_clients, admin_network
+from app.api.routes.admin_onboarding import router
+from app.core.config import Settings
+from app.owner_auth import hash_password
+from app.reporting.report import CallReport
+from app.tenants.models import Tenant
+from app.tenants.registry import InMemoryTenantRegistry
+from app.unified_sms.models import Contact, StaffRequest
+from app.unified_sms.store import InMemoryContactMemoryStore
+
+TOKEN = "operator-token"
+PASSWORD = "synthetic-test-password-only"
+
+
+class Store(InMemoryContactMemoryStore):
+    def __init__(self, contacts=(), requests=(), fail=False):
+        super().__init__()
+        self._contacts = list(contacts)
+        self._requests = list(requests)
+        self.fail = fail
+
+    async def contacts(self, tenant_id, limit=50):
+        if self.fail:
+            raise RuntimeError("database is down")
+        return [c for c in self._contacts if c.tenant_id == tenant_id][:limit]
+
+    async def requests(self, tenant_id, status=None, limit=50):
+        return [r for r in self._requests if r.tenant_id == tenant_id][:limit]
+
+
+def shop(tenant_id: str = "shop-a", number: str = "+13175587752") -> Tenant:
+    return Tenant(
+        id=tenant_id,
+        business={"name": "Northside Heating", "timezone": "America/New_York"},
+        dashboard_password_hash=hash_password(PASSWORD),
+        owner_sms={
+            "enabled": True,
+            "number": number,
+            "owner_number": "+15550001111",
+            "messaging_profile_id": f"profile-{tenant_id}",
+        },
+    )
+
+
+def build(tmp_path: Path, store=None, tenants=None) -> FastAPI:
+    app = FastAPI()
+    app.include_router(router)
+    app.include_router(admin_clients.router)
+    app.include_router(admin_network.router)
+    app.state.settings = Settings(
+        _env_file=None,
+        owner_dashboard_token=TOKEN,
+        telnyx_api_key="telnyx-key",
+        public_base_url="https://shop.example.test",
+        call_log_path=tmp_path / "calls.jsonl",
+        call_state_database_url=None,
+    )
+    app.state.tenants = InMemoryTenantRegistry(tenants or [shop()])
+    app.state.setup_store = InMemorySetupStore()
+    app.state.unified_sms_store = store
+    return app
+
+
+async def page(app, path="/admin/shops/shop-a"):
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="https://testserver",
+        headers={"Authorization": "Bearer " + TOKEN},
+    ) as client:
+        return await client.get(path)
+
+
+def contact(phone="+13175550142", name="Dana", address="18 Elm St") -> Contact:
+    facts = {}
+    if name:
+        facts["name"] = name
+    if address:
+        facts["service_address"] = address
+    return Contact(
+        tenant_id="shop-a", phone=phone, facts=facts,
+        updated_at=datetime(2026, 12, 10, 9, 30, tzinfo=UTC),
+    )
+
+
+def request_row(ref="REQ1", tenant_id="shop-a") -> StaffRequest:
+    return StaffRequest(
+        request_id="req-12345678", ref=ref, tenant_id=tenant_id, phone="+13175550142",
+        description="Furnace blowing cold air", status="confirmed", urgency="urgent",
+    )
+
+
+def call(tenant_id="shop-a", caller="Jordan", seconds=42.0) -> CallReport:
+    intake = CallIntake(caller_name=caller, urgency="urgent", issue_summary="AC not cooling")
+    return CallReport(
+        call_id=f"call-{tenant_id}-{caller}",
+        channel="phone",
+        tenant_id=tenant_id,
+        business_name="Northside Heating",
+        caller_number="+15551234567",
+        called_number="+13175587752",
+        end_reason="remote",
+        billed_seconds=seconds,
+        ended_at=datetime(2026, 12, 10, 15, 30, tzinfo=UTC),
+        intake=intake,
+        missing_for_booking=intake.missing_for_booking(),
+        appointment_calendar_ref=None,
+    )
+
+
+def write_calls(path: Path, *reports: CallReport) -> None:
+    path.write_text("".join(r.model_dump_json() + "\n" for r in reports), encoding="utf-8")
+
+
+async def test_the_shop_page_carries_its_clients_and_requests(tmp_path) -> None:
+    store = Store([contact(), contact("+13175550999", name=None, address=None)], [request_row()])
+    body = (await page(build(tmp_path, store))).text
+    assert "Dana" in body and "+13175550142" in body and "18 Elm St" in body
+    assert "not given" in body  # the unnamed number, honestly unnamed
+    assert "REQ1" in body and "Furnace blowing cold air" in body
+
+
+async def test_the_shop_page_carries_its_own_calls_and_links_the_change_log(tmp_path) -> None:
+    app = build(tmp_path, Store())
+    write_calls(app.state.settings.call_log_path, call(), call(tenant_id="client", caller="Casey"))
+    body = (await page(app)).text
+    assert "Jordan" in body
+    assert "Casey" not in body  # another shop's call is not this shop's business
+    assert 'href="/admin/changelog?tenant_id=shop-a"' in body
+    assert 'href="/admin/calls"' in body
+
+
+async def test_a_broken_store_is_shown_not_swallowed(tmp_path) -> None:
+    body = (await page(build(tmp_path, Store(fail=True)))).text
+    assert "did not answer just now" in body
+    assert "Nothing below was changed" in body
+
+
+async def test_no_store_says_so_instead_of_showing_an_empty_list(tmp_path) -> None:
+    body = (await page(build(tmp_path, None))).text
+    assert "Contact memory is not configured" in body
+
+
+async def test_the_shop_page_still_works_with_no_clients_and_no_calls(tmp_path) -> None:
+    body = (await page(build(tmp_path, Store()))).text
+    assert "Nobody has texted this shop yet" in body
+    assert "No requests recorded" in body
+    assert "No calls recorded" in body
+
+
+async def test_one_shop_cannot_see_another_shops_clients(tmp_path) -> None:
+    store = Store([contact()], [request_row()])
+    app = build(tmp_path, store, tenants=[shop("shop-a"), shop("shop-b", number="+13175587753")])
+    body = (await page(app, "/admin/shops/shop-b")).text
+    assert "+13175550142" not in body
+    assert "REQ1" not in body
+
+
+@pytest.mark.parametrize("path", ["/admin/numbers", "/admin/verifications"])
+async def test_the_retired_network_screens_redirect(tmp_path, path: str) -> None:
+    async with AsyncClient(
+        transport=ASGITransport(app=build(tmp_path, Store())),
+        base_url="https://testserver",
+        headers={"Authorization": "Bearer " + TOKEN},
+    ) as client:
+        response = await client.get(path, follow_redirects=False)
+    assert response.status_code == 307
+    assert response.headers["location"] == "/admin/shops"
