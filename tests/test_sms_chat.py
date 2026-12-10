@@ -14,7 +14,7 @@ from app.api.routes.admin_context import _csrf
 from app.api.routes.admin_context import router as admin_context_router
 from app.core.config import Settings
 from app.sms_chat.agent import FALLBACK_REPLY, SmsChatAgent, extract_facts
-from app.sms_chat.context import build_chat_context
+from app.sms_chat.context import build_chat_context, shop_fields
 from app.sms_chat.memory_admin import (
     ConflictFailure,
     InMemoryMemoryAdminStore,
@@ -500,6 +500,79 @@ def test_valid_post_saves_and_redirects():
     assert memory.fields["hours"] == "Mon-Sat 8-6"
     log = asyncio.run(service.changelog(tenant.id))
     assert log[0].note == "corrected" and log[0].new_value == "Mon-Sat 8-6"
+
+
+def test_context_form_lists_every_placeholder_with_the_profile_default():
+    client, _service, _store, tenant = make_client()
+    body = client.get("/admin/context").text
+    assert "the context the assistant speaks" in body
+    for label in (
+        "Business name",
+        "Service area",
+        "Hours",
+        "Timezone",
+        "Services offered",
+        "Greeting",
+        "Extra instructions",
+    ):
+        assert label in body
+    assert tenant.business.name in body
+    assert str(tenant.business.timezone) in body
+    assert "from the shop profile" in body
+    assert 'value="reset"' not in body
+
+
+def test_saving_a_placeholder_overrides_the_profile_and_reaches_the_model():
+    client, service, _store, tenant = make_client()
+    saved = post(
+        client,
+        "/admin/context/shop",
+        {
+            "tenant_id": tenant.id,
+            "field": "greeting",
+            "value": "Hi, ServiceRing here, how can we help?",
+            "action": "set",
+            "csrf": _csrf(TOKEN),
+            "version": "0",
+            "note": "shorter greeting",
+        },
+    )
+    assert saved.status_code == 303
+    memory = asyncio.run(service.shop_memory(tenant.id))
+    assert memory.fields["greeting"] == "Hi, ServiceRing here, how can we help?"
+    fields = shop_fields(tenant, memory.fields)
+    assert fields["greeting"] == "Hi, ServiceRing here, how can we help?"
+    assert fields["name"] == tenant.business.name
+    body = client.get("/admin/context").text
+    assert "set here" in body and "Reset to default" in body
+    entry = asyncio.run(service.changelog(tenant.id))[0]
+    assert entry.field == "greeting" and entry.note == "shorter greeting"
+    assert entry.old_value == "" and entry.new_value.startswith("Hi, ServiceRing here")
+
+
+def test_reset_removes_the_override_without_typing_delete_and_is_logged():
+    client, service, _store, tenant = make_client()
+    asyncio.run(service.edit_shop(tenant.id, "instructions", "Always mention the service fee."))
+    memory = asyncio.run(service.shop_memory(tenant.id))
+    reset = post(
+        client,
+        "/admin/context/shop",
+        {
+            "tenant_id": tenant.id,
+            "field": "instructions",
+            "action": "reset",
+            "csrf": _csrf(TOKEN),
+            "version": str(memory.version),
+            "note": "back to profile",
+        },
+    )
+    assert reset.status_code == 303
+    assert "err=" not in reset.headers["location"]
+    assert asyncio.run(service.shop_memory(tenant.id)).fields == {}
+    assert "instructions" not in shop_fields(tenant, {})
+    log = asyncio.run(service.changelog(tenant.id))
+    assert [item.action for item in log[:2]] == ["delete", "set"]
+    assert log[0].old_value == "Always mention the service fee." and log[0].new_value == ""
 
 
 def test_stale_version_is_refused_with_a_message():

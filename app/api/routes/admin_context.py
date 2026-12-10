@@ -220,7 +220,71 @@ code { white-space:nowrap; }
 """
 
 
-def _shop_section(memory: Any, csrf: str, tenant_id: str) -> str:
+CONTEXT_FIELDS = (
+    ("Business name", "name"),
+    ("Service area", "service_area"),
+    ("Hours", "hours"),
+    ("Timezone", "timezone"),
+    ("Services offered", "services"),
+    ("Greeting", "greeting"),
+    ("Extra instructions", "instructions"),
+)
+
+
+def _context_defaults(tenant: Any) -> dict[str, str]:
+    """What the assistant would say for each field with no admin override."""
+    business = tenant.business
+    return {
+        "name": business.name,
+        "service_area": business.service_area,
+        "hours": business.hours,
+        "timezone": str(business.timezone),
+        "services": ", ".join(business.services),
+        "greeting": tenant.greeting or "",
+        "instructions": tenant.instructions or business.custom_script,
+    }
+
+
+def _context_form(memory: Any, csrf: str, tenant: Any) -> str:
+    """The labelled form: one row per placeholder the assistant fills."""
+    defaults = _context_defaults(tenant)
+    rows = []
+    for label, key in CONTEXT_FIELDS:
+        override = memory.fields.get(key, "")
+        shown = override or defaults.get(key, "")
+        source = "set here" if override else "from the shop profile"
+        reset = (
+            '<button name="action" value="reset" type="submit">Reset to default</button>'
+            if override
+            else ""
+        )
+        rows.append(
+            f"""<tr><td><label for="ctx-{_e(key)}">{_e(label)}</label>
+<span class="muted">{_e(source)}</span></td><td>
+<form method="post" action="/admin/context/shop" class="row">
+<input type="hidden" name="csrf" value="{_e(csrf)}">
+<input type="hidden" name="tenant_id" value="{_e(tenant.id)}">
+<input type="hidden" name="version" value="{_e(memory.version)}">
+<input type="hidden" name="field" value="{_e(key)}">
+<input class="grow" id="ctx-{_e(key)}" type="text" name="value" value="{_e(shown)}" maxlength="500">
+<input type="text" name="note" placeholder="reason" maxlength="200">
+<button name="action" value="set" type="submit">Save</button>{reset}
+</form></td></tr>"""
+        )
+    return f"""
+<h2>Shop memory: the context the assistant speaks
+<span class="muted">version {_e(memory.version)}</span></h2>
+<div class="card">
+<table><tr><th>Field</th><th>Value</th></tr>{"".join(rows)}</table>
+<p class="muted">A value saved here overrides the shop profile for the AI on the next call or
+text, with no redeploy. Reset to default removes the override and the profile value applies
+again. Every save and reset is logged below with its time and old and new value.</p>
+</div>"""
+
+
+def _shop_section(memory: Any, csrf: str, tenant: Any) -> str:
+    form = _context_form(memory, csrf, tenant)
+    tenant_id = tenant.id
     rows = []
     for field in sorted(memory.fields):
         value = memory.fields[field]
@@ -240,8 +304,8 @@ def _shop_section(memory: Any, csrf: str, tenant_id: str) -> str:
         )
     if not rows:
         rows.append('<tr><td colspan="2" class="muted">No shop fields set yet.</td></tr>')
-    return f"""
-<h2>Shop memory <span class="muted">version {_e(memory.version)}</span></h2>
+    return form + f"""
+<h2>Shop memory: other fields <span class="muted">version {_e(memory.version)}</span></h2>
 <div class="card">
 <table><tr><th>Field</th><th>Value</th></tr>{"".join(rows)}</table>
 <form method="post" action="/admin/context/shop" class="row" style="margin-top:.6rem">
@@ -569,7 +633,7 @@ def _page(
 </form>
 {banner}
 <p class="muted">Shop <code>{_e(tenant.id)}</code> &middot; checked {_e(datetime.now(UTC))}</p>
-{_shop_section(memory, csrf, tenant.id)}
+{_shop_section(memory, csrf, tenant)}
 {_contact_section(tenant, contacts, threads, csrf)}
 {_consent_section(tenant, consent, csrf)}
 {_job_section(tenant, requests, csrf)}
@@ -710,6 +774,11 @@ async def admin_context_shop(request: Request) -> RedirectResponse:
         field = form.get("field", "")
         version = form.get("version", "")
         expected = int(version) if version.isdigit() else None
+        if form.get("action") == "reset":
+            await service.delete_shop(
+                tenant.id, field, expected_version=expected, actor=actor, note=note
+            )
+            return f"Reset shop field {field} to the shop default."
         if form.get("action") == "delete":
             _require_confirm(form)
             await service.delete_shop(
