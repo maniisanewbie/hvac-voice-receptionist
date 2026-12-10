@@ -35,11 +35,28 @@ COMPLAINT_WORDS = (
 )
 
 
+# Letters NFKD leaves alone. Without this they vanish from an owner text.
+_LETTER_FOLD = str.maketrans(
+    {
+        "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE",
+        "ß": "ss", "đ": "d", "Đ": "D", "ł": "l", "Ł": "L", "þ": "th",
+        "Þ": "Th", "ð": "d", "Ð": "D", "ħ": "h", "Ħ": "H",
+    }
+)
+
+
 def sms_text(value: str | None, limit: int, *, missing: str = "not given") -> str:
     if limit < 4:
         raise ValueError("SMS field limit must be at least four characters")
     value = value or missing
-    normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+    # Fold accents to their letters rather than dropping them: a shop called
+    # "Müller & Søn" must not arrive as "Muller Sn". NFKD plus dropping the
+    # combining marks keeps ø and æ, which have no decomposition, so the table
+    # below covers the letters NFKD cannot reach.
+    decomposed = unicodedata.normalize("NFKD", value)
+    without_marks = "".join(c for c in decomposed if not unicodedata.combining(c))
+    normalized = without_marks.translate(_LETTER_FOLD)
+    normalized = normalized.replace("&", " and ")
     normalized = " ".join(re.sub(r"[^a-zA-Z0-9 .,:+()/?!-]", " ", normalized).split())
     if not normalized:
         normalized = "see full report"

@@ -27,6 +27,7 @@ from app.core.sms_switch import (
 from app.reporting.email import deliverable_recipients
 from app.reporting.emergency import notify_emergency
 from app.reporting.sms import _send_owner_sms, send_owner_sms
+from app.reporting.sms_text import sms_text
 from app.sms_chat.send import send_chat_sms
 from app.tenants.models import Tenant
 from app.unified_sms import customer_texts
@@ -471,3 +472,10 @@ def test_a_normal_owner_address_still_passes_with_texting_on():
     assert deliverable_recipients(
         ["2025503595@student.annauniv.edu"], settings(sms_outbound_enabled=True)
     ) == ["2025503595@student.annauniv.edu"]
+
+
+def test_an_accented_shop_name_survives_the_fold():
+    """The shop's own name, in front of its owner, must not lose letters."""
+    assert sms_text("Müller & Søn Varme", 60) == "Muller and Son Varme"
+    assert sms_text("River City Heating & Air", 60) == "River City Heating and Air"
+    assert sms_text("Ærø Varme", 60) == "AEro Varme"

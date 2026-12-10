@@ -197,7 +197,11 @@ async def _owned_numbers_html(request: Request, tenant: Tenant) -> str:
                         and str(item.get("phone_number")) == configured
                         for item in vraw
                     )
-            _OWNED_CACHE[tenant.id] = (time.monotonic(), rows, owned_verdict or "")
+            _OWNED_CACHE[tenant.id] = (
+                time.monotonic(),
+                rows,
+                "" if owned_verdict is None else owned_verdict,
+            )
     except HTTPException:
         return (
             '<p class="muted">No carrier key on this deployment, so the numbers Telnyx '
