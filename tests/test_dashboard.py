@@ -157,7 +157,7 @@ def test_dashboard_lists_pending_requests(tmp_path: Path) -> None:
         response = client.get("/owner", headers=AUTH_COOKIE)
     assert response.status_code == 200
     body = response.text
-    assert "Pending appointment requests (1)" in body
+    assert "Waiting for you to confirm (1)" in body
     assert "Jordan" in body
     assert "AC not cooling" in body
     assert "tomorrow morning" in body
@@ -186,8 +186,8 @@ def test_dashboard_scopes_records_by_tenant(tmp_path: Path) -> None:
     alpha_section, beta_section = body[alpha:beta], body[beta:]
     assert "+15550000001" in alpha_section and "+15550000002" not in alpha_section
     assert "+15550000002" in beta_section and "+15550000001" not in beta_section
-    assert "Pending appointment requests (0)" in alpha_section
-    assert "Pending appointment requests (1)" in beta_section
+    assert "Waiting for you to confirm (0)" in alpha_section
+    assert "Waiting for you to confirm (1)" in beta_section
     assert "tomorrow morning" in beta_section
 
 

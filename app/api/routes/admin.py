@@ -140,13 +140,13 @@ def _render_numbers(tenants: list[Tenant], calls: list[CallReport]) -> str:
         persona = "custom" if tenant.instructions else "default"
         rows.append(
             "<tr>"
-            f"<td>{_e(tenant.id)}</td>"
-            f"<td>{_e(tenant.business.name)}</td>"
-            f"<td>{_e(numbers)}</td>"
-            f"<td>{_e(sms_state)}</td>"
-            f"<td>{_e(tenant.voice or 'default')}</td>"
-            f"<td>{_e(persona)}</td>"
-            f"<td>{_e(_trial_cell(tenant, calls, now))}</td>"
+            f'<td data-label="Shop">{_e(tenant.id)}</td>'
+            f'<td data-label="Name">{_e(tenant.business.name)}</td>'
+            f'<td data-label="Numbers">{_e(numbers)}</td>'
+            f'<td data-label="Owner texts">{_e(sms_state)}</td>'
+            f'<td data-label="Voice">{_e(tenant.voice or "default")}</td>'
+            f'<td data-label="Instructions">{_e(persona)}</td>'
+            f'<td data-label="Trial">{_e(_trial_cell(tenant, calls, now))}</td>'
             "</tr>"
         )
     return (

@@ -165,7 +165,10 @@ def _render_call(call: CallReport) -> str:
 
 
 def _render_tenant_sections(
-    calls: list[CallReport], pending: list[PendingAppointmentRequest]
+    calls: list[CallReport],
+    pending: list[PendingAppointmentRequest],
+    *,
+    scoped: bool = False,
 ) -> str:
     call_groups = _by_tenant(calls)
     pending_groups = _by_tenant(pending)
@@ -186,11 +189,12 @@ def _render_tenant_sections(
         pending_block = (
             _render_pending(tenant_pending)
             if tenant_pending
-            else "<p class='empty'>No pending appointment requests.</p>"
+            else "<p class='empty'>Nothing is waiting for you.</p>"
         )
+        heading = "" if scoped else f"<h3>Tenant: {_e(tenant_id)}</h3>"
         sections.append(
-            f"<h3>Tenant: {_e(tenant_id)}</h3>"
-            f"<h4>Pending appointment requests ({len(tenant_pending)})</h4>{pending_block}"
+            f"{heading}"
+            f"<h4>Waiting for you to confirm ({len(tenant_pending)})</h4>{pending_block}"
             f"<h4>Recent calls ({len(tenant_calls)})</h4>{call_block}"
         )
     return "".join(sections)
@@ -208,23 +212,26 @@ def _render(
     active = "calls" if content_html is None else "jobs"
     title = ("Calls" if active == "calls" else "Jobs and customer texts") if client_tenant_id \
         else "Owner dashboard"
-    controls = (
+    sign_out = (
         f"<form method='post' action='/client/{_e(client_tenant_id)}/logout'>"
         "<button type='submit'>Sign out</button></form>"
         if client_tenant_id
         else ""
     )
     skipped_note = f"<p class='muted'>{skipped} corrupt record(s) skipped.</p>" if skipped else ""
+    section = (
+        _render_tenant_sections(calls, pending, scoped=client_tenant_id is not None)
+        if content_html is None
+        else content_html
+    )
     body = f"""<h1>{title}</h1>
 <p class="muted">Every call this shop took, newest first. Recordings stay private: the
 shop's own alert text carries the link when a call needs a person.</p>
-{controls}
 {skipped_note}
-{_render_tenant_sections(calls, pending) if content_html is None else content_html}"""
+{section}
+{sign_out}"""
     if client_tenant_id:
-        return client_shell(
-            title, body, tenant_id=client_tenant_id, active=active
-        )
+        return client_shell(title, body, tenant_id=client_tenant_id, active=active)
     return shell(title, body, brand="ServiceRing")
 
 
