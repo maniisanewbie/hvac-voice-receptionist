@@ -100,6 +100,7 @@ JOB_RESULTS = {
     "already_closed": "That job was already closed. Nothing changed.",
     "no_match": "No job matched that code. Nothing changed.",
     "shop_disabled": "SMS is off for this shop; nobody was texted.",
+    "sms_off": "Texting is switched off for the whole service; nobody was texted.",
 }
 
 

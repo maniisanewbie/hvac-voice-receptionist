@@ -595,6 +595,7 @@ class UnifiedSmsAgent:
             "held_quiet_hours": "Text held until 8am.",
             "reply_switch_off": "Customer texts off, not sent.",
             "held_daily_cap": "Daily cap hit, not sent.",
+            "sms_off": "Texting is switched off, not sent.",
             "opted_out": "They opted out, no text.",
         }.get(outcome)
         if note:

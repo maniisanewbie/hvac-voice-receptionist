@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from app.core.config import Settings
 from app.tenants.models import Tenant
@@ -38,6 +39,7 @@ def config(**values):
     result = dict(
         _env_file=None,
         unified_sms_enabled=True,
+        sms_outbound_enabled=True,
         unified_sms_allow_mock=True,
         unified_sms_allow_ephemeral=True,
         unified_sms_auto_reply=True,
@@ -54,9 +56,12 @@ def make_agent(**settings_values):
     return store, UnifiedSmsAgent(settings, store), settings
 
 
-# Midday in the shop's timezone, so the quiet-hours gate is not what is under
-# test in the ordinary cases.
-DAYTIME = datetime.now(UTC) + timedelta(hours=12)
+# Noon in the shop's timezone, so the quiet-hours gate is never what a test
+# trips over, whatever hour the suite happens to run at.
+SHOP_TZ = ZoneInfo("America/New_York")
+DAYTIME = (
+    datetime.now(SHOP_TZ).replace(hour=12, minute=0, second=0, microsecond=0).astimezone(UTC)
+)
 
 
 async def sms(agent, tenant, source, text, *, at=None):

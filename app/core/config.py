@@ -144,6 +144,9 @@ class Settings(BaseSettings):
     business_emergency_alerts: EmergencyRouting = Field(default_factory=EmergencyRouting)
     business_dashboard_password_hash: SecretStr | None = None
     business_owner_sms: OwnerSmsRoute = Field(default_factory=OwnerSmsRoute)
+    # One switch for every outbound text. Off unless the deployment says
+    # otherwise, and anything that is not a clear yes reads as off.
+    sms_outbound_enabled: bool = False
     owner_sms_enabled: bool = False
     owner_sms_dry_run: bool = True
     # Owner alerts can also go by email. Off until a shop is given an address, and
@@ -281,6 +284,20 @@ class Settings(BaseSettings):
     @classmethod
     def _valid_timezone(cls, value: str) -> str:
         return validate_timezone(value)
+
+    @field_validator("sms_outbound_enabled", mode="before")
+    @classmethod
+    def _sms_switch_fails_closed(cls, value: object) -> object:
+        """Only a clear yes switches texting on; anything else leaves it off.
+
+        A plain bool field would raise on a value like "yes please", which
+        stops the app from starting over a typo. This reads it as no instead.
+        """
+        from app.core.sms_switch import parse_switch
+
+        if isinstance(value, bool):
+            return value
+        return parse_switch(value)
 
 
 def get_settings() -> Settings:

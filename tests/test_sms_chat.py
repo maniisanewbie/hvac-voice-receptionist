@@ -55,6 +55,7 @@ def settings(**values) -> Settings:
     base = dict(
         _env_file=None,
         unified_sms_enabled=True,
+        sms_outbound_enabled=True,
         unified_sms_allow_mock=True,
         unified_sms_allow_ephemeral=True,
         unified_sms_auto_reply=False,

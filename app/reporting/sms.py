@@ -8,6 +8,7 @@ from weakref import WeakValueDictionary
 
 from httpx import AsyncClient
 
+from app.core.sms_switch import sms_sending_allowed
 from app.owner_sms_store import OwnerSmsStore, binding_for
 from app.reporting.email import alert_email, send_owner_email
 from app.reporting.recordings import get_index, index_for
@@ -38,6 +39,8 @@ def introduction(tenant):
 
 async def send_owner_sms(settings, tenant, key, text):
     """First attempted text introduces the contact, without choosing its saved name."""
+    if not sms_sending_allowed(settings):
+        return "disabled"
     if (
         not settings.owner_sms_enabled
         or settings.owner_sms_dry_run
@@ -66,6 +69,8 @@ async def send_owner_sms(settings, tenant, key, text):
 
 
 async def _send_owner_sms(settings, tenant, key, text):
+    if not sms_sending_allowed(settings):
+        return "disabled"
     route = tenant.owner_sms
     if not settings.owner_sms_enabled or not tenant.enabled or not route.enabled:
         return "disabled"

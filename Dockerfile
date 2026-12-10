@@ -6,6 +6,9 @@ FROM python:3.12-slim
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
+# Texting is off in the image unless the deployment switches it on, so a
+# missing or mistyped variable can never let a real message out.
+ENV SMS_OUTBOUND_ENABLED=false
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PROJECT_ENVIRONMENT=/app/.venv \

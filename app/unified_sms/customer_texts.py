@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 from httpx import AsyncClient
 
+from app.core.sms_switch import sms_sending_allowed
 from app.reporting.sms_text import sms_text
 from app.tenants.models import Tenant
 from app.unified_sms.models import Contact, StaffRequest
@@ -238,6 +239,8 @@ async def send_sms(
     """Post one SMS through the shop's own credentials. No gate logic here."""
     from app.unified_sms.store import InMemoryContactMemoryStore
 
+    if not sms_sending_allowed(settings):
+        return "disabled", None
     route = tenant.owner_sms
     if not settings.unified_sms_enabled or not tenant.enabled or not route.enabled:
         return "disabled", None
@@ -303,7 +306,9 @@ async def notify(
 ) -> str:
     """Send one status text to a customer, or record why it did not go."""
     reason = ""
-    if not settings.unified_sms_enabled or not tenant.enabled or not tenant.owner_sms.enabled:
+    if not sms_sending_allowed(settings):
+        reason = "sms_off"
+    elif not settings.unified_sms_enabled or not tenant.enabled or not tenant.owner_sms.enabled:
         reason = "shop_disabled"
     elif contact is not None and contact.opted_out:
         reason = "opted_out"

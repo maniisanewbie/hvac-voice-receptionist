@@ -11,6 +11,7 @@ ChangeScope = Literal["shop", "contact", "job", "thread", "settings"]
 ChangeAction = Literal["set", "delete"]
 ChatStatus = Literal[
     "replied",
+    "disabled",
     "dry_run",
     "held_configuration",
     "opted_out",

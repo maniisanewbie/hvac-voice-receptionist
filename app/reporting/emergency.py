@@ -16,6 +16,7 @@ from httpx import AsyncClient
 
 from app.agent.state import PostgresCallStateStore, state_key
 from app.core.phone import normalize_e164
+from app.core.sms_switch import sms_sending_allowed
 
 logger = logging.getLogger(__name__)
 SMS_URL = "https://api.telnyx.com/v2/messages"
@@ -76,6 +77,11 @@ def message_body(deps) -> str:
 async def notify_emergency(deps) -> str:
     settings = deps.settings
     routing = deps.emergency_routing
+    if not sms_sending_allowed(settings):
+        # The master switch is off: nobody is texted, and the report says so
+        # rather than looking as if the alert simply never fired.
+        deps.intake.emergency_alert_status = "disabled"
+        return "disabled"
     if not settings.emergency_sms_enabled or not routing.enabled:
         deps.intake.emergency_alert_status = "disabled"
         return "disabled"

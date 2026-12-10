@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from app.core.sms_switch import sms_sending_allowed
 from app.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,8 @@ async def send_chat_sms(
     With a shared texting number configured every shop sends from that number
     and profile; without one, the shop's own numbers are used as before.
     """
+    if not sms_sending_allowed(settings):
+        return "disabled", ""
     api_key = getattr(settings, "unified_sms_api_key", None) or getattr(
         settings, "owner_sms_api_key", None
     )

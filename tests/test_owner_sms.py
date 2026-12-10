@@ -52,6 +52,7 @@ def config(dsn=None, **values):
         _env_file=None,
         call_state_database_url=dsn,
         owner_sms_enabled=True,
+        sms_outbound_enabled=True,
         owner_sms_dry_run=False,
         owner_sms_api_key="synthetic-sms-key",
     )

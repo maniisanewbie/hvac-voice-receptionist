@@ -23,6 +23,7 @@ def deps_for(dsn=None, **settings):
         realtime_voice_api_key="synthetic",
         call_log_path=None,
         call_state_database_url=dsn,
+        sms_outbound_enabled=True,
         emergency_sms_enabled=True,
         emergency_sms_dry_run=False,
         emergency_sms_api_key="synthetic-messaging-key",
