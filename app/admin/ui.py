@@ -84,6 +84,7 @@ ul.list { list-style:none; padding:0; margin:0; }
   th { display:none; }
   td { border:0; padding:.15rem 0; }
   td[data-label]::before { content:attr(data-label) ": "; color:var(--dim); }
+  td.item { display:none; }
   .row { display:block; }
   .row > * { width:100%; margin:.3rem 0; }
   button { width:100%; }
@@ -94,9 +95,12 @@ ul.list { list-style:none; padding:0; margin:0; }
 ADMIN_TABS: tuple[tuple[str, str, str], ...] = (
     ("shops", "Shops", "/admin/shops"),
     ("clients", "Clients", "/admin/clients"),
+    ("numbers", "Numbers", "/admin/numbers"),
+    ("verifications", "Verifications", "/admin/verifications"),
+    ("money", "Money", "/admin/money"),
     ("inbox", "Texts with no shop", "/admin/inbox"),
     ("memory", "Memory", "/admin/context"),
-    ("log", "Change log", "/admin/context/log"),
+    ("log", "Change log", "/admin/changelog"),
     ("health", "Health and usage", "/admin"),
 )
 

@@ -17,6 +17,8 @@ from app.api.routes.admin_clients import router as admin_clients_router
 from app.api.routes.admin_context import SECURITY_HEADERS
 from app.api.routes.admin_context import router as admin_context_router
 from app.api.routes.admin_inbox import router as admin_inbox_router
+from app.api.routes.admin_money import router as admin_money_router
+from app.api.routes.admin_network import router as admin_network_router
 from app.api.routes.admin_onboarding import router as admin_onboarding_router
 from app.api.routes.admin_shops import router as admin_shops_router
 from app.api.routes.clients import router as clients_router
@@ -457,6 +459,8 @@ def create_app() -> FastAPI:
     # switched off, so it is safe to mount everywhere.
     app.include_router(recording_router)
     app.include_router(admin_clients_router)
+    app.include_router(admin_network_router)
+    app.include_router(admin_money_router)
     app.include_router(admin_inbox_router)
 
     @app.middleware("http")

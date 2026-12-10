@@ -27,6 +27,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.admin.ui import admin_shell
+from app.admin.ui import banner as ui_banner
 from app.api.origin import request_hosts, same_origin
 from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated
 from app.requests_feed import feed
@@ -675,6 +676,73 @@ async def admin_context_page(request: Request) -> HTMLResponse:
         error=request.query_params.get("err", ""),
     )
     return HTMLResponse(html, headers=dict(SECURITY_HEADERS))
+
+
+@router.get("/admin/changelog", include_in_schema=False)
+async def changelog_page(
+    request: Request, tenant_id: str = "", actor: str = ""
+) -> HTMLResponse:
+    """The audit trail as a page: newest first, filtered by shop and by who changed it."""
+    _session(request)
+    if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
+        raise HTTPException(status_code=429)
+    service = await _service(request)
+    tenants = await _tenants(request)
+    chosen = next((item for item in tenants if item.id == tenant_id), None)
+    ids = [chosen.id] if chosen is not None else [item.id for item in tenants]
+    records: list[Any] = []
+    problem = ""
+    for tenant_key in ids:
+        try:
+            records.extend(await service.changelog(tenant_key, limit=_LOG_LIMIT))
+        except Exception as exc:
+            logger.warning("Change log unavailable (%s)", type(exc).__name__)
+            problem = "The change log did not answer just now. Nothing was changed."
+    wanted = actor.strip().lower()
+    if wanted:
+        records = [item for item in records if wanted in str(item.actor).lower()]
+    records.sort(key=lambda item: item.created_at, reverse=True)
+    options = '<option value="">Every shop</option>' + "".join(
+        f'<option value="{_e(item.id)}"{" selected" if chosen and item.id == chosen.id else ""}>'
+        f"{_e(item.business.name)}</option>"
+        for item in tenants
+    )
+    actors = sorted({str(item.actor) for item in records if item.actor})
+    rows = "".join(
+        f"""<tr>
+<td data-label="When">{_e(item.created_at.strftime("%d %b, %I:%M %p UTC"))}</td>
+<td data-label="Shop"><code>{_e(item.tenant_id)}</code> {_e(item.scope)}</td>
+<td data-label="Subject">{_e(item.subject)}</td>
+<td data-label="Field"><code>{_e(item.field)}</code> {_e(item.action)}</td>
+<td data-label="Change">{_e(item.old_value)} &rarr; {_e(item.new_value)}</td>
+<td data-label="By">{_e(item.actor)}</td>
+<td data-label="Reason">{_e(item.note)}</td>
+</tr>"""
+        for item in records
+    ) or ('<tr><td colspan="7" class="muted">Nothing has been changed yet.</td></tr>')
+    problem_banner = ui_banner(
+        problem, kind="err", next_step="Try again in a minute; the log is append-only."
+    )
+    summary = f"{len(records)} change(s)"
+    if actors:
+        summary += f", actors: {_e(', '.join(actors))}"
+    body = f"""<h1>Change log</h1>
+<p class="muted">Every change the admin made, newest first, with who made it and what it
+replaced. Reads are not logged; writes are.</p>
+<form method="get" action="/admin/changelog" class="row">
+<label for="tenant_id">Shop</label>
+<select id="tenant_id" name="tenant_id">{options}</select>
+<label for="actor">Who</label>
+<input id="actor" type="text" name="actor" maxlength="40" value="{_e(actor)}"
+ placeholder="anyone">
+<button type="submit">Show</button></form>
+{problem_banner}
+<p class="muted">{summary}</p>
+<div class="card"><table><thead><tr><th>When</th><th>Shop</th><th>Subject</th><th>Field</th>
+<th>Change</th><th>By</th><th>Reason</th></tr></thead><tbody>{rows}</tbody></table></div>"""
+    return HTMLResponse(
+        admin_shell("Change log", body, active="log"), headers=dict(SECURITY_HEADERS)
+    )
 
 
 @router.get("/admin/context/log", include_in_schema=False)
