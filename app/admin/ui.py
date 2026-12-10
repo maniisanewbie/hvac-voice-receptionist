@@ -6,7 +6,8 @@ differ in their content, not in their chrome, and every screen links to the
 others so nothing is a dead end.
 
 Phone first: the layout is one column at 390px, buttons go full width, tables
-turn into stacked label/value rows, and the tab row scrolls sideways.
+turn into stacked label/value rows, and the tab row wraps instead of
+scrolling out of view.
 """
 
 from __future__ import annotations
@@ -29,9 +30,7 @@ a:hover, a:focus { text-decoration:underline; }
 .topbar .brand { display:flex; align-items:baseline; gap:.5rem;
   padding:.6rem 1rem .4rem; font-size:.95rem; font-weight:600; }
 .topbar .brand .shop { color:var(--dim); font-weight:400; font-size:.8rem; }
-.tabs { display:flex; gap:.25rem; overflow-x:auto; padding:0 .6rem .5rem;
-  scrollbar-width:none; }
-.tabs::-webkit-scrollbar { display:none; }
+.tabs { display:flex; flex-wrap:wrap; gap:.25rem; padding:0 .6rem .5rem; }
 .tab { flex:0 0 auto; padding:.35rem .6rem; border-radius:999px;
   border:1px solid var(--line); color:var(--dim); font-size:.85rem; white-space:nowrap; }
 .tab.on { background:#1b2430; border-color:#3a4757; color:var(--ink); }

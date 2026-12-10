@@ -92,3 +92,14 @@ def test_provider_banner_folds_the_raw_response_away() -> None:
     assert "<details>" in page and "<pre>" in page
     assert page.index("<details>") > page.index("refused this")
     assert 'class="next"' in page
+
+
+def test_the_tab_row_wraps_instead_of_scrolling_out_of_view() -> None:
+    """At phone width every tab must be visible, not cut off at the edge.
+
+    The row used to scroll sideways with the scrollbar hidden, so the last tab
+    was clipped mid-word on a 390px screen and in every screenshot of it.
+    """
+    rule = CSS.split(".tabs {", 1)[1].split("}", 1)[0]
+    assert "flex-wrap:wrap" in rule.replace(" ", "")
+    assert "overflow-x" not in rule
