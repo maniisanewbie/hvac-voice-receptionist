@@ -267,3 +267,32 @@ async def test_the_login_limiter_keys_on_the_ingress_peer_not_the_socket(tmp_pat
     }
     request = Request(scope)
     assert _client_key(request) == "198.51.100.7"
+
+
+@pytest.mark.parametrize(
+    ("status", "wording"),
+    [
+        ("disabled", "switched off"),
+        ("held_storage", "safe alert tracking is unavailable"),
+        ("failed", "rejected the owner alert"),
+        ("unknown", "outcome is unknown"),
+        ("dry_run", "Test mode"),
+    ],
+)
+def test_the_shop_calls_page_states_an_alert_that_did_not_go_out(
+    tmp_path, status, wording
+):
+    app, client, _a, _b = setup(tmp_path)
+    report = _call_report(
+        "shop-a",
+        intake=CallIntake(
+            caller_name="Jordan", urgency="emergency", emergency_alert_status=status
+        ),
+    )
+    app.state.settings.call_log_path.write_text(report.model_dump_json() + "\n")
+    login(client)
+    page = client.get("/client/shop-a")
+    assert page.status_code == 200
+    assert "Owner alert:" in page.text
+    assert wording in page.text
+    assert "not proof it was delivered" not in page.text

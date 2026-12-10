@@ -515,3 +515,46 @@ def test_recent_keeps_valid_rows_but_period_totals_reject_mixed_reports(tmp_path
     assert "at least one relevant database report could not be read" in today.text
     assert "at least one relevant database report could not be read" in money.text
     assert 'data-label="Saved call reports"' not in money.text
+
+
+def test_queue_and_today_name_an_emergency_whose_alert_never_left(tmp_path: Path) -> None:
+    """A gas call the owner was never texted about must not look handled."""
+    settings = _settings(tmp_path)
+    call = _call_report(
+        intake=CallIntake(
+            caller_name="Jordan",
+            urgency="emergency",
+            safety_hazard="gas_smell",
+            emergency_alert_status="held_configuration",
+        )
+    )
+    call = call.model_copy(update={"ended_at": datetime.now(UTC)})
+    _write_calls(settings.call_log_path, call)
+    with _client(settings) as client:
+        queue = client.get("/admin/queue", headers=AUTH_COOKIE)
+        today = client.get("/admin", headers=AUTH_COOKIE)
+        calls = client.get("/admin/calls", headers=AUTH_COOKIE)
+    assert queue.status_code == 200
+    assert "Emergency call, owner alert not confirmed sent" in queue.text
+    assert "no recipient or sending credential is configured" in queue.text
+    assert 'id="emergency_alert"' in queue.text
+    assert "Emergency call, owner alert not confirmed sent" in today.text
+    assert "held, not configured" in calls.text
+
+
+def test_an_accepted_alert_is_not_flagged_but_still_not_called_delivered(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    call = _call_report(
+        intake=CallIntake(
+            caller_name="Jordan", urgency="emergency", emergency_alert_status="accepted"
+        )
+    )
+    call = call.model_copy(update={"ended_at": datetime.now(UTC)})
+    _write_calls(settings.call_log_path, call)
+    with _client(settings) as client:
+        queue = client.get("/admin/queue", headers=AUTH_COOKIE)
+        calls = client.get("/admin/calls", headers=AUTH_COOKIE)
+    assert "owner alert not confirmed sent" not in queue.text
+    assert "accepted, not delivered" in calls.text

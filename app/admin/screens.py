@@ -23,6 +23,12 @@ from html import escape
 from typing import Any
 
 from app.admin.ui import admin_shell, banner
+from app.reporting.emergency import (
+    alert_confirmed_sent,
+    alert_outcome_text,
+    alert_short_text,
+    recorded_alert_status,
+)
 
 QUEUE_DECAY_DAYS = 7
 QUIET_SHOP_HOURS = 48
@@ -115,6 +121,20 @@ def build_queue(
                     shop,
                     when,
                     f"{hazard.replace('_', ' ')} reported, nothing to send a technician to",
+                    href,
+                )
+            )
+        alert = recorded_alert_status(intake)
+        if (getattr(intake, "urgency", "") == "emergency" or hazard) and not alert_confirmed_sent(
+            alert
+        ):
+            items.append(
+                QueueItem(
+                    "emergency_alert",
+                    "Emergency call, owner alert not confirmed sent",
+                    shop,
+                    when,
+                    alert_outcome_text(alert),
                     href,
                 )
             )
@@ -650,12 +670,23 @@ def render_calls(calls: list[Any], *, source: str, now: datetime, focus: str = "
         highlighted = ' class="card"' if focus and call.call_id == focus else ""
         stamp = e(when.strftime("%d %b %H:%M") if when else "?")
         length = report_length(call)
+        alert = recorded_alert_status(intake)
+        is_emergency = (
+            getattr(intake, "urgency", "") == "emergency"
+            or bool(getattr(intake, "safety_hazard", ""))
+        )
+        alert_cell = (
+            alert_short_text(alert)
+            if alert not in {"not_requested", "not_recorded"} or is_emergency
+            else ""
+        )
         rows.append(
             f'<tr{highlighted}><td data-label="When">{stamp}</td>'
             f'<td data-label="Shop">{e(call.tenant_id or "no shop")}</td>'
             f'<td data-label="Caller">{e(name)}</td>'
             f'<td data-label="Address">{e(address)}</td>'
             f'<td data-label="Length">{e(length)}</td>'
+            f'<td data-label="Owner alert">{e(alert_cell)}</td>'
             f'<td data-label="Ended">{e(getattr(call, "end_reason", "") or "")}</td></tr>'
         )
     body = (
@@ -663,7 +694,9 @@ def render_calls(calls: list[Any], *, source: str, now: datetime, focus: str = "
         f"Report source: {e(source)}.</p>"
         + (
             "<table><thead><tr><th>When</th><th>Shop</th><th>Caller</th><th>Address</th>"
-            "<th>Length</th><th>Ended</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+            "<th>Length</th><th>Owner alert</th><th>Ended</th></tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table>"
             if rows
             else "<p class='muted'>No calls recorded in the current data source.</p>"
         )

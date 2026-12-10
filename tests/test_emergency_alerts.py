@@ -3,16 +3,26 @@
 import asyncio
 import os
 from dataclasses import replace
+from html import escape
 from uuid import uuid4
 
 import httpx
 import pytest
 from pydantic_ai import RunContext
 
+from app.admin.screens import build_queue
+from app.agent.intake import CallIntake
 from app.agent.tools.receptionist import flag_safety_emergency, set_urgency
+from app.api.routes.dashboard import _render_call
 from app.core.alert_routes import EmergencyRouting
 from app.core.config import Settings
-from app.reporting.emergency import EmergencyAlertStore, message_body, notify_emergency
+from app.reporting.emergency import (
+    EmergencyAlertStore,
+    alert_outcome_text,
+    message_body,
+    notify_emergency,
+)
+from tests.test_dashboard import _call_report
 from tests.test_reporting import make_deps
 
 ORIGINAL_CLIENT = httpx.AsyncClient
@@ -250,3 +260,116 @@ def test_long_emergency_reason_ends_at_a_word_boundary_with_explicit_marker():
     assert reason.startswith(prefix + " ")
     assert "... Callback " in text and " (unverified). Ref " in text
     assert len(text) <= 160
+
+
+STATUSES = [
+    "accepted",
+    "failed",
+    "unknown",
+    "sending",
+    "disabled",
+    "dry_run",
+    "held_configuration",
+    "held_storage",
+    "not_requested",
+]
+
+
+def test_every_alert_outcome_has_its_own_honest_sentence():
+    sentences = {status: alert_outcome_text(status) for status in STATUSES}
+    assert len(set(sentences.values())) == len(STATUSES)
+    # Only the accepted sentence may even mention carrier acceptance, and it
+    # must refuse to call that delivery.
+    assert "accepted" in sentences["accepted"] and "not proof" in sentences["accepted"]
+    for status, sentence in sentences.items():
+        if status != "accepted":
+            assert "not proof" not in sentence
+    assert "not sent" in sentences["failed"]
+    assert "switched off" in sentences["disabled"]
+    assert "not sent" in sentences["dry_run"]
+    assert "not sent" in sentences["held_configuration"]
+    assert "not sent" in sentences["held_storage"]
+    assert "unknown" in sentences["unknown"]
+    assert "was not recorded" in sentences["sending"]
+    assert "No owner alert was requested" in sentences["not_requested"]
+    # A status this build has never seen still refuses to guess.
+    assert "not recognised" in alert_outcome_text("a_new_status")
+
+
+@pytest.mark.parametrize("status", STATUSES)
+def test_the_calls_page_states_the_alert_outcome_for_every_status(status):
+    call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="emergency"))
+    call = call.model_copy(
+        update={"intake": call.intake.model_copy(update={"emergency_alert_status": status})}
+    )
+    html = _render_call(call)
+    # The page escapes its text, so compare against the escaped sentence.
+    assert escape(alert_outcome_text(status), quote=True) in html
+
+
+def test_an_emergency_call_with_no_alert_requested_still_says_so():
+    call = _call_report(
+        intake=CallIntake(
+            caller_name="Jordan", urgency="emergency", emergency_alert_status="not_requested"
+        )
+    )
+    assert "No owner alert was requested" in _render_call(call)
+    assert "not proof" not in _render_call(call)
+
+
+def test_an_older_report_with_no_alert_field_is_not_called_unrequested():
+    """A report saved before this field existed has no outcome to read."""
+    call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="emergency"))
+    assert "emergency_alert_status" not in call.intake.model_fields_set
+    html = _render_call(call)
+    assert "no saved owner-alert outcome" in html
+    assert "No owner alert was requested" not in html
+    items = build_queue([], [call], call.ended_at)
+    flagged = [item for item in items if item.kind == "emergency_alert"]
+    assert len(flagged) == 1 and "no saved owner-alert outcome" in flagged[0].line
+
+
+def test_a_routine_call_is_not_cluttered_with_an_alert_line():
+    call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="routine"))
+    assert "Owner alert" not in _render_call(call)
+
+
+@pytest.mark.parametrize("status", [s for s in STATUSES if s != "accepted"])
+def test_the_queue_flags_an_emergency_whose_alert_was_not_accepted(status):
+    call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="emergency"))
+    call = call.model_copy(
+        update={"intake": call.intake.model_copy(update={"emergency_alert_status": status})}
+    )
+    items = build_queue([], [call], call.ended_at)
+    flagged = [item for item in items if item.kind == "emergency_alert"]
+    assert len(flagged) == 1
+    assert flagged[0].line == alert_outcome_text(status)
+    assert flagged[0].href.endswith(call.call_id)
+
+
+def test_the_queue_does_not_flag_an_emergency_the_carrier_accepted():
+    call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="emergency"))
+    call = call.model_copy(
+        update={"intake": call.intake.model_copy(update={"emergency_alert_status": "accepted"})}
+    )
+    items = build_queue([], [call], call.ended_at)
+    assert [item for item in items if item.kind == "emergency_alert"] == []
+
+
+def test_the_queue_flags_a_hazard_call_whose_alert_never_left():
+    call = _call_report(
+        intake=CallIntake(
+            caller_name="Jordan", urgency="routine", safety_hazard="gas_smell",
+            emergency_alert_status="held_configuration",
+        )
+    )
+    items = build_queue([], [call], call.ended_at)
+    flagged = [item for item in items if item.kind == "emergency_alert"]
+    assert len(flagged) == 1
+    assert "not sent" in flagged[0].line
+
+
+def test_a_routine_call_with_no_alert_is_not_in_the_queue():
+    call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="routine"))
+    items = build_queue([], [call], call.ended_at)
+    assert [item for item in items if item.kind == "emergency_alert"] == []

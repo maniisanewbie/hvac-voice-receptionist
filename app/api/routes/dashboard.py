@@ -28,6 +28,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.admin.ui import client_shell, shell
 from app.core.config import Settings, get_settings
+from app.reporting.emergency import alert_outcome_text, recorded_alert_status
 from app.reporting.report import CallReport
 from app.scheduling.calendar import PendingAppointmentRequest
 
@@ -150,11 +151,11 @@ def _render_call(call: CallReport) -> str:
             f"{name}: {value}" for name, value in sorted(call.delivery_status.items())
         )
         answers += f'<div class="muted">Owner alert: {_e(channels)}</div>'
-    if intake.emergency_alert_status == "accepted":
-        answers += (
-            '<div class="muted">The owner was alerted: Telnyx accepted the message. That is '
-            "not proof it was delivered.</div>"
-        )
+    alert = recorded_alert_status(intake)
+    if alert not in {"not_requested", "not_recorded"} or (
+        intake.urgency == "emergency" or intake.safety_hazard
+    ):
+        answers += f'<div class="muted">Owner alert: {_e(alert_outcome_text(alert))}</div>'
     summary = call.summary or ""
     summary_html = f"<div class='muted'>{_e(summary)}</div>" if summary else ""
     return (

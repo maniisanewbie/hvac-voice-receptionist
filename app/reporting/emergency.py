@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from typing import Any
 
 from httpx import AsyncClient
 
@@ -58,6 +59,80 @@ class EmergencyAlertStore(PostgresCallStateStore):
                 "WHERE tenant=%s AND call_id=%s",
                 (status, provider_id, tenant, call_id),
             )
+
+
+def alert_outcome_text(status: str) -> str:
+    """What is known about the owner alert, in words that claim no delivery.
+
+    Every recorded status gets its own sentence: an alert that was switched off,
+    held for configuration or storage, rejected, still in flight or never
+    requested must not read like one that went out.
+    """
+    return {
+        "accepted": (
+            "The carrier accepted the owner alert. That is not proof it was delivered."
+        ),
+        "failed": "The carrier rejected the owner alert. It was not sent.",
+        "unknown": (
+            "The owner alert outcome is unknown. Check the carrier's message log "
+            "before assuming it arrived."
+        ),
+        "sending": (
+            "An owner alert was being sent when the record stopped. The outcome "
+            "was not recorded; check the carrier's message log."
+        ),
+        "disabled": "Owner alerts are switched off, so nobody was texted.",
+        "dry_run": "Test mode: the owner alert was not sent.",
+        "held_configuration": (
+            "The owner alert was not sent: no recipient or sending credential is configured."
+        ),
+        "held_storage": (
+            "The owner alert was not sent: safe alert tracking is unavailable, so the "
+            "attempt was held."
+        ),
+        "not_requested": "No owner alert was requested for this call.",
+        "not_recorded": (
+            "This report has no saved owner-alert outcome, so whether the owner was "
+            "alerted is not recorded."
+        ),
+    }.get(status, "The owner alert outcome is not recognised. Check the carrier's message log.")
+
+
+def recorded_alert_status(intake: Any) -> str:
+    """The saved alert outcome, or 'not_recorded' when the report predates the field.
+
+    An older saved report has no alert outcome in it at all. That is not the same
+    as "no alert was requested", and must not read as if it were.
+    """
+    status = getattr(intake, "emergency_alert_status", "") or ""
+    if not status:
+        return "not_recorded"
+    if status == "not_requested" and "emergency_alert_status" not in getattr(
+        intake, "model_fields_set", set()
+    ):
+        return "not_recorded"
+    return status
+
+
+def alert_short_text(status: str) -> str:
+    """A two-or-three word form for a table cell, never a delivery claim."""
+    return {
+        "accepted": "accepted, not delivered",
+        "failed": "rejected",
+        "unknown": "unknown",
+        "sending": "in flight, unrecorded",
+        "disabled": "switched off",
+        "dry_run": "test mode",
+        "held_configuration": "held, not configured",
+        "held_storage": "held, no storage",
+        "not_requested": "not requested",
+        "not_recorded": "not recorded",
+    }.get(status, "unrecognised")
+
+
+def alert_confirmed_sent(status: str) -> bool:
+    """True only when the carrier accepted the alert, which still is not delivery."""
+    return status == "accepted"
 
 
 def message_body(deps) -> str:
