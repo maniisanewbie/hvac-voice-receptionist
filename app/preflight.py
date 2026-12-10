@@ -55,6 +55,14 @@ def check_phone_configuration(
         )
     if settings.realtime_voice_api_key is None:
         blockers.append("REALTIME_VOICE_API_KEY is missing (reasoning agent)")
+    if (
+        settings.recording_enabled or settings.telnyx_loopback_playback_url
+    ) and not settings.telnyx_call_webhook_public_key:
+        blockers.append(
+            "TELNYX_CALL_WEBHOOK_PUBLIC_KEY is missing: the carrier call webhook "
+            "refuses every event, so recording and test playback would silently "
+            "never start"
+        )
     enabled = [tenant for tenant in tenants if tenant.enabled]
     if not enabled:
         blockers.append("No enabled tenant")

@@ -358,9 +358,9 @@ assistant, never by editing them on this page.</p></div>
 <div class="card"><h2>Recent calls</h2>
 <table><thead><tr><th>When</th><th>Caller</th><th>Issue</th><th>Length</th></tr></thead>
 <tbody>{calls}</tbody></table>
-<p class="muted">Every call: <a href="/admin/calls">the call log</a>. Every change ever
-made to this shop:
-<a href="/admin/changelog?tenant_id={_e(tenant.id)}">its change log</a>.</p></div>
+<p class="muted">Every call: <a href="/admin/calls">the call log</a>. Contact-memory edits
+for this shop:
+<a href="/admin/changelog?tenant_id={_e(tenant.id)}">its memory change log</a>.</p></div>
 """
 
 

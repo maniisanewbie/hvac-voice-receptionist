@@ -27,7 +27,7 @@ a { color:var(--link); text-decoration:none; }
 a:hover, a:focus { text-decoration:underline; }
 .topbar { position:sticky; top:0; z-index:5; background:#0b0f14;
   border-bottom:1px solid var(--line); }
-.topbar .brand { display:flex; align-items:baseline; gap:.5rem;
+.topbar .brand { display:flex; flex-wrap:wrap; align-items:baseline; gap:.1rem .6rem;
   padding:.6rem 1rem .4rem; font-size:.95rem; font-weight:600; }
 .topbar .brand .shop { color:var(--dim); font-weight:400; font-size:.8rem; }
 .tabs { display:flex; flex-wrap:wrap; gap:.25rem; padding:0 .6rem .5rem; }

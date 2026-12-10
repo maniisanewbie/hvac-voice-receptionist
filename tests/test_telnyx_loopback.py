@@ -48,6 +48,7 @@ async def test_playback_start_posts_media_url_with_bearer() -> None:
     assert ok is True
     assert seen["url"].endswith(f"/v2/calls/{CALL_CONTROL_ID}/actions/playback_start")
     assert seen["authorization"] == "Bearer key-1"
+    assert seen["json"].pop("command_id")
     assert seen["json"] == {"media_url": MEDIA_URL}
 
 
@@ -65,6 +66,7 @@ async def test_playback_start_posts_media_storage_name(media_name: str) -> None:
         )
 
     assert ok is True
+    assert seen.pop("command_id")
     assert seen == {"media_name": media_name}
 
 

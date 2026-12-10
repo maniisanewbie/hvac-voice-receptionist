@@ -263,3 +263,16 @@ def test_preflight_points_out_that_the_shared_line_can_be_tightened() -> None:
     ]
     readiness = preflight.check_phone_configuration(Settings(), shops)
     assert any("names no project id" in w for w in readiness.warnings)
+
+
+def test_recording_or_playback_without_the_call_webhook_key_is_a_blocker() -> None:
+    from app import preflight
+
+    for extra in ({"recording_enabled": True}, {"telnyx_loopback_playback_url": "clip"}):
+        readiness = preflight.check_phone_configuration(Settings(**extra), [])
+        assert any("TELNYX_CALL_WEBHOOK_PUBLIC_KEY" in b for b in readiness.blockers)
+    keyed = Settings(recording_enabled=True, telnyx_call_webhook_public_key="k")
+    ready = preflight.check_phone_configuration(keyed, [])
+    assert not any("TELNYX_CALL_WEBHOOK_PUBLIC_KEY" in b for b in ready.blockers)
+    off = preflight.check_phone_configuration(Settings(), [])
+    assert not any("TELNYX_CALL_WEBHOOK_PUBLIC_KEY" in b for b in off.blockers)

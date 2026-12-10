@@ -13,6 +13,7 @@ wav), optional ``play_beep``.
 """
 
 import logging
+import uuid
 from dataclasses import dataclass
 
 import httpx
@@ -28,6 +29,17 @@ RECORD_START_URL = (
     "https://api.telnyx.com/v2/calls/{call_control_id}/actions/record_start"
 )
 _TIMEOUT = httpx.Timeout(5.0)
+_COMMAND_NAMESPACE = uuid.UUID("6f1c2a52-7d54-4c3e-9a0b-3f5b0d9e8a11")
+
+
+def command_id_for(action: str, call_control_id: str) -> str:
+    """Stable id for one command on one leg.
+
+    Telnyx ignores a repeated ``command_id`` on the same ``call_control_id``,
+    so a legitimately redelivered webhook cannot start a second recording or
+    playback. Derived, not stored: it survives restarts and replicas.
+    """
+    return str(uuid.uuid5(_COMMAND_NAMESPACE, f"{action}:{call_control_id}"))
 
 
 async def start_call_recording(
@@ -55,6 +67,7 @@ async def start_call_recording(
                 # Bound the file to the call cap so a stuck leg cannot record
                 # for hours. 0 would mean no limit at all.
                 "max_length": max_length_seconds,
+                "command_id": command_id_for("record_start", call_control_id),
             },
             headers={"Authorization": f"Bearer {api_key}"},
         )

@@ -164,6 +164,9 @@ async def test_the_change_log_is_a_page_newest_first(tmp_path):
     assert page.status_code == 200
     assert page.text.index("<code>hours</code>") < page.text.index("<code>name</code>")
     assert "2 change(s)" in page.text
+    assert "Memory change log" in page.text
+    assert "not a full audit trail" in page.text
+    assert "only searches the recent records loaded" in page.text
 
 
 async def test_the_change_log_filters_by_actor(tmp_path):

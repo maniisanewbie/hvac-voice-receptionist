@@ -574,10 +574,10 @@ def _log_section(records: list[Any]) -> str:
             f"{_e(record.new_value)}</td><td>{_e(record.actor)}</td><td>{_e(record.note)}</td></tr>"
             for record in records
         )
-        or '<tr><td colspan="8" class="muted">No changes logged yet.</td></tr>'
+        or '<tr><td colspan="8" class="muted">No memory changes logged yet.</td></tr>'
     )
     return (
-        '<h2>Change log</h2><div class="card"><table>'
+        '<h2>Memory change log</h2><div class="card"><table>'
         "<tr><th>When</th><th>Part</th><th>Subject</th><th>Field</th><th>Action</th>"
         f"<th>Old &rarr; new</th><th>By</th><th>Reason</th></tr>{rows}</table></div>"
     )
@@ -743,16 +743,20 @@ async def changelog_page(
 <td data-label="Reason">{_e(item.note)}</td>
 </tr>"""
         for item in records
-    ) or ('<tr><td colspan="7" class="muted">Nothing has been changed yet.</td></tr>')
+    ) or ('<tr><td colspan="7" class="muted">No contact-memory changes logged yet.</td></tr>')
     problem_banner = ui_banner(
         problem, kind="err", next_step="Try again in a minute; the log is append-only."
     )
-    summary = f"{len(records)} change(s)"
+    summary = (
+        f"{len(records)} change(s) shown, from the latest {_LOG_LIMIT} memory records "
+        "loaded per shop"
+    )
     if actors:
         summary += f", actors: {_e(', '.join(actors))}"
-    body = f"""<h1>Change log</h1>
-<p class="muted">Every change the admin made, newest first, with who made it and what it
-replaced. Reads are not logged; writes are.</p>
+    body = f"""<h1>Memory change log</h1>
+<p class="muted">Edits to contact and shop memory, newest first, with who made them and what
+they replaced. It is not a full audit trail: shop setup, carrier actions and sign-ins are not
+recorded here. The Who filter only searches the recent records loaded.</p>
 <form method="get" action="/admin/changelog" class="row">
 <label for="tenant_id">Shop</label>
 <select id="tenant_id" name="tenant_id">{options}</select>

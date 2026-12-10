@@ -379,7 +379,7 @@ def render_today(
             f'in {e(shop)} by {e(actor)}</li>'
             for shop, actor, when, what in recent
         )
-        or "<li class='muted'>Nothing changed in the last 24 hours.</li>"
+        or "<li class='muted'>No contact-memory changes logged in the last 24 hours.</li>"
     )
     body = f"""
 <h1>Today</h1>
@@ -396,7 +396,9 @@ def render_today(
 <p class="muted">Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>.
 Detail behind the lights: <a href="/admin/health">Health</a>.
 The full call log: <a href="/admin/calls">Calls</a>.</p>
-<h2>Changed in the last 24 hours</h2>
+<h2>Memory changes in the last 24 hours</h2>
+<p class="muted">Contact and shop memory edits only. Shop setup, carrier actions and
+sign-ins are not logged here.</p>
 <ul class="list">{changes_block}</ul>
 """
     return admin_shell("Today", body, active="today")

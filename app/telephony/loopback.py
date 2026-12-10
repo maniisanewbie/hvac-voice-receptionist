@@ -15,6 +15,8 @@ import logging
 
 import httpx
 
+from app.telephony.recording import command_id_for
+
 logger = logging.getLogger(__name__)
 
 # httpx logs every request line (full URL) at INFO. The playback URL embeds
@@ -45,11 +47,12 @@ async def start_loopback_playback(
     """
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=_TIMEOUT)
-    body = (
+    media = (
         {"media_url": media_url}
         if media_url.startswith(("http://", "https://"))
         else {"media_name": media_url}
     )
+    body = {**media, "command_id": command_id_for("playback_start", call_control_id)}
     try:
         response = await http.post(
             PLAYBACK_START_URL.format(call_control_id=call_control_id),

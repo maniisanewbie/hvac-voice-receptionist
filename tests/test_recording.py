@@ -8,7 +8,11 @@ from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.main import app
-from app.telephony.recording import parse_recording_saved, start_call_recording
+from app.telephony.recording import (
+    command_id_for,
+    parse_recording_saved,
+    start_call_recording,
+)
 from tests.telnyx_signing import PUBLIC_KEY, call_event
 
 CALL_CONTROL_ID = "v3:test-leg-id"
@@ -49,7 +53,12 @@ async def test_record_start_posts_channels_and_format_with_bearer() -> None:
     assert ok is True
     assert seen["url"].endswith(f"/calls/{CALL_CONTROL_ID}/actions/record_start")
     assert seen["authorization"] == "Bearer key-1"
-    assert seen["json"] == {"channels": "dual", "format": "mp3", "max_length": 1800}
+    assert seen["json"] == {
+        "channels": "dual",
+        "format": "mp3",
+        "max_length": 1800,
+        "command_id": command_id_for("record_start", CALL_CONTROL_ID),
+    }
 
 
 async def test_record_start_bounds_the_file_to_the_call_cap() -> None:
@@ -202,3 +211,25 @@ def test_recording_saved_event_acks_and_never_starts_recording(
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert recorded == []
+
+
+async def test_redelivered_answer_reuses_the_same_command_ids() -> None:
+    from app.telephony.loopback import start_loopback_playback
+
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append({"url": str(request.url), **json.loads(request.read())})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        for _ in range(2):
+            await start_call_recording(CALL_CONTROL_ID, api_key="k", client=client)
+            await start_loopback_playback(
+                CALL_CONTROL_ID, api_key="k", media_url="clip", client=client
+            )
+        await start_call_recording("v3:other-leg", api_key="k", client=client)
+    assert seen[0]["command_id"] == seen[2]["command_id"]
+    assert seen[1]["command_id"] == seen[3]["command_id"]
+    assert seen[0]["command_id"] != seen[1]["command_id"]
+    assert seen[4]["command_id"] != seen[0]["command_id"]
