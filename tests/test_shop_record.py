@@ -27,6 +27,16 @@ from app.unified_sms.models import Contact, StaffRequest
 from app.unified_sms.store import InMemoryContactMemoryStore
 
 TOKEN = "operator-token"
+
+
+@pytest.fixture(autouse=True)
+def _clean_cache():
+    """No cached carrier answer survives a test."""
+    from app.api.routes import admin_onboarding
+
+    admin_onboarding._OWNED_CACHE.clear()
+    yield
+    admin_onboarding._OWNED_CACHE.clear()
 PASSWORD = "synthetic-test-password-only"
 
 
@@ -262,7 +272,7 @@ async def test_the_page_names_what_the_carrier_says_the_account_owns(tmp_path, m
     body = (await page(app)).text
     assert "Numbers Telnyx says this account owns" in body
     assert "+13175589999" in body
-    assert "Telnyx confirms the account owns it" in body
+    assert "Telnyx confirms the account owns" in body
     assert "if one of those was just bought" in body
 
 
@@ -278,3 +288,47 @@ async def test_the_page_says_so_when_the_carrier_will_not_list_numbers(tmp_path,
     body = (await page(app)).text
     assert "would not list this account&#39;s numbers" in body or "would not list" in body
     assert "Telnyx refused: unauthorized" in body
+
+
+async def test_an_unreadable_carrier_body_is_not_you_own_nothing(tmp_path, monkeypatch):
+    """A 200 we cannot parse must never be stated as fact."""
+    from app.telephony import provisioning
+
+    app = build(tmp_path, Store())
+
+    async def empty_ok(key, **kwargs):
+        return provisioning.Result(ok=True, data=None)
+
+    monkeypatch.setattr(provisioning, "list_owned_numbers", empty_ok)
+    body = (await page(app)).text
+    assert "could not be read" in body
+    assert "owns no numbers" not in body
+    assert "Nothing is being claimed" in body
+
+
+async def test_the_verdict_comes_from_a_filtered_question(tmp_path, monkeypatch):
+    """With more numbers than one page, the verdict must not come from the page."""
+    from app.telephony import provisioning
+
+    app = build(tmp_path, Store())
+
+    async def listed(key, *, number=None, **kwargs):
+        if number == "+13175587752":
+            return provisioning.Result(
+                ok=True, data={"phone_numbers": [{"phone_number": number, "status": "active"}]}
+            )
+        # a full page that does not contain this shop's number
+        return provisioning.Result(
+            ok=True,
+            data={
+                "phone_numbers": [
+                    {"phone_number": f"+1317559{i:04d}", "status": "active"} for i in range(50)
+                ]
+            },
+        )
+
+    monkeypatch.setattr(provisioning, "list_owned_numbers", listed)
+    body = (await page(app)).text
+    assert "Telnyx confirms the account owns +13175587752" in body
+    assert "does not list" not in body
+    assert "first page" in body
