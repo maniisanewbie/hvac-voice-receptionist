@@ -2,7 +2,14 @@ from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AfterValidator, Field, SecretStr, ValidationInfo, field_validator
+from pydantic import (
+    AfterValidator,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.alert_routes import EmergencyRouting
@@ -284,6 +291,27 @@ class Settings(BaseSettings):
     @classmethod
     def _valid_timezone(cls, value: str) -> str:
         return validate_timezone(value)
+
+    @model_validator(mode="after")
+    def _no_gateway_recipient_while_texting_is_off(self):
+        """A configured gateway address is a text waiting to happen.
+
+        Refusing it at startup means the guard does not rest on a list of
+        carrier domains staying complete: with texting off, nothing addressed
+        to a phone number is allowed in the config at all.
+        """
+        from app.core.sms_switch import gateway_recipients, parse_switch
+
+        if parse_switch(self.sms_outbound_enabled) or not self.report_email_to:
+            return self
+        found = gateway_recipients(self.report_email_to.split(","))
+        if found:
+            raise ValueError(
+                "REPORT_EMAIL_TO contains an email-to-SMS gateway address "
+                f"({found[0]}) while SMS_OUTBOUND_ENABLED is off. Remove it, or set "
+                "SMS_OUTBOUND_ENABLED=true to allow texts."
+            )
+        return self
 
     @field_validator("sms_outbound_enabled", mode="before")
     @classmethod

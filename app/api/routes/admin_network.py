@@ -132,7 +132,7 @@ async def numbers_page(request: Request) -> HTMLResponse:
             )
         )
         return HTMLResponse(
-            admin_shell("Numbers", body, active="numbers"), headers=dict(SECURITY_HEADERS)
+            admin_shell("Numbers", body, active="shops"), headers=dict(SECURITY_HEADERS)
         )
     result = await provisioning.list_owned_numbers(key)
     owners = await _owners(request)
@@ -149,7 +149,7 @@ async def numbers_page(request: Request) -> HTMLResponse:
         '<p class="muted">Every number the carrier account holds, across every shop.</p>'
         f"{content}"
     )
-    return HTMLResponse(admin_shell("Numbers", body, active="numbers"),
+    return HTMLResponse(admin_shell("Numbers", body, active="shops"),
                         headers=dict(SECURITY_HEADERS))
 
 
@@ -170,7 +170,7 @@ async def verifications_page(request: Request) -> HTMLResponse:
             )
         )
         return HTMLResponse(
-            admin_shell("Verifications", body, active="verifications"),
+            admin_shell("Verifications", body, active="shops"),
             headers=dict(SECURITY_HEADERS),
         )
     result = await provisioning.list_verifications(key)
@@ -188,5 +188,5 @@ async def verifications_page(request: Request) -> HTMLResponse:
         "them.</p>"
         f"{content}"
     )
-    return HTMLResponse(admin_shell("Verifications", body, active="verifications"),
+    return HTMLResponse(admin_shell("Verifications", body, active="shops"),
                         headers=dict(SECURITY_HEADERS))

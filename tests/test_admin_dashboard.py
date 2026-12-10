@@ -207,7 +207,7 @@ def test_a_call_timestamped_in_the_future_does_not_read_as_a_negative_age() -> N
     from app.admin.screens import _lights
 
     now = datetime.now(UTC)
-    page = _lights("up", True, now + timedelta(hours=2), now)
+    page = _lights("up", [], now + timedelta(hours=2), now)
     assert "just now" in page
     assert "min ago" not in page
 
@@ -224,3 +224,30 @@ def test_a_queue_row_from_the_future_reads_as_just_now() -> None:
         "short_call", "Call under 30 seconds", "demo", now - timedelta(minutes=5), "", ""
     )
     assert older.age(now) == "5 min"
+
+
+def test_the_webhook_light_names_the_shop_missing_a_secret(tmp_path: Path) -> None:
+    """The real gate resolves per shop with a platform fallback, so the light must too."""
+    settings = _settings(tmp_path)
+    settings = settings.model_copy(update={"openai_webhook_secret": None})
+    with _client(settings) as client:
+        response = client.get("/admin/health", headers=AUTH_COOKIE)
+        assert "no signing secret for: demo, client" in response.text
+
+
+def test_the_queue_says_when_the_inbox_could_not_be_read(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+
+    class DeadInbox:
+        async def list(self, **kwargs):
+            raise RuntimeError("inbox is down")
+
+    with _client(settings) as client:
+        app.state.sms_inbox = DeadInbox()
+        try:
+            response = client.get("/admin/queue", headers=AUTH_COOKIE)
+            assert "Could not read the inbox" in response.text
+            today = client.get("/admin", headers=AUTH_COOKIE)
+            assert "Could not read the inbox" in today.text
+        finally:
+            app.state.sms_inbox = None

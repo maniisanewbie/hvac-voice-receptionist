@@ -37,7 +37,7 @@ OPEN = (UNASSIGNED, AMBIGUOUS)
 
 
 def _page(body: str, title: str = "Texts with no shop") -> str:
-    return admin_shell(title, body, active="inbox")
+    return admin_shell(title, body, active="queue")
 
 
 def _inbox(request: Request) -> Any:

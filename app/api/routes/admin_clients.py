@@ -126,6 +126,6 @@ assistant remembered and whether the number still accepts texts.</p>
 {switcher}
 {problem_banner if problem else _table(rows, chosen.id)}"""
     return HTMLResponse(
-        admin_shell("Clients", body, active="clients", subtitle=chosen.id),
+        admin_shell("Clients", body, active="shops", subtitle=chosen.id),
         headers=dict(SECURITY_HEADERS),
     )

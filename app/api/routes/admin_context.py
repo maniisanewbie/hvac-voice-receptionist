@@ -609,7 +609,7 @@ logged with who made it and when.</p>
 {_settings_section(tenant, paused, csrf)}
 {_log_section(records)}
 """,
-        active="memory",
+        active="shops",
         subtitle=tenant.id,
     )
 

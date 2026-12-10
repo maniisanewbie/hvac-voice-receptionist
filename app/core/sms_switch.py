@@ -45,9 +45,10 @@ def parse_switch(value: Any) -> bool:
     return False
 
 
-# Addresses that turn an email into a text on someone's phone. Sending a call
-# report to one of these is texting, so the same switch has to govern it.
-CARRIER_GATEWAY_DOMAINS = frozenset(
+# Domains that turn an email into a text on someone's phone. Matching is on
+# the domain SUFFIX, so sms.txt.att.net and txt.att.net. both land, and a
+# subdomain cannot slip past a list written as exact strings.
+CARRIER_GATEWAY_SUFFIXES = frozenset(
     {
         "txt.att.net",
         "mms.att.net",
@@ -59,16 +60,68 @@ CARRIER_GATEWAY_DOMAINS = frozenset(
         "mymetropcs.com",
         "email.uscc.net",
         "msg.fi.google.com",
+        "sms.cricketwireless.net",
+        "mailmymobile.net",
+        "myboostmobile.com",
+        "pcs.rogers.com",
+        "txt.bell.ca",
+        "text.rogers.com",
+        "sms.telus.com",
+        "fido.ca",
+        "msg.telus.com",
+    }
+)
+
+# Mailboxes a digits-only local part is innocent in. Anywhere else, an address
+# like 3175550100@something is treated as a text, because that is what it
+# almost always is, and guessing the other way costs somebody a message.
+ORDINARY_MAILBOX_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "outlook.com",
+        "hotmail.com",
+        "live.com",
+        "yahoo.com",
+        "icloud.com",
+        "me.com",
+        "proton.me",
+        "protonmail.com",
+        "aol.com",
+        "gmx.com",
+        "zoho.com",
+        "yandex.com",
     }
 )
 
 
+def _domain_of(address: str) -> str:
+    cleaned = address.strip().strip("<>").strip()
+    while cleaned.endswith("."):
+        cleaned = cleaned[:-1]
+    if "@" not in cleaned:
+        return ""
+    return cleaned.rsplit("@", 1)[1].strip().lower().rstrip(".")
+
+
 def is_carrier_gateway(address: str) -> bool:
-    """True when this email address is a carrier's email-to-SMS gateway."""
-    if "@" not in address:
+    """True when this email address is, or very likely is, an email-to-SMS gateway."""
+    domain = _domain_of(address)
+    if not domain:
         return False
-    domain = address.rsplit("@", 1)[1].strip().lower()
-    return domain in CARRIER_GATEWAY_DOMAINS
+    for suffix in CARRIER_GATEWAY_SUFFIXES:
+        if domain == suffix or domain.endswith("." + suffix):
+            return True
+    local = address.strip().split("@", 1)[0].lstrip("+")
+    digits = local.replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
+    if digits.isdigit() and domain not in ORDINARY_MAILBOX_DOMAINS:
+        return True
+    return False
+
+
+def gateway_recipients(addresses: Any) -> list[str]:
+    """The addresses in a recipient list that would arrive as a text."""
+    return [address for address in addresses if is_carrier_gateway(str(address))]
 
 
 def sms_sending_allowed(settings: Any) -> bool:

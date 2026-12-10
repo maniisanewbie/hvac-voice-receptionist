@@ -195,17 +195,32 @@ def _db_state(db_up: bool, settings: Settings) -> str:
     return "not_configured" if settings.call_state_database_url is None else "down"
 
 
-async def _texts_without_shop(request: Request) -> list[Any]:
-    """Texts the shared number could not give to one shop, for the queue."""
+async def _texts_without_shop(request: Request) -> tuple[list[Any], str]:
+    """Unassigned texts, and whether the inbox answered at all.
+
+    An empty list and a dead inbox look identical on a page whose only job is
+    to say what needs a person, so the failure is returned, not swallowed.
+    """
     inbox = getattr(request.app.state, "sms_inbox", None)
     if inbox is None:
-        return []
+        return [], "The shared-number inbox is not configured."
     try:
         async with asyncio.timeout(2):
-            return await inbox.list(limit=50)
+            return await inbox.list(limit=50), ""
     except Exception as exc:
         logger.warning("Unassigned texts unavailable (%s)", type(exc).__name__)
-        return []
+        return [], f"Could not read the inbox just now ({type(exc).__name__})."
+
+
+def _webhook_missing(tenants: list[Tenant], settings: Settings) -> list[str]:
+    """Enabled shops with no OpenAI webhook secret of their own or platform-wide."""
+    from app.tenants.models import openai_webhook_secret_for
+
+    return [
+        tenant.id
+        for tenant in tenants
+        if tenant.enabled and openai_webhook_secret_for(tenant, settings) is None
+    ]
 
 
 async def _recent_changes(
@@ -252,14 +267,15 @@ class _Panel:
     db_state: str
     items: list[Any]
     changes: list[tuple[str, str, datetime, str]]
-    webhook_ok: bool
+    webhook_missing: list[str]
+    inbox_error: str
     deploy_marker: str
     now: datetime
 
 
 async def _gather(request: Request, settings: Settings) -> _Panel:
     tenants: list[Tenant] = await request.app.state.tenants.list_tenants()
-    (calls, call_source), (pending, _), db_up, texts, changes = await asyncio.gather(
+    (calls, call_source), (pending, _), db_up, inbox, changes = await asyncio.gather(
         _load_calls(settings),
         asyncio.to_thread(
             _read_models,
@@ -270,6 +286,7 @@ async def _gather(request: Request, settings: Settings) -> _Panel:
         _texts_without_shop(request),
         _recent_changes(request, tenants),
     )
+    texts, inbox_error = inbox
     now = datetime.now(UTC)
     items = build_queue(
         tenants, calls, now, texts_without_shop=texts, unfinished_requests=pending
@@ -282,7 +299,8 @@ async def _gather(request: Request, settings: Settings) -> _Panel:
         db_state=_db_state(db_up, settings),
         items=items,
         changes=changes,
-        webhook_ok=settings.openai_webhook_secret is not None,
+        webhook_missing=_webhook_missing(tenants, settings),
+        inbox_error=inbox_error,
         deploy_marker=os.environ.get("DEPLOY_BUMP", "?"),
         now=now,
     )
@@ -308,10 +326,11 @@ async def admin_today(request: Request) -> HTMLResponse:
             calls=panel.calls,
             items=panel.items,
             db_state=panel.db_state,
-            webhook_ok=panel.webhook_ok,
+            webhook_missing=panel.webhook_missing,
             deploy_marker=panel.deploy_marker,
             changes=panel.changes,
             now=panel.now,
+            inbox_error=panel.inbox_error,
         ),
         headers={"Cache-Control": "no-store"},
     )
@@ -322,7 +341,8 @@ async def admin_queue(request: Request) -> HTMLResponse:
     _authorised(request)
     panel = await _gather(request, request.app.state.settings)
     return HTMLResponse(
-        render_queue(panel.items, now=panel.now), headers={"Cache-Control": "no-store"}
+        render_queue(panel.items, now=panel.now, inbox_error=panel.inbox_error),
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -336,7 +356,7 @@ async def admin_health(request: Request) -> HTMLResponse:
             calls=panel.calls,
             call_source=panel.call_source,
             db_state=panel.db_state,
-            webhook_ok=panel.webhook_ok,
+            webhook_missing=panel.webhook_missing,
             deploy_marker=panel.deploy_marker,
             now=panel.now,
         ),

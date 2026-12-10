@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from html import escape
 from typing import Any
 
-from app.admin.ui import admin_shell
+from app.admin.ui import admin_shell, banner
 
 QUEUE_DECAY_DAYS = 7
 QUIET_SHOP_HOURS = 48
@@ -279,7 +279,10 @@ def _today_by_shop(tenants: list[Any], calls: list[Any], now: datetime) -> str:
 
 
 def _lights(
-    db_state: str, webhook_ok: bool, last_call: datetime | None, now: datetime
+    db_state: str,
+    webhook_missing: list[str],
+    last_call: datetime | None,
+    now: datetime,
 ) -> str:
     def pill(ok: bool, yes: str, no: str) -> str:
         kind = "on" if ok else "off"
@@ -293,7 +296,14 @@ def _lights(
     rows = [
         ("App", pill(True, "up", "down")),
         ("Database", pill(db_state == "up", "up", db_state.replace("_", " "))),
-        ("Phone webhook", pill(webhook_ok, "configured", "not configured")),
+        (
+            "Phone webhook",
+            pill(
+                not webhook_missing,
+                "configured for every shop",
+                "missing for " + ", ".join(webhook_missing),
+            ),
+        ),
         ("Last successful call", e(age)),
     ]
     return (
@@ -309,10 +319,11 @@ def render_today(
     calls: list[Any],
     items: list[QueueItem],
     db_state: str,
-    webhook_ok: bool,
+    webhook_missing: list[str],
     deploy_marker: str,
     changes: list[tuple[str, str, datetime, str]],
     now: datetime,
+    inbox_error: str = "",
 ) -> str:
     """The morning screen: one page, six blocks, read in about twenty seconds."""
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -330,6 +341,12 @@ def render_today(
         if queue_rows
         else "<p class='muted'>Nothing waiting.</p>"
     )
+    if inbox_error:
+        queue_block = banner(
+            inbox_error,
+            kind="err",
+            next_step="The queue below is real, but texts with no shop are not in it.",
+        ) + queue_block
     from app.api.routes.admin_money import estimate
 
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -369,7 +386,7 @@ def render_today(
 <h2>Money now</h2>
 {money_block}
 <h2>Lights</h2>
-{_lights(db_state, webhook_ok, last_call, now)}
+{_lights(db_state, webhook_missing, last_call, now)}
 <p class="muted">Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>.
 Detail behind the lights: <a href="/admin/health">Health</a>.
 The full call log: <a href="/admin/calls">Calls</a>.</p>
@@ -379,9 +396,9 @@ The full call log: <a href="/admin/calls">Calls</a>.</p>
     return admin_shell("Today", body, active="today")
 
 
-def render_queue(items: list[QueueItem], *, now: datetime) -> str:
+def render_queue(items: list[QueueItem], *, now: datetime, inbox_error: str = "") -> str:
     """Everything waiting for a person, oldest first, grouped by kind."""
-    if not items:
+    if not items and not inbox_error:
         return admin_shell(
             "Queue",
             "<h1>Queue</h1><p class='muted'>Nothing is waiting. Rows appear here on their own"
@@ -389,7 +406,9 @@ def render_queue(items: list[QueueItem], *, now: datetime) -> str:
             " and they clear themselves when the underlying thing is fixed.</p>",
             active="queue",
         )
-    blocks = []
+    blocks: list[str] = []
+    if not items:
+        blocks.append("<p class='muted'>Nothing else is waiting.</p>")
     for kind, (label, count) in queue_counts(items).items():
         rows = "".join(
             f'<tr><td data-label="Shop">{e(item.shop)}</td>'
@@ -404,6 +423,8 @@ def render_queue(items: list[QueueItem], *, now: datetime) -> str:
             "<table><thead><tr><th>Shop</th><th>Waiting</th><th>What happened</th></tr></thead>"
             f"<tbody>{rows}</tbody></table>"
         )
+    if inbox_error:
+        blocks.insert(0, banner(inbox_error, kind="err", next_step="Rows below are still real."))
     body = (
         "<h1>Queue</h1><p class='muted'>Oldest first. Every row is derived from the data, so it"
         " clears itself when the thing it names is fixed, and folds away after"
@@ -418,7 +439,7 @@ def render_health(
     calls: list[Any],
     call_source: str,
     db_state: str,
-    webhook_ok: bool,
+    webhook_missing: list[str],
     deploy_marker: str,
     now: datetime,
 ) -> str:
@@ -437,8 +458,10 @@ def render_health(
         ),
         (
             "Phone webhook",
-            "signing secret configured" if webhook_ok else "no OpenAI webhook secret set",
-            webhook_ok,
+            "signing secret configured for every enabled shop"
+            if not webhook_missing
+            else "no signing secret for: " + ", ".join(webhook_missing),
+            not webhook_missing,
         ),
         (
             "Last successful call",

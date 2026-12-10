@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from app.core.alert_routes import EmergencyRouting
 from app.core.config import Settings
@@ -344,13 +345,32 @@ def test_no_module_reaches_the_carrier_without_asking_the_switch():
 GATEWAY = "3175550100@txt.att.net"
 
 
-def test_a_gateway_recipient_is_held_while_texting_is_off(caplog):
-    from app.reporting.email import email_reporter_from_settings
+def test_a_gateway_recipient_is_refused_at_startup_while_texting_is_off():
+    """Config time, so the guard does not rest on the domain list staying complete."""
+    with pytest.raises(ValidationError) as caught:
+        settings(sms_outbound_enabled=False, report_email_to=GATEWAY)
+    assert "email-to-SMS gateway" in str(caught.value)
+    assert "SMS_OUTBOUND_ENABLED" in str(caught.value)
 
-    off = settings(sms_outbound_enabled=False, report_email_to=GATEWAY)
-    with caplog.at_level("WARNING"):
-        assert email_reporter_from_settings(off) is None
-    assert any("carrier gateway" in record.message for record in caplog.records)
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "3175550100@txt.att.net.",
+        "3175550100@sms.txt.att.net",
+        "3175550100@ SMS.TXT.ATT.NET ",
+        "3175550100@sms.cricketwireless.net",
+        "3175550100@mailmymobile.net",
+        "3175550100@myboostmobile.com",
+        "3175550100@pcs.rogers.com",
+        "3175550100@txt.bell.ca",
+        "3175550100@some-unknown-carrier.example",
+    ],
+)
+def test_the_gateway_reading_survives_dots_subdomains_and_unknown_carriers(address):
+    from app.core.sms_switch import is_carrier_gateway
+
+    assert is_carrier_gateway(address) is True
 
 
 def test_the_same_gateway_recipient_is_used_once_texting_is_on():
