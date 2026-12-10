@@ -1,0 +1,172 @@
+"""Texts on the shared number that no shop could be given, and assigning them.
+
+Nothing here is answered automatically. A person picks the shop, the text joins
+that shop's memory, and the sender becomes that shop's client so the next text
+from the same number routes on its own.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+
+from app.api.routes.admin_context import (
+    CSS,
+    SECURITY_HEADERS,
+    _client,
+    _csrf_ok,
+    _e,
+    _form,
+    _rate_ok,
+    _same_origin,
+    _session,
+)
+from app.sms_inbox import AMBIGUOUS, UNASSIGNED
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+READ_LIMIT = 60
+WRITE_LIMIT = 20
+OPEN = (UNASSIGNED, AMBIGUOUS)
+
+
+def _page(body: str, title: str = "Texts with no shop") -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title><style>{CSS}</style></head>
+<body>{body}</body></html>"""
+
+
+def _inbox(request: Request) -> Any:
+    inbox = getattr(request.app.state, "sms_inbox", None)
+    if inbox is None:
+        raise HTTPException(status_code=503, detail="The shared-number inbox is not configured")
+    return inbox
+
+
+def _shop_names(tenants: list[Any]) -> dict[str, str]:
+    return {tenant.id: tenant.business.name for tenant in tenants}
+
+
+def _row(item: Any, names: dict[str, str], csrf: str) -> str:
+    if item.status == AMBIGUOUS:
+        why = "This number is a client of: " + ", ".join(
+            names.get(item_id, item_id) for item_id in item.candidates
+        )
+    else:
+        why = "No shop knows this number"
+    if item.owners:
+        why += " (it is the owner number of " + ", ".join(
+            names.get(item_id, item_id) for item_id in item.owners
+        ) + ")"
+    options = "".join(
+        f'<option value="{_e(tenant_id)}">{_e(name)}</option>'
+        for tenant_id, name in names.items()
+    )
+    return f"""<div class="card">
+<p><strong>{_e(item.from_number)}</strong>
+<span class="muted">&middot; {_e(item.received_at.strftime("%Y-%m-%d %H:%M UTC"))}
+&middot; {_e(item.status)}</span></p>
+<p>{_e(item.body)}</p>
+<p class="muted">{_e(why)}</p>
+<form method="post" action="/admin/inbox/assign" class="row">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="item_id" value="{_e(item.id)}">
+<select name="tenant_id" aria-label="Shop">{options}</select>
+<button type="submit">Give to this shop</button>
+</form>
+</div>"""
+
+
+def _render(
+    request: Request,
+    items: list[Any],
+    tenants: list[Any],
+    csrf: str,
+    message: str = "",
+) -> str:
+    names = _shop_names(tenants)
+    shared = getattr(request.app.state.settings, "sms_shared_number", None) or "not set"
+    banner = f'<div class="banner ok">{_e(message)}</div>' if message else ""
+    body = "".join(_row(item, names, csrf) for item in items)
+    if not body:
+        body = '<p class="muted">Nothing waiting.</p>'
+    return _page(
+        f"""<h1>Texts with no shop</h1>
+<p class="muted"><a href="/admin/shops">Shops</a> &middot;
+<a href="/admin/context">Memory admin</a></p>
+{banner}
+<p class="muted">Texts to the shared number <code>{_e(shared)}</code> that could not be
+given to one shop. Nothing here has been answered. Giving one to a shop files the text
+in that shop's memory and makes this number that shop's client, so the next text from it
+routes on its own.</p>
+{body}""",
+        title="Texts with no shop",
+    )
+
+
+@router.get("/admin/inbox", include_in_schema=False)
+async def admin_inbox_page(request: Request) -> HTMLResponse:
+    _token, csrf = _session(request)
+    if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
+        raise HTTPException(status_code=429)
+    inbox = _inbox(request)
+    items = await inbox.list(statuses=OPEN, limit=50)
+    tenants = await request.app.state.tenants.list_tenants()
+    return HTMLResponse(
+        _render(request, items, tenants, csrf, request.query_params.get("msg", "")),
+        headers=dict(SECURITY_HEADERS),
+    )
+
+
+@router.post("/admin/inbox/assign", include_in_schema=False)
+async def admin_inbox_assign(request: Request) -> Response:
+    token, _csrf_value = _session(request)
+    if not _rate_ok(f"write:{_client(request)}", WRITE_LIMIT):
+        raise HTTPException(status_code=429, detail="Too many edits; wait a minute")
+    form = await _form(request)
+    if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
+        raise HTTPException(status_code=403, detail="Stale or missing form token")
+    _same_origin(request)
+    inbox = _inbox(request)
+    item_id = form.get("item_id", "")
+    tenant_id = form.get("tenant_id", "")
+    item = await inbox.get(item_id) if item_id else None
+    if item is None:
+        raise HTTPException(status_code=404, detail="That text is not waiting")
+    tenants = await request.app.state.tenants.list_tenants()
+    tenant = next((entry for entry in tenants if entry.id == tenant_id), None)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="No such shop")
+    store = getattr(request.app.state, "unified_sms_store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="Contact memory is not configured")
+    # Make the sender a client of this shop, and file the text in its memory, so
+    # this number routes here next time without anyone touching the inbox again.
+    await store.upsert_contact(tenant.id, item.from_number, "customer")
+    await store.add_event(
+        tenant.id,
+        item.from_number,
+        f"inbox:{item.id}",
+        "message",
+        "sms",
+        {
+            "direction": "inbound",
+            "from": item.from_number,
+            "text": item.body,
+            "assigned_from_inbox": True,
+        },
+        item.received_at,
+    )
+    await inbox.assign(item.id, tenant.id)
+    logger.info("inbox text %s assigned to shop %s", item.id, tenant.id)
+    return RedirectResponse(
+        url=f"/admin/inbox?msg={tenant.business.name}+now+owns+that+number",
+        status_code=303,
+        headers=dict(SECURITY_HEADERS),
+    )

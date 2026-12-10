@@ -163,8 +163,15 @@ def _build(values: dict[str, str]) -> Tenant:
 async def admin_shops_page(request: Request) -> HTMLResponse:
     _session(request)
     tenants = await request.app.state.tenants.list_tenants()
+    inbox = getattr(request.app.state, "sms_inbox", None)
+    waiting = await inbox.open_count() if inbox is not None else 0
+    inbox_link = (
+        f'&middot; <a href="/admin/inbox">Texts with no shop ({waiting})</a>'
+        if inbox is not None
+        else ""
+    )
     body = f"""<h1>Shops</h1>
-<p class="muted"><a href="/admin/context">Memory admin</a></p>
+<p class="muted"><a href="/admin/context">Memory admin</a> {inbox_link}</p>
 <div class="card"><table>
 <tr><th>Shop</th><th>Numbers</th><th>Texts</th></tr>{_shop_rows(tenants)}</table>
 <p class="muted">Adding a shop gives it its own number, owner number, context, clients and

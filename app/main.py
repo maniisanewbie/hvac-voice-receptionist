@@ -14,6 +14,7 @@ from app.api.routes import voice_gate
 from app.api.routes.admin import router as admin_router
 from app.api.routes.admin_context import SECURITY_HEADERS
 from app.api.routes.admin_context import router as admin_context_router
+from app.api.routes.admin_inbox import router as admin_inbox_router
 from app.api.routes.admin_shops import router as admin_shops_router
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
@@ -28,6 +29,7 @@ from app.api.websocket.voice import router as voice_router
 from app.calls.phone import PhoneCallService
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.sms_inbox import InMemorySmsInbox, PostgresSmsInbox
 from app.telephony.openai_sip import OpenAISipProvider
 from app.tenants.db_registry import DbTenantRegistry
 from app.tenants.models import openai_api_key_for, openai_webhook_secret_for
@@ -83,6 +85,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "Shop records unavailable (%s); using the server file only",
                 type(exc).__name__,
             )
+    app.state.sms_inbox = None
     app.state.unified_sms_store = None
     app.state.unified_sms_agent = None
     if settings.unified_sms_enabled:
@@ -102,6 +105,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         unified_store = (
             PostgresContactMemoryStore(dsn) if dsn is not None else InMemoryContactMemoryStore()
         )
+        # Texts on the shared number that belong to no single shop wait here.
+        sms_inbox = PostgresSmsInbox(dsn) if dsn is not None else InMemorySmsInbox()
+        async with asyncio.timeout(settings.call_state_timeout_seconds):
+            await sms_inbox.initialize()
+        app.state.sms_inbox = sms_inbox
         async with asyncio.timeout(settings.call_state_timeout_seconds):
             await unified_store.initialize()
             await unified_store.delete_older_than(settings.unified_sms_retention_days)
@@ -337,6 +345,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_router)
     app.include_router(admin_context_router)
     app.include_router(admin_shops_router)
+    app.include_router(admin_inbox_router)
 
     @app.middleware("http")
     async def _memory_admin_headers(request: Request, call_next):

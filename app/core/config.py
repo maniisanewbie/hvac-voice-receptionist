@@ -156,6 +156,11 @@ class Settings(BaseSettings):
     sms_chat_timeout_seconds: float = Field(default=8, ge=0.1, le=15)
     sms_chat_max_reply_chars: int = Field(default=306, ge=80, le=900)
     sms_chat_context_max_chars: int = Field(default=4000, ge=500, le=8000)
+    # One number carries every shop's texts, so a text is matched to a shop by
+    # who sent it. Calls keep one number per shop, because the dialled number is
+    # the shop's identifier there.
+    sms_shared_number: str | None = None
+    sms_shared_profile_id: str | None = None
     # Sweep for stored texts that never got an answer (crash between store and reply).
     sms_sweep_enabled: bool = False
     sms_sweep_interval_seconds: float = Field(default=300, ge=30, le=86400)

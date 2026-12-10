@@ -634,6 +634,7 @@ def _page(
 <h1>Memory admin</h1>
 <p class="muted">Everything the AI remembers, editable. <a href="/admin">Back to admin</a>
 &middot; <a href="/admin/shops">Shops</a>
+&middot; <a href="/admin/inbox">Texts with no shop</a>
 &middot; <a href="/admin/context/log?tenant_id={quote(tenant.id)}">Change log JSON</a></p>
 <form method="get" action="/admin/context" class="row">
 <label class="muted" for="tenant_id">Shop</label>

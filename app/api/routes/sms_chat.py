@@ -20,7 +20,8 @@ from fastapi.responses import JSONResponse
 from app.api.routes.owner_sms import verified
 from app.core.phone import normalize_e164
 from app.sms_chat.agent import _outbound_event_id
-from app.sms_chat.send import RECEIPT_STATUS, receipt_update
+from app.sms_chat.send import RECEIPT_STATUS, receipt_update, send_chat_sms
+from app.sms_routing import SHOP, resolve_shared_text, shop_names
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -33,6 +34,75 @@ def _tenant_for(app, tenants, number: str | None):
         return None
     matches = [item for item in tenants if item.owner_sms.number == number]
     return matches[0] if len(matches) == 1 else None
+
+
+def _shared_number(settings) -> str | None:
+    raw = getattr(settings, "sms_shared_number", None)
+    return normalize_e164(raw) if raw else None
+
+
+def _shared_profile(settings) -> str | None:
+    return getattr(settings, "sms_shared_profile_id", None)
+
+
+async def _ask_which_shop(app, tenants, route, phone: str, event_id: str, inbox) -> None:
+    """One question to a number that owns more than one shop, then nothing more.
+
+    The owner has to say which shop, so this is the one case where a text with
+    no single shop gets an answer. It is sent only when replies are actually
+    live; otherwise the row waits in the admin like the others.
+    """
+    settings = app.state.settings
+    names = shop_names(tenants, route.owners)
+    if not names:
+        return
+    body = f"Which shop is this for? {', '.join(names)}. Reply with the shop name."
+    if not (getattr(settings, "sms_chat_auto_reply", False) and not getattr(
+        settings, "sms_chat_dry_run", True
+    )):
+        return
+    key = f"inbox-ask:{event_id}"
+    agent = getattr(app.state, "sms_chat_agent", None)
+    sender = getattr(agent, "send", None) if agent is not None else None
+    if sender is not None:
+        status = await sender(None, phone, body, key)
+    else:
+        status, _provider_id = await send_chat_sms(settings, None, phone, body, key)
+    if status in {"accepted", "sent"} and inbox is not None:
+        await inbox.mark_asked(event_id)
+
+
+async def _hold_unmatched(
+    request, tenants, route, phone: str, text: str, event_id: str, occurred_at
+) -> JSONResponse:
+    """Keep a text that belongs to no single shop. Never answer it."""
+    inbox = getattr(request.app.state, "sms_inbox", None)
+    if inbox is None:
+        logger.warning(
+            "Text from %s matches %s and there is no inbox to hold it", phone, route.kind
+        )
+        return JSONResponse({"ok": True})
+    added = await inbox.add(
+        event_id,
+        phone,
+        text,
+        route.kind,
+        candidates=route.candidates,
+        owners=route.owners,
+        received_at=occurred_at,
+    )
+    logger.info(
+        "Text from %s held as %s (shops: %s)",
+        phone,
+        route.kind,
+        ",".join(route.candidates) or "none",
+    )
+    if added and route.needs_owner_choice:
+        try:
+            await _ask_which_shop(request.app, tenants, route, phone, event_id, inbox)
+        except Exception as exc:
+            logger.warning("Owner shop question failed (%s)", type(exc).__name__)
+    return JSONResponse({"ok": True, "held": route.kind})
 
 
 async def _answer(app, tenant, phone: str, text: str, event_id: str) -> None:
@@ -90,8 +160,16 @@ async def sms_chat_webhook(request: Request) -> JSONResponse:
             targets = payload.get("to")
             if isinstance(targets, list) and targets and isinstance(targets[0], dict):
                 to_number = targets[0].get("phone_number")
-            tenant = _tenant_for(request.app, tenants, to_number)
-            if tenant is not None:
+            shared = _shared_number(settings)
+            candidates = []
+            if shared is not None and to_number == shared:
+                # A receipt on the shared number names no shop, so try them all:
+                # the one holding that provider id is the one that sent it.
+                candidates = list(tenants)
+            else:
+                tenant = _tenant_for(request.app, tenants, to_number)
+                candidates = [tenant] if tenant is not None else []
+            for tenant in candidates:
                 try:
                     await store.apply_receipt(tenant.id, provider_id, status)
                 except Exception as exc:
@@ -117,16 +195,6 @@ async def sms_chat_webhook(request: Request) -> JSONResponse:
         return JSONResponse({"ok": True})
     if not 0 < len(text.strip()) <= 1600:
         return JSONResponse({"ok": True})
-    tenant = _tenant_for(request.app, tenants, destination)
-    if tenant is None or store is None:
-        return JSONResponse({"ok": True})
-    if (
-        tenant.owner_sms.messaging_profile_id
-        and payload.get("messaging_profile_id")
-        and payload.get("messaging_profile_id") != tenant.owner_sms.messaging_profile_id
-    ):
-        return JSONResponse({"ok": True})
-
     occurred_at = datetime.now(UTC)
     raw_time = payload.get("received_at") or data.get("occurred_at")
     if isinstance(raw_time, str):
@@ -136,6 +204,29 @@ async def sms_chat_webhook(request: Request) -> JSONResponse:
                 occurred_at = parsed
         except ValueError:
             pass
+
+    shared = _shared_number(settings)
+    if shared is not None and destination == shared:
+        # One number carries every shop's texts, so the sender decides the shop.
+        route = await resolve_shared_text(tenants, store, phone)
+        if route.kind != SHOP or route.tenant is None:
+            return await _hold_unmatched(
+                request, tenants, route, phone, text.strip(), event_id, occurred_at
+            )
+        tenant = route.tenant
+        logger.info("Shared number: text from %s routed to shop %s", phone, tenant.id)
+    else:
+        tenant = _tenant_for(request.app, tenants, destination)
+        if tenant is None or store is None:
+            return JSONResponse({"ok": True})
+        if (
+            tenant.owner_sms.messaging_profile_id
+            and payload.get("messaging_profile_id")
+            and payload.get("messaging_profile_id") != tenant.owner_sms.messaging_profile_id
+        ):
+            return JSONResponse({"ok": True})
+    if store is None:
+        return JSONResponse({"ok": True})
     stored = await store.add_event(
         tenant.id,
         phone,

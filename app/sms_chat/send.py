@@ -32,18 +32,26 @@ def message_key(event_id: str) -> str:
 
 async def send_chat_sms(
     settings: Any,
-    tenant: Tenant,
+    tenant: Tenant | None,
     to_number: str,
     body: str,
     key: str,
     *,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[str, str]:
-    """Send one SMS. Returns (status, provider message id)."""
+    """Send one SMS. Returns (status, provider message id).
+
+    With a shared texting number configured every shop sends from that number
+    and profile; without one, the shop's own numbers are used as before.
+    """
     api_key = getattr(settings, "unified_sms_api_key", None) or getattr(
         settings, "owner_sms_api_key", None
     )
-    if api_key is None or not tenant.owner_sms.messaging_profile_id:
+    shared_number = getattr(settings, "sms_shared_number", None)
+    shared_profile = getattr(settings, "sms_shared_profile_id", None)
+    from_number = shared_number or (tenant.owner_sms.number if tenant else None)
+    profile = shared_profile or (tenant.owner_sms.messaging_profile_id if tenant else None)
+    if api_key is None or not profile or not from_number:
         return "held_configuration", ""
     headers = {
         "authorization": f"Bearer {api_key.get_secret_value()}",
@@ -51,10 +59,10 @@ async def send_chat_sms(
         "Idempotency-Key": key,
     }
     payload = {
-        "from": tenant.owner_sms.number,
+        "from": from_number,
         "to": to_number,
         "text": body,
-        "messaging_profile_id": tenant.owner_sms.messaging_profile_id,
+        "messaging_profile_id": profile,
     }
     own_client = client is None
     http = client or httpx.AsyncClient(timeout=8)
