@@ -41,9 +41,7 @@
           "Thermostat installation"
         ]
       },
-      "phone_numbers": [
-        "+18886763285"
-      ],
+      "phone_numbers": [],
       "voice": "cedar",
       "openai_api_key": "env:CLIENT_OPENAI_API_KEY",
       "openai_webhook_secret": "env:CLIENT_OPENAI_WEBHOOK_SECRET",

@@ -17,9 +17,14 @@
 - Health: `GET /health` returns 200; check it after every deploy.
 - Chat transcript dry run, no network, $0: `python -m app.sms_chat.dryrun --demo`
 
+Onboarding a real shop (buy the number through acceptance): see
+[first-client-runbook.md](first-client-runbook.md).
+
 ## Numbers
-- +1 (888) 676-3285 = client line (real receptionist intake, cedar voice, gpt-live-1.1)
-- +1 (317) 558-7752 = demo line (River City casual AI persona)
+- +1 (317) 558-7752 = demo line (River City casual AI persona), connected to the
+  Telnyx voice connection `openai-sip`
+- +1 (888) 676-3285 = the old client line. Released at Telnyx on 2026-12-10 and no
+  longer on the client shop's record, so nothing routes to it.
 - Admin dashboard: https://servicering-hvac3.gentlebeach-c40c14f7.koreacentral.azurecontainerapps.io/admin (owner dashboard token)
 
 ## Limits live now

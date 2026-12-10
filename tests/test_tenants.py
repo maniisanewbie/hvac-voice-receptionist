@@ -365,3 +365,18 @@ async def test_reloading_registry_requires_tenants_file() -> None:
     with pytest.raises(TenantConfigError):
         ReloadingTenantRegistry(Settings())
 
+
+
+def test_the_shipped_prod_shops_file_loads() -> None:
+    """The file the live app mounts is checked here, so a bad edit fails CI."""
+    path = os.path.join("app", "deploy", "tenants.prod.json")
+    registry = ReloadingTenantRegistry(Settings(_env_file=None, tenants_file=path))
+
+    tenants = asyncio.run(registry.list_tenants())
+    by_id = {tenant.id: tenant for tenant in tenants}
+    assert "demo" in by_id
+    # The demo line: the number Telnyx has on the openai-sip voice connection.
+    assert by_id["demo"].phone_numbers == ("+13175587752",)
+    # The released 888 must not be claimed by any shop.
+    claimed = {number for tenant in tenants for number in tenant.phone_numbers}
+    assert "+18886763285" not in claimed
