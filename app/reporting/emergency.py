@@ -105,7 +105,13 @@ def recorded_alert_status(intake: Any) -> str:
     as "no alert was requested", and must not read as if it were.
     """
     status = getattr(intake, "emergency_alert_status", None) or ""
-    return status or "not_recorded"
+    if not status:
+        return "not_recorded"
+    if status == "not_requested" and not getattr(intake, "alert_outcome_recorded", False):
+        # Written before this build tracked outcomes: the value is a serialized
+        # default, not a decision.
+        return "not_recorded"
+    return status
 
 
 def with_recorded_alert(intake: Any) -> Any:
@@ -118,7 +124,12 @@ def with_recorded_alert(intake: Any) -> Any:
     if intake.emergency_alert_status is None and not (
         intake.urgency == "emergency" or intake.safety_hazard
     ):
-        return intake.model_copy(update={"emergency_alert_status": "not_requested"})
+        return intake.model_copy(
+            update={
+                "emergency_alert_status": "not_requested",
+                "alert_outcome_recorded": True,
+            }
+        )
     return intake
 
 
@@ -169,43 +180,41 @@ def message_body(deps) -> str:
 async def notify_emergency(deps) -> str:
     settings = deps.settings
     routing = deps.emergency_routing
+    def record(status: str) -> str:
+        """Write the outcome and mark it as deliberately recorded."""
+        deps.intake.emergency_alert_status = status
+        deps.intake.alert_outcome_recorded = True
+        return status
+
     if not sms_sending_allowed(settings):
         # The master switch is off: nobody is texted, and the report says so
         # rather than looking as if the alert simply never fired.
-        deps.intake.emergency_alert_status = "disabled"
-        return "disabled"
+        return record("disabled")
     if not settings.emergency_sms_enabled or not routing.enabled:
-        deps.intake.emergency_alert_status = "disabled"
-        return "disabled"
+        return record("disabled")
     recipient = routing.recipient(deps.intake.custom_answers)
     if settings.emergency_sms_dry_run:
-        deps.intake.emergency_alert_status = "dry_run"
-        return "dry_run"
+        return record("dry_run")
     if (
         not recipient
         or not settings.emergency_sms_api_key
         or not settings.emergency_sms_from
         or normalize_e164(settings.emergency_sms_from) != settings.emergency_sms_from
     ):
-        deps.intake.emergency_alert_status = "held_configuration"
-        return "held_configuration"
+        return record("held_configuration")
     if settings.call_state_database_url is None:
-        deps.intake.emergency_alert_status = "held_storage"
-        return "held_storage"
+        return record("held_storage")
     store = EmergencyAlertStore(settings.call_state_database_url.get_secret_value())
     tenant = deps.call.tenant_id or ""
     identity = state_key(deps.call)
     try:
         async with asyncio.timeout(settings.call_state_timeout_seconds):
             if not await store.claim(tenant, identity, recipient):
-                status = await store.status(tenant, identity)
-                deps.intake.emergency_alert_status = status
-                return status
+                return record(await store.status(tenant, identity))
     except Exception as exc:
         logger.warning("Emergency alert budget unavailable (%s)", type(exc).__name__)
-        deps.intake.emergency_alert_status = "held_storage"
-        return "held_storage"
-    deps.intake.emergency_alert_status = "sending"
+        return record("held_storage")
+    record("sending")
     status, provider_id = "unknown", None
     payload = {
         "from": settings.emergency_sms_from,
@@ -241,5 +250,4 @@ async def notify_emergency(deps) -> str:
             await store.finish(tenant, identity, status, provider_id)
     except Exception as exc:
         logger.warning("Emergency SMS outcome save failed (%s)", type(exc).__name__)
-    deps.intake.emergency_alert_status = status
-    return status
+    return record(status)

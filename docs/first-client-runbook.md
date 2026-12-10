@@ -232,6 +232,22 @@ budget before launch. No live admission behavior was changed as part of this wor
   world. Every step above can be individually correct and still fail end to
   end, which is exactly what this catches.
 
+## What an alert status on a saved report means
+
+Every report written from this build carries the owner-alert outcome and a
+marker saying the outcome was recorded deliberately. The calls page, the queue,
+the report email and the summary read both together.
+
+- A row written before that marker existed shows "no saved owner-alert outcome",
+  even when the stored text says `not_requested`, because older builds
+  serialized the model default on every report. That default was never a
+  decision, so it is not read as one.
+- An outcome the default could never produce, such as `accepted`, `failed`,
+  `disabled` or `held_configuration`, is trusted on its own.
+- Historical rows are read, never rewritten. A call saved before the field
+  existed is indistinguishable from one where the value was defaulted, and both
+  stay unrecorded.
+
 ## What a restart does
 
 A restart is safe in the ways that cost money or double-book, and lossy in the

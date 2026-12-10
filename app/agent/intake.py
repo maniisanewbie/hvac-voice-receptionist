@@ -73,6 +73,10 @@ class CallIntake(BaseModel):
     # keeps the two apart: None survives a save/reload, and an explicit
     # "not_requested" is only ever written by a build that decided it.
     emergency_alert_status: str | None = None
+    # Set only when a build that tracks alert outcomes wrote this record. An
+    # older record serialized its default, so a stored "not_requested" on its
+    # own proves nothing and must not be read as a decision.
+    alert_outcome_recorded: bool = False
     offered_slots: list[AppointmentSlot] = Field(default_factory=list)
     transfer_requested: bool = False
     message_for_staff: str | None = None

@@ -307,7 +307,11 @@ def test_every_alert_outcome_has_its_own_honest_sentence():
 def test_the_calls_page_states_the_alert_outcome_for_every_status(status):
     call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="emergency"))
     call = call.model_copy(
-        update={"intake": call.intake.model_copy(update={"emergency_alert_status": status})}
+        update={
+            "intake": call.intake.model_copy(
+                update={"emergency_alert_status": status, "alert_outcome_recorded": True}
+            )
+        }
     )
     html = _render_call(call)
     # The page escapes its text, so compare against the escaped sentence.
@@ -317,7 +321,10 @@ def test_the_calls_page_states_the_alert_outcome_for_every_status(status):
 def test_an_emergency_call_with_no_alert_requested_still_says_so():
     call = _call_report(
         intake=CallIntake(
-            caller_name="Jordan", urgency="emergency", emergency_alert_status="not_requested"
+            caller_name="Jordan",
+            urgency="emergency",
+            emergency_alert_status="not_requested",
+            alert_outcome_recorded=True,
         )
     )
     assert "No owner alert was requested" in _render_call(call)
@@ -345,7 +352,11 @@ def test_a_routine_call_is_not_cluttered_with_an_alert_line():
 def test_the_queue_flags_an_emergency_whose_alert_was_not_accepted(status):
     call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="emergency"))
     call = call.model_copy(
-        update={"intake": call.intake.model_copy(update={"emergency_alert_status": status})}
+        update={
+            "intake": call.intake.model_copy(
+                update={"emergency_alert_status": status, "alert_outcome_recorded": True}
+            )
+        }
     )
     items = build_queue([], [call], call.ended_at)
     flagged = [item for item in items if item.kind == "emergency_alert"]
@@ -391,7 +402,10 @@ def test_an_unrecorded_alert_survives_a_call_state_round_trip():
     assert recorded_alert_status(reloaded) == "not_recorded"
 
     explicit = CallIntake(
-        caller_name="Jordan", urgency="routine", emergency_alert_status="not_requested"
+        caller_name="Jordan",
+        urgency="routine",
+        emergency_alert_status="not_requested",
+        alert_outcome_recorded=True,
     )
     again = CallIntake.model_validate_json(explicit.model_dump_json())
     assert recorded_alert_status(again) == "not_requested"
@@ -406,7 +420,10 @@ def test_an_unrecorded_alert_survives_a_report_round_trip():
 
     explicit = _call_report(
         intake=CallIntake(
-            caller_name="Jordan", urgency="emergency", emergency_alert_status="not_requested"
+            caller_name="Jordan",
+            urgency="emergency",
+            emergency_alert_status="not_requested",
+            alert_outcome_recorded=True,
         )
     )
     stored = CallReport.model_validate_json(explicit.model_dump_json())
@@ -433,3 +450,34 @@ def test_a_hazard_or_emergency_call_never_claims_an_alert_was_not_requested(inta
 def test_an_existing_alert_outcome_is_left_alone():
     held = CallIntake(caller_name="Jordan", urgency="routine", emergency_alert_status="failed")
     assert with_recorded_alert(held).emergency_alert_status == "failed"
+
+
+def test_an_old_row_with_a_serialized_default_is_not_read_as_a_decision():
+    """Before this build tracked outcomes, every row carried the default value."""
+    old = CallIntake.model_validate(
+        {"caller_name": "Jordan", "urgency": "emergency", "emergency_alert_status": "not_requested"}
+    )
+    assert old.alert_outcome_recorded is False
+    assert recorded_alert_status(old) == "not_recorded"
+    html = _render_call(_call_report(intake=old))
+    assert "no saved owner-alert outcome" in html
+    assert "No owner alert was requested" not in html
+    assert old.model_dump_json() and recorded_alert_status(
+        CallIntake.model_validate_json(old.model_dump_json())
+    ) == "not_recorded"
+
+
+def test_a_recorded_outcome_is_trusted_even_without_the_marker():
+    """A value the default could never produce is a real attempt outcome."""
+    old = CallIntake.model_validate(
+        {"caller_name": "Jordan", "urgency": "emergency", "emergency_alert_status": "failed"}
+    )
+    assert old.alert_outcome_recorded is False
+    assert recorded_alert_status(old) == "failed"
+
+
+async def test_the_alert_path_marks_its_own_outcome(monkeypatch):
+    deps = deps_for(sms_outbound_enabled=False)
+    assert await notify_emergency(deps) == "disabled"
+    assert deps.intake.alert_outcome_recorded is True
+    assert recorded_alert_status(deps.intake) == "disabled"
