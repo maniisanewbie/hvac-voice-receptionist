@@ -58,7 +58,18 @@ async def test_find_recording_filters_by_both_numbers_and_the_window():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen["url"] = str(request.url)
-        return httpx.Response(200, json={"data": [{"id": "the-call", "duration_millis": 181000}]})
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "the-call",
+                        "duration_millis": 181000,
+                        "recording_started_at": "2026-12-10T09:00:04.000Z",
+                    }
+                ]
+            },
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         found = await find_recording(
@@ -83,8 +94,16 @@ async def test_two_calls_from_one_number_attach_nothing():
             200,
             json={
                 "data": [
-                    {"id": "short", "duration_millis": 5000},
-                    {"id": "the-call", "duration_millis": 181000},
+                    {
+                        "id": "short",
+                        "duration_millis": 5000,
+                        "recording_started_at": "2026-12-10T09:00:02.000Z",
+                    },
+                    {
+                        "id": "the-call",
+                        "duration_millis": 181000,
+                        "recording_started_at": "2026-12-10T09:01:00.000Z",
+                    },
                 ]
             },
         )
@@ -532,3 +551,48 @@ def test_emergency_text_budgets_for_the_qualifying_detail_first():
     summary = summary_sms(call)
     assert "no name given" in summary
     assert summary.index("two children under five") < summary.index("Address:")
+
+
+async def test_a_recording_outside_the_window_is_not_a_candidate():
+    """If the server ignores the time filter, the window is still enforced here."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "last-week",
+                        "duration_millis": 181000,
+                        "recording_started_at": "2026-12-03T09:00:00.000Z",
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        found = await find_recording(
+            KEY,
+            from_number="+15555550123",
+            to_number="+13175587752",
+            started_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 12, 10, 9, 5, tzinfo=UTC),
+            client=client,
+        )
+    assert found is None
+
+
+async def test_a_recording_with_no_start_time_is_not_a_candidate():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"id": "no-clock"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        found = await find_recording(
+            KEY,
+            from_number="+15555550123",
+            to_number="+13175587752",
+            started_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 12, 10, 9, 5, tzinfo=UTC),
+            client=client,
+        )
+    assert found is None

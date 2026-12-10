@@ -65,7 +65,10 @@ by the two numbers and a padded time window, and that window is a search filter,
 not a duration and not an identity. The lookup now attaches a recording only when
 exactly one matches and plays nothing when a caller dialled twice inside the
 window, because choosing the closest duration is a guess that would save another
-caller's audio against this call. Telnyx documents an exact `filter[sip_call_id]`
+caller's audio against this call. The window itself is re-checked against each
+recording's own start time, because the time filter is a query parameter this
+app has not seen the carrier honour; a recording that cannot be placed inside
+the window, or that carries no start time, is not a candidate. Telnyx documents an exact `filter[sip_call_id]`
 on the recordings list endpoint
 (https://developers.telnyx.com/api-reference/call-recordings/list-all-call-recordings),
 but the SIP Call-ID OpenAI forwards has not been verified to be the value Telnyx

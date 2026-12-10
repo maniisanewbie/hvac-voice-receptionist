@@ -24,7 +24,7 @@ stays off rather than guessing.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 
 import httpx
 
@@ -58,6 +58,20 @@ def _download_from(data: dict) -> str | None:
     return None
 
 
+def _inside_window(item: dict, started_at: datetime, ended_at: datetime) -> bool:
+    """True only when the recording's own start falls inside the search window."""
+    raw = item.get("recording_started_at") or item.get("created_at")
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return started_at <= moment <= ended_at
+
+
 async def find_recording(
     api_key: str,
     *,
@@ -69,9 +83,10 @@ async def find_recording(
 ) -> str | None:
     """Return the recording id for one call, or None.
 
-    Filters by both numbers and the call window and attaches a recording only
-    when exactly one comes back. Two candidates mean the identity is unproven,
-    so nothing is returned. Never raises.
+    Filters by both numbers and the call window, re-checks each recording's own
+    start time against that window, and attaches one only when exactly one
+    survives. Two candidates mean the identity is unproven, so nothing is
+    returned. Never raises.
     """
     params = {
         "filter[from]": from_number,
@@ -96,7 +111,13 @@ async def find_recording(
         candidates = [
             item
             for item in data
-            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and item["id"]
+            # The time filter is a query parameter this app has not seen the
+            # server honour, so the window is re-checked here. A recording that
+            # cannot be placed inside it is not a candidate.
+            and _inside_window(item, started_at, ended_at)
         ]
         if len(candidates) == 1:
             return candidates[0]["id"]
