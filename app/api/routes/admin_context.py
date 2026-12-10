@@ -158,6 +158,20 @@ def _session(request: Request) -> tuple[str, str]:
     return token, _csrf(token)
 
 
+def _memory_off_page(title: str) -> HTMLResponse:
+    """Memory admin is off: a page saying so, never a JSON blob in the nav."""
+    body = admin_shell(
+        title,
+        f"<h1>{title}</h1>"
+        "<p class='muted'>Contact memory is switched off on this deployment, so there "
+        "is nothing to show here yet. It fills up once the memory service is "
+        "configured.</p>"
+        "<p class='muted'><a href='/admin/shops'>Back to Shops</a></p>",
+        active="shops",
+    )
+    return HTMLResponse(body, headers=dict(SECURITY_HEADERS))
+
+
 async def _service(request: Request) -> Any:
     service = getattr(request.app.state, "sms_chat_admin", None)
     if service is None:
@@ -666,6 +680,8 @@ async def admin_context_page(request: Request) -> HTMLResponse:
     _session(request)
     if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
         raise HTTPException(status_code=429)
+    if getattr(request.app.state, "sms_chat_admin", None) is None:
+        return _memory_off_page("Memory admin")
     tenant = _pick(await _tenants(request), request.query_params.get("tenant_id"))
     if tenant is None:
         raise HTTPException(status_code=404, detail="No shops configured")
@@ -686,6 +702,8 @@ async def changelog_page(
     _session(request)
     if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
         raise HTTPException(status_code=429)
+    if getattr(request.app.state, "sms_chat_admin", None) is None:
+        return _memory_off_page("Change log")
     service = await _service(request)
     tenants = await _tenants(request)
     chosen = next((item for item in tenants if item.id == tenant_id), None)
@@ -750,6 +768,8 @@ async def admin_context_log(request: Request) -> JSONResponse:
     _session(request)
     if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
         raise HTTPException(status_code=429)
+    if getattr(request.app.state, "sms_chat_admin", None) is None:
+        return _memory_off_page("Memory admin")
     tenant = _pick(await _tenants(request), request.query_params.get("tenant_id"))
     if tenant is None:
         raise HTTPException(status_code=404, detail="No shops configured")

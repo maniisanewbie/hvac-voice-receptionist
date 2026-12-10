@@ -488,3 +488,96 @@ async def test_a_failed_checklist_write_does_not_undo_a_bought_number(monkeypatc
     assert response.status_code == 200
     assert "Ordered +13175550142" in response.text
     assert "checklist entry (number_bought) could not be saved" in response.text
+
+
+async def test_two_overlapping_buys_order_the_number_once(monkeypatch):
+    """A double-click is one purchase, not two charges."""
+    import asyncio
+
+    app, tenant = build()
+    monkeypatch.setattr(
+        admin_onboarding.provisioning,
+        "search_numbers",
+        lambda key, **k: _done(
+            Result(
+                ok=True,
+                data={
+                    "phone_numbers": [
+                        {
+                            "phone_number": "+13175589999",
+                            "cost_information": {"upfront_cost": "1.00", "currency": "USD"},
+                        }
+                    ]
+                },
+            )
+        ),
+    )
+    calls: list[str] = []
+
+    async def slow_buy(key, number, **kwargs):
+        calls.append(number)
+        await asyncio.sleep(0.05)
+        return Result(ok=True, data={"id": "order-1", "status": "pending"})
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", slow_buy)
+    async with client_for(app) as client:
+        await client.get(f"/admin/shops/{tenant.id}?area_code=317")
+        form = {
+            **form_for(app),
+            "number": "+13175589999",
+            "quoted": "1.00 USD",
+            "confirm_amount": "1.00 USD",
+        }
+        first, second = await asyncio.gather(
+            client.post(f"/admin/shops/{tenant.id}/buy", data=form),
+            client.post(f"/admin/shops/{tenant.id}/buy", data=form),
+        )
+    assert calls == ["+13175589999"]
+    bodies = [first.text, second.text]
+    assert sum("Ordered +13175589999" in body for body in bodies) == 1
+    # The second one is refused, either as in-flight or because the quote was
+    # spent by the first. Both mean the same thing: it did not buy.
+    refused = next(body for body in bodies if "Ordered +13175589999" not in body)
+    assert "already in progress" in refused or "no longer current" in refused
+
+
+async def test_a_number_the_shop_already_owns_is_not_bought_again(monkeypatch):
+    tenant = shop(phone_numbers=["+13175589999"])
+    app, tenant = build(tenant)
+    monkeypatch.setattr(
+        admin_onboarding.provisioning,
+        "search_numbers",
+        lambda key, **k: _done(
+            Result(
+                ok=True,
+                data={
+                    "phone_numbers": [
+                        {
+                            "phone_number": "+13175589999",
+                            "cost_information": {"upfront_cost": "1.00", "currency": "USD"},
+                        }
+                    ]
+                },
+            )
+        ),
+    )
+    calls: list[str] = []
+
+    async def fake_buy(key, number, **kwargs):
+        calls.append(number)
+        return Result(ok=True, data={"id": "order-1"})
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", fake_buy)
+    async with client_for(app) as client:
+        await client.get(f"/admin/shops/{tenant.id}?area_code=317")
+        response = await client.post(
+            f"/admin/shops/{tenant.id}/buy",
+            data={
+                **form_for(app),
+                "number": "+13175589999",
+                "quoted": "1.00 USD",
+                "confirm_amount": "1.00 USD",
+            },
+        )
+    assert calls == []
+    assert "already on this shop" in response.text

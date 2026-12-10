@@ -127,8 +127,8 @@ async def money_page(request: Request, tenant_id: str = "") -> HTMLResponse:
         )
     elif purchase:
         rows.append(
-            ("Number on file", purchase,
-             "the charge is on the Telnyx invoice, not recorded here")
+            ("Purchase record", purchase,
+             "what the shop was bought for; the live number is on the shop page")
         )
     total = totals["voice"] + totals["recording"] + totals["texts"]
     options = "".join(

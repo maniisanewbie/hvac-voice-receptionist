@@ -41,6 +41,9 @@ QUOTE_TTL_SECONDS = 600
 # (tenant, number) -> (quoted amount, when). A quote older than the TTL cannot
 # authorise a purchase; the page must search again so the price is current.
 _QUOTES: dict[tuple[str, str], tuple[str, float]] = {}
+# A purchase already talking to the carrier. Checked and filled without an
+# await between, so two overlapping submissions cannot both get through.
+_INFLIGHT: set[tuple[str, str]] = set()
 
 
 def _page(body: str, *, title: str = "Shop setup") -> str:
@@ -101,6 +104,11 @@ def _steps_html(rows: list[dict[str, Any]]) -> str:
             f"{label}{detail}{who}</li>"
         )
     return f"<ul>{''.join(items)}</ul>"
+
+
+def _join_notes(*notes: str) -> str:
+    """Several failed saves read as separate sentences, not one run-on."""
+    return " ".join(note.strip() for note in notes if note and note.strip())
 
 
 def _note_line(note: str) -> str:
@@ -379,9 +387,32 @@ async def buy_number(request: Request, tenant_id: str) -> Response:
             tenant.id,
             message=f"Nothing was bought. To approve the spend, type exactly: {quoted}",
         )
-    result = await provisioning.buy_number(_api_key(request), number)
+    if number in tenant.phone_numbers:
+        return await _shop_page(
+            request,
+            tenant.id,
+            message=f"{number} is already on this shop. Nothing was bought.",
+        )
+    if (tenant.id, number) in _INFLIGHT:
+        return await _shop_page(
+            request,
+            tenant.id,
+            message=(
+                f"The order for {number} is already in progress. Wait for it to come "
+                "back before trying again."
+            ),
+        )
+    # Claim the purchase before the carrier call, and spend the quote with it, so
+    # a double-click cannot order twice. A failed order gets its quote back.
+    _INFLIGHT.add((tenant.id, number))
+    _QUOTES.pop((tenant.id, number), None)
+    try:
+        result = await provisioning.buy_number(_api_key(request), number)
+    finally:
+        _INFLIGHT.discard((tenant.id, number))
+    if not result.ok:
+        _QUOTES[(tenant.id, number)] = (quoted, at)
     if result.ok:
-        _QUOTES.pop((tenant.id, number), None)
         note = await _record_step(
             request, tenant.id, "number_bought", "done", detail=f"{number} ({quoted})"
         )
@@ -431,20 +462,24 @@ async def wire_shop(request: Request, tenant_id: str) -> Response:
     note = await _record_step(request, tenant.id, "connection_attached", "done")
     messaging = await provisioning.set_messaging_profile(key, number_id, profile)
     if not messaging.ok:
-        note += await _record_step(
+        note = _join_notes(note, await _record_step(
             request, tenant.id, "profile_set", "failed", detail=messaging.message
-        )
+        ))
         return await _shop_page(request, tenant.id, result=messaging, note=note)
-    note += await _record_step(request, tenant.id, "profile_set", "done")
+    note = _join_notes(
+        note, await _record_step(request, tenant.id, "profile_set", "done")
+    )
     webhook = await provisioning.set_profile_webhook(
         key, profile, f"{base}/webhooks/unified-sms"
     )
     if not webhook.ok:
-        note += await _record_step(
+        note = _join_notes(note, await _record_step(
             request, tenant.id, "webhook_wired", "failed", detail=webhook.message
-        )
+        ))
         return await _shop_page(request, tenant.id, result=webhook, note=note)
-    note += await _record_step(request, tenant.id, "webhook_wired", "done")
+    note = _join_notes(
+        note, await _record_step(request, tenant.id, "webhook_wired", "done")
+    )
     return await _shop_page(
         request,
         tenant.id,

@@ -1,8 +1,11 @@
 """The shop's own email address for owner alerts. Never taken from a call or text."""
 
+import logging
 import re
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+logger = logging.getLogger(__name__)
 
 ADDRESS_RE = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[A-Za-z]{2,}$")
 
@@ -39,4 +42,13 @@ class OwnerEmailRoute(BaseModel):
                 raise ValueError("The owner email address must be lower case and trimmed")
             if not ADDRESS_RE.match(value):
                 raise ValueError("The owner email address is not a plain email address")
+            # A digits-only local part is how an email-to-SMS gateway usually
+            # looks. It is not refused, but it leaves a trace so an unlisted
+            # carrier domain does not disappear silently.
+            if value.split("@", 1)[0].isdigit():
+                logger.warning(
+                    "Owner email %s has a digits-only local part: if that domain is a "
+                    "carrier gateway, alerts to it are held while texting is off",
+                    value,
+                )
         return self

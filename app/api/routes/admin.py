@@ -388,6 +388,8 @@ async def admin_health(request: Request) -> HTMLResponse:
             webhook_missing=panel.webhook_missing,
             deploy_marker=panel.deploy_marker,
             now=panel.now,
+            held_recipients=panel.held_recipients,
+            inbox_off=panel.inbox_off,
         ),
         headers={"Cache-Control": "no-store"},
     )

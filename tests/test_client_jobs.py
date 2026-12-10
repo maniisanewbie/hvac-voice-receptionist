@@ -185,7 +185,8 @@ async def test_admin_page_lists_the_job_and_the_exact_text_the_customer_got(monk
         text for text in await texts(store, tenant, request) if text.get("kind") == "declined"
     )
     assert sent["text"].split("\n")[0] in page.text
-    assert "dry_run" in page.text
+    # The owner reads a sentence, not the internal token.
+    assert "dry run" in page.text and "dry_run" not in page.text
     # Closed jobs keep their history but lose the buttons.
     assert f"/jobs/{request.ref}/accept" not in page.text
     assert "declined" in page.text

@@ -18,6 +18,16 @@ from app.reporting.report import CallReport
 from app.unified_sms.customer_texts import day_text, window_text
 
 
+def _words(value: str | None) -> str:
+    """Delivery states in the owner's words, never a bare internal token."""
+    if not value:
+        return "unknown"
+    text = value.replace("_", " ").strip().lower()
+    if text in {"disabled", "sms off"}:
+        return "texting off, nobody was texted"
+    return text
+
+
 def _client_key(request: Request) -> str:
     """Who is trying to log in. Behind the ingress the socket peer is the ingress."""
     return _client(request)
@@ -144,8 +154,9 @@ def _job_card(tenant, job, events, token) -> str:
         told_html = "".join(
             f"<div style='margin-top:.5rem' class='muted'>"
             f"{escape(moment.astimezone(zone).strftime('%b %d, %I:%M %p'))} "
-            f"&middot; {escape(kind or 'text')} &middot; {escape(status or 'unknown')}"
-            f"{' &middot; ' + escape(reason) if reason and reason != status else ''}</div>"
+            f"&middot; {escape(kind or 'text')} &middot; {escape(_words(status))}"
+            f"{' &middot; ' + escape(_words(reason)) if reason and reason != status else ''}"
+            f"</div>"
             f"<div class='told' style='white-space:pre-wrap'>{escape(text)}</div>"
             for moment, kind, status, reason, text in told
         )

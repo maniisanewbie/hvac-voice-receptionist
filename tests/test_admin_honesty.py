@@ -62,3 +62,32 @@ def test_held_owner_addresses_are_named_while_texting_is_off() -> None:
 def test_nothing_is_held_once_texting_is_on() -> None:
     tenants = [shop("shop-b", "3175550100@txt.att.net")]
     assert _held_recipients(tenants, settings(sms_outbound_enabled=True)) == []
+
+
+async def test_the_health_route_shows_a_held_alert(tmp_path) -> None:
+    """The route, not the renderer: the row is only useful if it reaches the page."""
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.api.routes.admin import router
+    from app.tenants.registry import InMemoryTenantRegistry
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.settings = settings(
+        owner_dashboard_token="operator-token", call_log_path=tmp_path / "c.jsonl",
+        call_state_database_url=None,
+    )
+    app.state.tenants = InMemoryTenantRegistry(
+        [shop("shop-b", "3175550100@txt.att.net")]
+    )
+    app.state.sms_inbox = None
+    app.state.sms_chat_admin = None
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="https://testserver",
+        headers={"Authorization": "Bearer operator-token"},
+    ) as client:
+        page = await client.get("/admin/health")
+    assert page.status_code == 200
+    assert "3175550100@txt.att.net" in page.text
+    assert "Owner alerts held" in page.text

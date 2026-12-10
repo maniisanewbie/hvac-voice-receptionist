@@ -304,7 +304,7 @@ def _lights(
                 "missing for " + ", ".join(webhook_missing),
             ),
         ),
-        ("Last successful call", e(age)),
+        ("Newest call record", e(age)),
     ]
     return (
         "<table><tbody>"
@@ -387,7 +387,7 @@ def render_today(
 <div class="card"><strong>{e(verdict)}</strong></div>
 <h2>Waiting for you</h2>
 {queue_block}
-<h2>Overnight by shop</h2>
+<h2>Since midnight, by shop</h2>
 {_today_by_shop(tenants, calls, now)}
 <h2>Money now</h2>
 {money_block}
@@ -480,11 +480,17 @@ def render_health(
             not webhook_missing,
         ),
         (
-            "Last successful call",
+            "Newest call record",
             last_call.strftime("%d %b %H:%M UTC") if last_call else "never",
             last_call is not None,
         ),
-        ("Deploy marker", f"DEPLOY_BUMP={deploy_marker}", deploy_marker != "?"),
+        # Unset is not a fault: nothing in the repo sets it, so a red here would
+        # be permanent and would teach the operator to distrust the page.
+        (
+            "Deploy marker",
+            f"DEPLOY_BUMP={deploy_marker}" if deploy_marker != "?" else "not set on this build",
+            True,
+        ),
         ("Call data source", call_source, True),
         ("Shops in service", str(len([t for t in tenants if t.enabled])), True),
     ]

@@ -39,7 +39,9 @@ Onboarding a real shop (buy the number through acceptance): see
 ## A. 888 business-name swap (after Manikandan picks the name)
 1. Edit app/deploy/tenants.prod.json -> client tenant -> business.name
 2. Commit to main, push, wait for CI green (builds servicering-hvac:<sha7>)
-3. az containerapp update -n servicering-hvac3 -g servicering-rg --image serviceringacr.azurecr.io/servicering-hvac:<sha7>
+3. az containerapp update -n servicering-hvac3 -g servicering-rg --image serviceringacr.azurecr.io/servicering-hvac:<sha7> --set-env-vars DEPLOY_BUMP=<sha7>
+   (`DEPLOY_BUMP` is what the Health screen shows; without it the page says
+   "not set on this build" and nothing can prove which commit is live)
 4. Verify: az containerapp logs show -n servicering-hvac3 -g servicering-rg --tail 30 (startup complete, durable stores initialized)
 (No secret shortcut: TENANTS_JSON env is legacy/unused; tenant config ships in the image.)
 
