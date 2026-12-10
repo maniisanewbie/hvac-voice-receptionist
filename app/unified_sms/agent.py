@@ -552,26 +552,31 @@ class UnifiedSmsAgent:
         updated = await self.store.set_request_status(tenant.id, request.ref, status)
         if updated is None:
             return None, "no_match", contact
-        await self.store.add_event(
-            tenant.id,
-            request.phone,
-            f"owner-{status}-{uuid4().hex}",
-            "event",
-            "system",
-            {"action": f"job_{status}", "by": "owner", "ref": request.ref},
-            now,
-        )
-        outcome = await customer_texts.notify(
-            self.settings,
-            tenant,
-            self.store,
-            updated,
-            contact,
-            status,
-            now=now,
-            body=customer_texts.body_for(status, tenant, contact, updated),
-            inbound_reply=False,
-        )
+        try:
+            await self.store.add_event(
+                tenant.id,
+                request.phone,
+                f"owner-{status}-{uuid4().hex}",
+                "event",
+                "system",
+                {"action": f"job_{status}", "by": "owner", "ref": request.ref},
+                now,
+            )
+            outcome = await customer_texts.notify(
+                self.settings,
+                tenant,
+                self.store,
+                updated,
+                contact,
+                status,
+                now=now,
+                body=customer_texts.body_for(status, tenant, contact, updated),
+                inbound_reply=False,
+            )
+        except Exception as exc:
+            logger.warning("Customer notification outcome unknown after saved job (%s)",
+                           type(exc).__name__)
+            outcome = "unknown"
         return updated, outcome, contact
 
     async def _owner_status_change(
@@ -587,18 +592,7 @@ class UnifiedSmsAgent:
                 reply=f"{short_who(updated, contact)} was already closed. Nothing changed.",
             )
         verb = {"confirmed": "accepted", "declined": "declined", "cancelled": "cancelled"}[status]
-        lines = [f"{short_who(updated, contact)} {verb}."]
-        note = {
-            "accepted": "Texted them.",
-            "dry_run": "Test mode, not sent.",
-            "held_quiet_hours": "Text held until 8am.",
-            "reply_switch_off": "Customer texts off, not sent.",
-            "held_daily_cap": "Daily cap hit, not sent.",
-            "sms_off": "Texting is switched off, not sent.",
-            "opted_out": "They opted out, no text.",
-        }.get(outcome)
-        if note:
-            lines.append(note)
+        lines = [f"{short_who(updated, contact)} {verb}.", customer_texts.outcome_text(outcome)]
         return UnifiedSmsResult(
             role="owner",
             reply="\n".join(lines),

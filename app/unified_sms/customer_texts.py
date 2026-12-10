@@ -356,6 +356,29 @@ async def notify(
     return reason or status
 
 
+def outcome_text(outcome: str) -> str:
+    """What is known about the customer notification, separate from the job."""
+    return {
+        "accepted": "The customer text was submitted. Delivery is not confirmed.",
+        "failed": "The carrier rejected the customer text. It was not sent.",
+        "dry_run": "Test mode, not sent.",
+        "held_quiet_hours": "Not sent during quiet hours. It was not scheduled to retry.",
+        "reply_switch_off": "Customer texts are switched off. No text was sent.",
+        "shop_disabled": "Texting is off for this shop. No text was sent.",
+        "disabled": "Texting is disabled or paused. No text was sent.",
+        "held_daily_cap": "Daily customer text cap reached. No text was sent.",
+        "held_budget": "Texting budget reached. No text was sent.",
+        "sms_off": "Texting is switched off. No text was sent.",
+        "opted_out": "The customer opted out. No text was sent.",
+        "held_configuration": "Texting is not configured. No text was sent.",
+        "held_storage": "Safe text tracking is unavailable. No text was sent.",
+        "held_configuration_changed": (
+            "Duplicate protection blocked a new text. Check the earlier attempt."
+        ),
+        "duplicate": "Duplicate protection blocked a new text. Check the earlier attempt.",
+    }.get(outcome, "Customer text outcome unknown. Check the message log before retrying.")
+
+
 def body_for(kind: str, tenant: Tenant, contact: Contact | None, request: StaffRequest) -> str:
     if kind == "received":
         return request_received(tenant, contact, request)

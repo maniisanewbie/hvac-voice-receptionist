@@ -6,6 +6,8 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from app.core.config import Settings
 from app.tenants.models import Tenant
 from app.unified_sms import customer_texts
@@ -237,7 +239,7 @@ async def test_opted_out_customer_is_not_texted_and_the_reason_is_logged():
 
     reply = await sms(agent, tenant, OWNER_NUMBER, f"OK {request.ref[:4]}")
 
-    assert "They opted out" in reply.reply
+    assert "The customer opted out" in reply.reply
     events = await store.timeline(tenant.id, CUSTOMER_NUMBER)
     told = next(e for e in events if e.payload.get("kind") == "confirmed")
     assert told.payload["reason"] == "opted_out"
@@ -266,7 +268,7 @@ async def test_reply_switch_off_holds_the_text():
 
     reply = await sms(agent, tenant, OWNER_NUMBER, f"OK {request.ref[:4]}")
 
-    assert "Customer texts off" in reply.reply
+    assert "Customer texts are switched off" in reply.reply
     events = await store.timeline(tenant.id, CUSTOMER_NUMBER)
     told = next(e for e in events if e.payload.get("kind") == "confirmed")
     assert told.payload["reason"] == "reply_switch_off"
@@ -284,7 +286,7 @@ async def test_daily_cap_stops_a_runaway_sender():
 
     reply = await sms(agent, tenant, OWNER_NUMBER, f"OK {request.ref[:4]}")
 
-    assert "Daily cap hit" in reply.reply
+    assert "Daily customer text cap reached" in reply.reply
     events = await store.timeline(tenant.id, CUSTOMER_NUMBER)
     told = next(e for e in events if e.payload.get("kind") == "confirmed")
     assert told.payload["reason"] == "held_daily_cap"
@@ -386,3 +388,44 @@ def test_sanitiser_strips_what_forces_a_second_encoding():
     assert clean == "Furnace at 72F - \"no heat\" cafe"
     assert customer_texts.slots(clean) == len(clean)
     assert customer_texts.segments(clean) == 1
+
+
+
+@pytest.mark.parametrize(("command", "saved"), [("accept", "confirmed"), ("decline", "declined")])
+@pytest.mark.parametrize(("outcome", "wording"), [
+    ("accepted", "Delivery is not confirmed"),
+    ("failed", "The carrier rejected the customer text"),
+    ("unknown", "Check the message log before retrying"),
+    ("timeout", "Check the message log before retrying"),
+    ("held_configuration", "Texting is not configured"),
+    ("held_configuration_changed", "Duplicate protection blocked a new text"),
+    ("dry_run", "Test mode, not sent"),
+    ("sms_off", "Texting is switched off. No text was sent"),
+    ("new_provider_word", "Check the message log before retrying"),
+])
+async def test_owner_job_reply_separates_saved_decision_and_text(
+    monkeypatch, command, saved, outcome, wording,
+):
+    store, agent, settings = make_agent()
+    tenant = shop()
+    await intake(agent, tenant)
+    request = await request_for(store, tenant)
+    calls = []
+
+    async def fake_send(settings, tenant, store, to, body, *, message_key, **kwargs):
+        if message_key.startswith("reply:"):
+            return "dry_run", None
+        calls.append(message_key)
+        if outcome == "timeout":
+            raise TimeoutError("offline stub")
+        return outcome, "stub-id" if outcome == "accepted" else None
+
+    monkeypatch.setattr(customer_texts, "send_sms", fake_send)
+    settings.unified_sms_dry_run = outcome == "dry_run"
+    settings.sms_outbound_enabled = outcome != "sms_off"
+    reply = await sms(agent, tenant, OWNER_NUMBER, f"{command} {request.ref}")
+    assert (await store.request_by_ref(tenant.id, request.ref)).status == saved
+    first, delivery = reply.reply.splitlines()
+    assert first == ("Alex accepted." if command == "accept" else "Alex declined.")
+    assert wording in delivery
+    assert len(calls) == (0 if outcome in {"dry_run", "sms_off"} else 1)
