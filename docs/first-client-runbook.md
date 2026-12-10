@@ -1,8 +1,15 @@
 # First client runbook: from "yes" to a live shop
 
 Checklist for putting a real shop on the receptionist. Written 2026-12-10 from
-what the demo line actually took, so every step here has been done at least
-once. Work top to bottom: each step assumes the one before it.
+what the demo line actually took. Work top to bottom.
+
+**Calls start the day the number is bought. Only texting waits.** Toll-free
+verification is a messaging gate, not a voice gate: Telnyx sells voice
+toll-free numbers "pre-provisioned ... for instant use" and its pricing page
+puts it at "5 min to first call", while the verification guide only says that
+"before you can send your first outbound message from a Toll-Free phone number
+you must first 'Verify' the number". So a shop can take calls on day one and
+text nobody until verification clears, normally five business days or less.
 
 **Who** means who does it:
 
@@ -14,142 +21,180 @@ once. Work top to bottom: each step assumes the one before it.
 **Cost** is what we were actually charged where we have a bill, and marked
 "confirm" where we do not. Money moves only with Mani's approval.
 
+## The number design
+
+- **One number per shop for calls.** The dialled number is how the app knows
+  which shop a call belongs to, so every shop needs its own.
+- **One shared number for all texting**, carrying every shop's texts. A text
+  does not say which shop it is for, so the app works that out from who sent
+  it: a client of exactly one shop belongs to that shop, a client of two shops
+  is held as ambiguous, and an unknown sender is held as unassigned until
+  somebody assigns it in the admin. Nothing is auto-replied to until a shop is
+  known.
+- The shared texting number is the one that gets verified, once. The per-shop
+  calling numbers are never verified, because they never text.
+
 ## Before you start
 
-- A decision from the owner: their shop name, service area, hours, timezone,
-  services, the greeting, the number they want missed calls forwarded from, and
-  the mobile that should get the text summaries. Nothing else is needed from
-  them.
+- From the owner: shop name, service area, hours, timezone, services, the
+  greeting, the number their missed calls come from, and the mobile that should
+  get the text summaries. Nothing else.
 - The admin token for `/admin/shops`. It cannot be read back from the secret
   store, so if it is lost the shop cannot be created until it is rotated.
 
-## 1. Buy the number
+## Phase A - calls on day one
 
-- **Who:** us (Mani approves the spend). Telnyx portal, Numbers, Buy number.
-- **Cost:** toll-free quoted $2.00/month and we were charged $1.78 for the one
-  bought on 2026-12-10. A local number is cheaper; confirm the price on the
-  buy page before committing, since it varies by rate centre.
-- **Why a dedicated number:** the shop's number is the routing key. A number
-  shared with another shop cannot be told apart.
-- **If skipped:** nothing else in this list has anything to point at.
-- **Pick the kind on purpose:** toll-free needs carrier verification (step 5)
-  before it can text. A local number skips that wait but is tied to one area
-  code, which matters if the shop advertises a different one.
+### A1. Buy the shop's call number
 
-## 2. Assign the voice connection
+- **Who:** us (Mani approves the spend). Telnyx, Numbers, Buy number.
+- **Cost:** published at $1.00 per number per month on Telnyx's toll-free
+  pricing page; we were charged $1.78 for the one bought on 2026-12-10, so
+  check the buy page rather than quoting the list price. A local number is
+  priced separately and needs no documents.
+- **What to buy:** a toll-free or local number in the shop's area. Either works
+  for voice. Local avoids the toll-free verification entirely, at the cost of
+  10DLC brand and campaign work later (Phase B2).
+- **If skipped:** nothing else here has anything to point at.
+
+### A2. Assign the voice connection
 
 - **Who:** us. Telnyx, the number's voice settings, connection `openai-sip`.
 - **Cost:** $0 to assign. Calls are billed per minute by Telnyx and by OpenAI;
   the measured all-in figure on the toll-free trial was about $0.067 per
   minute including the model.
-- **What it does:** `openai-sip` sends the call to OpenAI's SIP endpoint, which
-  hands it to the app as a `live.transport.incoming` webhook. That is the only
-  path by which a call reaches the receptionist.
-- **If skipped:** the number rings into nothing (or the carrier's own default),
-  and the app never sees the call. This is the single most common way a new
-  number looks "broken".
+- **If skipped:** the number rings into nothing and the app never sees the
+  call. This is the most common way a new number looks "broken". Our own
+  877-690-0871 is in exactly that state today: active, connection "-", so it
+  cannot take calls yet.
 
-## 3. Give the shop its own messaging profile
-
-- **Who:** us. Telnyx, Messaging, create a profile named after the shop, then
-  attach the number to it.
-- **Cost:** $0.10/month to enable SMS on the number (about $1.10/month
-  recurring with a toll-free number), plus roughly $0.013-0.016 per text
-  all-in.
-- **Why per shop:** the profile id is what the app uses to send as that shop.
-  One profile shared by two shops means texts go out from the wrong line.
-- **If skipped:** the shop can take calls but cannot text anyone, and the owner
-  gets no summaries. Note the profile id; step 6 asks for it.
-
-## 4. Create the shop in the admin
+### A3. Create the shop in the admin
 
 - **Who:** us, at `/admin/shops` on the live app.
 - **Cost:** $0. No deploy, no restart: the shop is served within about five
   seconds of saving.
 - **What to enter:** business name (the shop id is made from it), service area,
-  hours, timezone, services, greeting, the shop's number from step 1, the
-  owner's mobile, and the messaging profile id from step 3.
-- **What it creates:** a shop record with its own number, owner number, context
-  form, clients, jobs and call log, listed alongside the demo shop on the same
-  page, with a switcher on the memory admin.
-- **If skipped:** calls and texts to the new number reach the app with no shop
-  to answer them. On a deployment with one shop that means the wrong shop
-  answers; with two or more the call is refused as not in service, which is
-  safe but is still a lost call.
+  hours, timezone, services, greeting, the shop's call number from A1, the
+  owner's mobile. The messaging profile id can wait for Phase B.
+- **If skipped:** calls reach the app with no shop to answer them. With one
+  shop configured the wrong shop answers; with two or more the call is refused
+  as not in service, which is safe but still a lost call.
 
-## 5. File toll-free verification (toll-free numbers only)
+### A4. The owner forwards their calls
 
-- **Who:** us to file, Telnyx and the carrier registry to approve.
-- **Cost:** $0.
-- **What to send:** the shop's legal business name, address and a contact, and
-  a sample of the message the shop will send (the appointment summary). The
-  form asks for the business identity, not the product pitch.
-- **Time:** days, not minutes. The Dec 2 request for the old 888 shows as
-  verified in the portal; the request filed for the new number sat at
-  "Waiting For Vendor", so plan on a wait and do not promise texting before it
-  clears.
-- **If skipped:** toll-free texts are filtered or blocked by carriers. Calls
-  still work. Do not promise texting to the owner before this clears.
-- **Local numbers:** skip this step.
+- **Who:** the Owner. Send the exact code from
+  [carrier-call-forwarding.md](carrier-call-forwarding.md).
+- **Cost:** whatever their carrier charges, usually nothing for conditional
+  forwarding.
+- **What to ask for:** forwarding on no-answer (and busy if they want it), so
+  their phone rings first and the assistant catches what they miss.
+- **If skipped:** the number is live and nobody calls it. Undo is one code
+  (`*73`, `##61#`), which is what makes the trial safe to try.
 
-## 6. Wire the profile's inbound webhook
+### A5. Call test
+
+- **Who:** us, with the Owner's phone.
+- **Cost:** about $0.07 for the minute.
+- **What to check:** a mobile calls the shop number and talks for a minute.
+  The greeting and business details are the shop's own, the call log shows the
+  call, and the report lands for that shop.
+- **If the call is refused:** look for "No shop owns called number" in the
+  logs. The number is either missing from the shop record (A3) or the carrier
+  is sending a number nobody claimed.
+
+## Phase B - texting, after the number is verified
+
+### B1. Shared texting number: buy and verify
+
+- **Who:** us to buy and file, Telnyx and the carriers to approve.
+- **Cost:** $1.00/month for the number at list, $0.10/month to enable SMS on it
+  (about $1.10 recurring), plus roughly $0.013-0.016 per text all-in.
+  Verification itself is free.
+- **Buy one number for all shops** and verify that one. It carries every shop's
+  texts, so there is one request, not one per shop.
+- **Filing it:** portal > Messaging > Compliance > Toll Free Verification >
+  Submit Verification Request. It asks for the end business (name, website,
+  email domain, address, contact person), the expected volume, the use case,
+  and the opt-in wording. The business described is the one whose traffic it
+  is; the shop's name belongs in the message body, not in the sender identity.
+- **Reseller field:** if the Telnyx account's domain does not match the
+  business website and email in the request, the request sits at "Waiting For
+  Customer" until the Reseller field names us.
+- **One request can cover several numbers for the same end business** (above
+  five, explain why they are needed). One request describes one business, so a
+  shop that ever texts from its own number would need its own request.
+- **Overwrite warning:** submitting a new request for an already approved
+  number un-verifies it until the new request is approved. Never fold a new
+  number into an approved request casually.
+- **Timing:** normally five business days or less. Calls are unaffected
+  throughout; only outbound texting waits.
+- **If skipped:** the shared number takes inbound texts and cannot send. The
+  admin still shows what arrived.
+- **Known risk, worth a decision before the first shop texts:** Telnyx's
+  verification guide lists "Campaign Violation - Single Number Used for
+  Multiple Businesses" as a rejection reason, eligible again only if "each
+  business is assigned a unique toll-free number". One shared number for many
+  shops is the design we chose; it is worth asking Telnyx in writing before a
+  second shop starts texting on it.
+
+### B2. Local number instead of toll-free
+
+- **Who:** us, with Mani's approval.
+- **Voice:** nothing to file. Telnyx's country requirements list the United
+  States as "Not required" for every document category.
+- **Texting:** 10DLC brand plus campaign, and unregistered 10DLC traffic is
+  blocked outright since 2025-02-03.
+- **Cost, passed through at cost with no Telnyx markup:** $4.50 one-time brand
+  registration, $15 per campaign review, then $1.50/month for a Low Volume
+  Mixed campaign (up to $10/month at standard volume), billed for three months
+  up front.
+- **Can an Indian sole proprietor qualify:** Telnyx says non-US brands can be
+  added and that all 10DLC rules still apply. The sole-proprietor path needs no
+  EIN but does need a physical address, a mobile that can receive an SMS for
+  the OTP PIN, and a website or social page. Whether The Campaign Registry
+  approves a brand whose address is in India is not stated anywhere in
+  Telnyx's docs, and brand and campaign are both manually reviewed. The
+  documented route for a non-US business is a standard brand using the
+  business's own national registration number where the EIN goes.
+
+### B3. Give the shared number its messaging profile
+
+- **Who:** us. Telnyx, Messaging, the profile that the shared number is
+  attached to.
+- **Cost:** $0.10/month to enable SMS on the number; the profile itself is free.
+- **Why one profile:** the shared number sends as one sender. Per-shop profiles
+  would mean per-shop senders, which is the design we are not using.
+- **If skipped:** the number can take calls and nothing else.
+
+### B4. Wire the profile's inbound webhook
 
 - **Who:** us. Telnyx, the messaging profile, Inbound settings.
 - **Cost:** $0.
-- **Point it at:** the app's SMS webhook, `https://<app-host>/webhooks/sms-chat`
-  for the client-facing agent. Owner summaries use `/webhooks/owner-sms` on
-  their own profile.
-- **If skipped:** the shop can send texts but nothing the caller or owner texts
-  back ever arrives. This is silent: no error anywhere, just an empty inbox.
-- **Reply path:** the SMS reply path ships off (`SMS_CHAT_AUTO_REPLY` unset,
-  dry run on). A text that arrives is stored and shown in the admin, and is not
-  answered. Turn it on deliberately, one shop at a time.
+- **Point it at:** `https://<app-host>/webhooks/sms-chat`. Owner summaries use
+  `/webhooks/owner-sms` on their own profile if a shop keeps one.
+- **If skipped:** texts arrive at Telnyx and never reach the app. Silent: no
+  error, just an empty admin.
 
-## 7. Owner's own OpenAI project (only if the shop brings its own key)
+### B5. Text test, including the unmatched cases
 
-- **Who:** us, with the key from the shop or from Mani.
-- **Cost:** the shop's own OpenAI spend, not ours.
-- **What changes:** the tenant needs `openai_api_key` and
-  `openai_webhook_secret` (as `env:` references), and its OpenAI webhook must
-  point at `/webhooks/openai/<shop-id>`, not the shared `/webhooks/openai`.
-- **If skipped, when the shop does have its own project:** the call is refused
-  with a log line saying to configure the per-tenant webhook. Nothing answers.
-- **If the shop uses our platform key:** skip this step entirely.
-
-## 8. Forward the shop's calls
-
-- **Who:** the Owner. Send them the exact code from
-  [carrier-call-forwarding.md](carrier-call-forwarding.md).
-- **Cost:** whatever their carrier charges, usually nothing for conditional
-  forwarding. Their phone bill is theirs.
-- **What to ask for:** forwarding on no-answer (and busy, if they want it), so
-  their phone still rings first and the assistant catches what they miss.
-- **If skipped:** the number is live but nobody calls it. Undo is one code
-  (`*73`, `##61#`), which is what makes the trial safe to try.
-
-## 9. Acceptance: one real text, one real call
-
-- **Who:** us, with the Owner's phone.
-- **Cost:** about $0.07 for the call minute, cents for the texts.
-- **Text:** the Owner texts the shop number from their mobile. Check the
-  message appears on `/admin/context?tenant_id=<shop-id>` under the contact,
-  and that the consent line is recorded. With the reply path off, the expected
-  result is "stored, not answered".
-- **Call:** a mobile calls the shop number and talks for a minute. Check the
-  call log and the report for that shop, and that the greeting and business
-  details are the shop's own, not the demo's.
-- **Unclaimed numbers:** with two or more shops, a call to a number no shop
-  owns is refused rather than answered as the first shop. If a call is refused
-  in testing, look for "No shop owns called number" in the logs: the number is
-  missing from step 4 or the carrier is sending a number nobody claimed.
+- **Who:** us, with the Owner's phone and a phone that is not a client.
+- **Cost:** cents.
+- **Client test:** the Owner's mobile texts the shared number; with the reply
+  path off the expected result is "stored, not answered", visible on
+  `/admin/context?tenant_id=<shop-id>`.
+- **Unknown sender:** a phone that is no shop's client texts the shared number.
+  The expected result is a row in the admin's unassigned list with the number
+  and the text, no auto-reply, and an assign control.
+- **Two-shop client:** a number that is a client of two shops must appear as
+  ambiguous, with no auto-reply and a choice of shops.
 - **If skipped:** the shop looks live in the admin and is not live in the
   world. Every step above can be individually correct and still fail end to
-  end, which is exactly what this step catches.
+  end, which is exactly what this catches.
 
 ## What is still manual
 
-- Buying the number, creating the messaging profile and filing verification
-  are portal work with Mani's login. There is no self-serve signup, by design.
+- Buying numbers, creating profiles and filing verification are portal work
+  with Mani's login. There is no self-serve signup, by design.
 - The admin token has to be rotated if it is lost; it cannot be read back.
 - Changing the shops file (as opposed to adding a shop on the page) needs a
   rebuild and an image-only redeploy, because the file ships inside the image.
+- Unassigned and ambiguous texts wait for a person. They are never auto-answered.
