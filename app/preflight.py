@@ -64,6 +64,13 @@ def check_phone_configuration(
                 "Several shops share one webhook and no shop carries an OpenAI "
                 "project id or owns the shared line: every call would be refused"
             )
+    for owner in (t for t in enabled if t.owns_shared_line):
+        if len(enabled) > 1 and owner.openai_project_id is None:
+            warnings.append(
+                f"{owner.id}: owns the shared line but names no project id, so a "
+                "call carrying an unknown project id is answered here; set its "
+                "project id to refuse those instead"
+            )
     for tenant in enabled:
         if openai_api_key_for(tenant, settings) is None:
             blockers.append(f"{tenant.id}: OpenAI API key is missing")

@@ -252,3 +252,14 @@ def test_the_shipped_example_has_exactly_one_shared_line_owner() -> None:
     tenants = TenantsFile(**raw).tenants
     owners = [t.id for t in tenants if t.owns_shared_line]
     assert owners == ["acme-heating"]
+
+
+def test_preflight_points_out_that_the_shared_line_can_be_tightened() -> None:
+    from app import preflight
+
+    shops = [
+        make_tenant("acme", phone_numbers=("+15555550101",), owns_shared_line=True),
+        make_tenant("lakeside", phone_numbers=("+15555550103",)),
+    ]
+    readiness = preflight.check_phone_configuration(Settings(), shops)
+    assert any("names no project id" in w for w in readiness.warnings)
