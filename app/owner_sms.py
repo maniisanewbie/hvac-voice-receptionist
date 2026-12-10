@@ -11,6 +11,7 @@ from app.owner_sms_store import OwnerSmsStore, binding_for
 from app.reporting.report import CallReport
 from app.reporting.sms import send_owner_sms
 from app.reporting.sms_text import report_reference, sms_text, summary_sms
+from app.requests_feed import board_reply
 from app.tenants.models import openai_api_key_for
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,7 @@ async def owner_reply(
     settings,
     store,
     *,
+    unified_store=None,
     now=None,
     message_id="synthetic",
     intent_parser=None,
@@ -223,6 +225,16 @@ async def owner_reply(
         return "Unfinished draft discarded. Saved staff requests are unchanged."
     if intent.action in {"show_requests", "request_stats"}:
         start, end = date_window(tenant, intent.period, now)
+        if unified_store is not None:
+            return await board_reply(
+                tenant,
+                unified_store,
+                store,
+                start=start,
+                end=end,
+                stats=intent.action == "request_stats",
+                sms_text=sms_text,
+            )
         count, rows = await store.requests(tenant, start, end, intent.search)
         if intent.action == "request_stats":
             return (
@@ -267,8 +279,11 @@ async def owner_reply(
 
 
 class OwnerSmsWorker:
-    def __init__(self, settings, tenants, *, intent_parser=None):
+    def __init__(self, settings, tenants, *, intent_parser=None, unified_store=None):
         self.settings, self.tenants, self.intent_parser = settings, tenants, intent_parser
+        # The one job list: the same feed the admin page reads, so the text reply
+        # and the page cannot disagree about how many jobs the shop has.
+        self.unified_store = unified_store
         self.store = OwnerSmsStore(settings.call_state_database_url.get_secret_value())
 
     async def once(self):
@@ -303,6 +318,7 @@ class OwnerSmsWorker:
                     text,
                     self.settings,
                     self.store,
+                    unified_store=self.unified_store,
                     now=created_at,
                     message_id=message_id,
                     intent_parser=self.intent_parser,

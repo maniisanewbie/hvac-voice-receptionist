@@ -28,6 +28,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.api.origin import request_hosts, same_origin
 from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated
+from app.requests_feed import feed
 from app.sms_chat.agent import ESCALATION_RE
 from app.sms_chat.memory_admin import (
     MAX_THREAD_CHARS,
@@ -528,13 +529,19 @@ def _job_section(tenant: Tenant, requests: list[Any], csrf: str) -> str:
         # "AC not cooling" with no name and no day is a note, not a job.
         who = _e(str(getattr(item, "phone", "") or "no number"))
         when = _e(item.created_at.strftime("%d %b %H:%M") if item.created_at else "")
-        source = _e(str(getattr(item, "source", "") or ""))
+        source = _e(str(getattr(item, "origin", "") or getattr(item, "source", "") or ""))
         undo = (
             '<button name="action" value="show" type="submit">Show again</button>'
             if hidden
             else f'<input type="text" name="confirm" placeholder="type {CONFIRM_WORD}" size="12">'
             '<button class="danger" name="action" value="hide" type="submit">Hide</button>'
         )
+        if str(getattr(item, "source", "")) == "owner_text":
+            # Created in the owner's own text thread; shown here so both lists agree.
+            return f"""<tr><td><code>{_e(item.ref)}</code><br>
+<span class="muted">{_e(item.status)}</span></td>
+<td class="muted">{who}<br>{when}<br>{source}</td><td>{_e(item.description)}
+<span class="muted">(created by owner text, edit in that thread)</span></td></tr>"""
         return f"""<tr><td><code>{_e(item.ref)}</code><br><span class="muted">{_e(item.status)}
 {_e(item.urgency)}</span></td><td class="muted">{who}<br>{when}<br>{source}</td><td>
 <form method="post" action="/admin/context/job" class="row">
@@ -660,7 +667,15 @@ async def _render(request: Request, tenant: Tenant, *, message: str = "", error:
     threads = {}
     for contact in contacts:
         threads[contact.phone] = await store.timeline(tenant.id, contact.phone, limit=20)
-    requests = await store.requests(tenant.id, limit=50) if store else []
+    owner_store = getattr(request.app.state, "owner_sms_store", None)
+    if owner_store is None:
+        settings = getattr(request.app.state, "settings", None)
+        dsn = getattr(settings, "call_state_database_url", None) if settings else None
+        if dsn is not None:
+            from app.owner_sms_store import OwnerSmsStore
+
+            owner_store = OwnerSmsStore(dsn.get_secret_value())
+    requests = await feed(tenant, store, owner_store, limit=50)
     paused = await store.is_paused(tenant.id) if store else False
     records = await service.changelog(tenant.id, limit=_LOG_LIMIT)
     consent_store = getattr(request.app.state, "sms_chat_consent", None)
