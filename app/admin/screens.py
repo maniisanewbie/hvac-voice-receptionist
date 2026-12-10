@@ -84,6 +84,8 @@ def build_queue(
     *,
     texts_without_shop: Iterable[Any] = (),
     unfinished_requests: Iterable[Any] = (),
+    phone_freshness: dict[str, datetime] | None = None,
+    trial_usage: dict[str, tuple[float | None, str]] | None = None,
 ) -> list[QueueItem]:
     """Every unresolved exception, oldest first, with the seven-day fold."""
     shops = {tenant.id: tenant for tenant in tenants}
@@ -147,37 +149,57 @@ def build_queue(
             )
 
     for tenant in shops.values():
-        shop_calls = [call for call in calls if call.tenant_id == tenant.id]
-        newest = max((_call_when(call) for call in shop_calls), default=None)
+        if not tenant.enabled:
+            continue
+        if phone_freshness is None:
+            stamps = [_call_when(c) for c in calls if c.tenant_id == tenant.id
+                      and c.channel == "phone"]
+            newest = max((t for t in stamps if t is not None), default=None)
+        else:
+            newest = phone_freshness.get(tenant.id)
         has_line = bool(tenant.phone_numbers or getattr(tenant.owner_sms, "number", None))
         if has_line and newest is None:
+            scope = "the recent view" if phone_freshness is None else "the durable report store"
             items.append(
                 QueueItem(
                     "no_saved_reports", "Assigned line with no reports in this view",
                     tenant.id, now,
-                    "No saved report in the recent list. Check the report source and the line; "
-                    "carrier traffic is not verified.",
+                    f"No saved phone report in {scope}. "
+                    "Check the report source and the line; carrier traffic is not verified.",
                     f"/admin/shops/{e(tenant.id)}",
                 )
             )
         elif has_line and newest is not None and newest < now - timedelta(hours=QUIET_SHOP_HOURS):
+            evidence = ("Last phone report in this view" if phone_freshness is None
+                        else "Last saved phone report")
             items.append(
                 QueueItem(
                     "quiet_shop", "Last saved report over 48 hours ago", tenant.id, newest,
-                    f"Last report {newest.strftime('%d %b %H:%M')} UTC. "
+                    f"{evidence}: {newest.strftime('%d %b %H:%M')} UTC. "
                     "Check the line and report pipeline; carrier traffic is not verified.",
                     f"/admin/shops/{e(tenant.id)}",
                 )
             )
-        if getattr(tenant, "trial", None) is not None:
-            items.append(
-                QueueItem(
-                    "trial_usage_unavailable", "Trial usage unavailable from recent reports",
-                    tenant.id, now,
-                    "The recent list cannot verify full trial usage or the cap.",
-                    f"/admin/money?tenant_id={e(tenant.id)}",
+        trial = tenant.trial
+        result = (trial_usage or {}).get(tenant.id)
+        if trial is not None and now < trial.ends_at and result is not None:
+            seconds, reason = result
+            if seconds is None:
+                items.append(
+                    QueueItem(
+                        "trial_usage_unavailable", "Trial usage unavailable", tenant.id, now,
+                        reason, f"/admin/shops/{e(tenant.id)}",
+                    )
                 )
-            )
+            elif seconds >= 0.8 * trial.max_minutes * 60:
+                items.append(
+                    QueueItem(
+                        "near_plan", "Saved trial usage is at least 80% of the cap", tenant.id,
+                        now, f"{seconds / 60:.1f} of {trial.max_minutes:g} minutes in saved phone "
+                        "and browser reports. Ongoing or unsaved calls are not included.",
+                        f"/admin/shops/{e(tenant.id)}",
+                    )
+                )
 
     for request in unfinished_requests:
         when = _aware(getattr(request, "created_at", None) or getattr(request, "when", None))

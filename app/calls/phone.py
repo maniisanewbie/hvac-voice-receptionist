@@ -31,7 +31,7 @@ from app.agent.dependencies import AgentDependencies
 from app.agent.tools.receptionist import prefetch_availability
 from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
 from app.calls.summary import log_call_summary
-from app.calls.trial import decide_trial_call, tenant_trial_usage_seconds
+from app.calls.trial import TrialUsageUnavailable, decide_trial_call, tenant_trial_usage_seconds
 from app.reporting.report import report_call, reporter_for
 from app.scheduling.calendar import calendar_for
 from app.telephony.call import CallContext, SipCallControl
@@ -433,12 +433,10 @@ class PhoneCallService:
                 used = await tenant_trial_usage_seconds(
                     self._settings, resolved.id, resolved.trial.started_at
                 )
-            except Exception as exc:
+            except TrialUsageUnavailable as exc:
                 logger.warning(
-                    "Trial usage lookup failed for tenant %s (%s); the per-call "
-                    "cap still applies",
-                    resolved.id,
-                    type(exc).__name__,
+                    "Trial usage unavailable for %s; the per-call cap still applies: %s",
+                    resolved.id, exc,
                 )
             decision = decide_trial_call(
                 trial=resolved.trial,

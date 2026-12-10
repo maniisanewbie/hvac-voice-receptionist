@@ -128,6 +128,18 @@ class ReportOutbox(PostgresCallStateStore):
             cursor = await conn.execute(sql + "LIMIT %s", (*params, limit))
             return [row[0] for row in await cursor.fetchall()]
 
+    async def latest_phone_reports(self, tenant_ids: list[str]) -> dict[str, datetime]:
+        if not tenant_ids:
+            return {}
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT tenant, MAX((payload->>'ended_at')::timestamptz) "
+                "FROM call_reports WHERE tenant=ANY(%s) AND payload->>'tenant_id'=tenant "
+                "AND payload->>'channel'='phone' GROUP BY tenant",
+                (tenant_ids,),
+            )
+            return {tenant: stamp for tenant, stamp in await cursor.fetchall() if stamp is not None}
+
     async def enqueue(self, report: Any, reporters: list[Any]) -> None:
         tenant = report.tenant_id or ""
         payload = Jsonb(json.loads(report.model_dump_json()))

@@ -66,6 +66,24 @@ a link, and uses link expiry rather than capture time. Do not promise that
 unopened recordings are removed on schedule. Passing this gate does not itself
 authorize enabling recording, testing with live calls, or deleting live audio.
 
+## Release gate: capped trials
+
+Do not promise a firm cross-channel trial cap or start a capped pilot until both
+phone and browser sessions produce durable, trustworthy duration records and the
+trial window can be read under the intended database role at expected volume.
+Browser teardown currently does not record billed duration, and browser voice
+admission does not apply the phone trial cap. Do not infer browser billing from
+wall time. Verify both channels and reconcile saved usage with provider records
+before making any cap claim.
+
+The candidate's phone admission and operator Queue use the same tenant-scoped
+durable report calculation. An unreadable, over-limit, out-of-retention or
+incomplete read is unknown, not zero. With unknown usage, the existing phone
+fallback still applies the per-call cap and the calendar expiry; it cannot
+enforce the aggregate budget. Saved reports also exclude in-flight calls. If a
+strict cap is required, verify shared reservations or another enforced aggregate
+budget before launch. No live admission behavior was changed as part of this work.
+
 ## Phase A - calls on day one
 
 ### A1. Buy the shop's call number

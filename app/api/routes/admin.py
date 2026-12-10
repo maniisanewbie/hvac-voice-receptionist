@@ -39,6 +39,7 @@ from app.admin.screens import (
 from app.api.routes.dashboard import (
     _read_models,
 )
+from app.calls.trial import TrialUsageUnavailable, tenant_trial_usage_seconds
 from app.core.config import Settings
 from app.owner_auth import OwnerSessions
 from app.reporting.report import CallReport
@@ -265,6 +266,36 @@ async def _recent_changes(
     return sorted(rows, key=lambda row: row[2], reverse=True)[:20]
 
 
+async def _queue_evidence(settings: Settings, tenants: list[Tenant], now: datetime):
+    from app.reporting.outbox import ReportOutbox
+
+    dsn = settings.call_state_database_url
+    latest: dict[str, datetime] | None = None
+    if dsn is not None:
+        try:
+            async with asyncio.timeout(3):
+                latest = await ReportOutbox(dsn.get_secret_value()).latest_phone_reports(
+                    [t.id for t in tenants if t.enabled]
+                )
+        except Exception as exc:
+            logger.warning("Per-shop report freshness unavailable (%s)", type(exc).__name__)
+
+    async def trial_read(tenant):
+        try:
+            seconds = await tenant_trial_usage_seconds(
+                settings, tenant.id, tenant.trial.started_at, until=now
+            )
+            return tenant.id, (seconds, "")
+        except TrialUsageUnavailable as exc:
+            return tenant.id, (None, str(exc))
+
+    active = [t for t in tenants if t.enabled and t.trial is not None and now < t.trial.ends_at]
+    # Avoid an unbounded fan-out from an operator page.
+    if len(active) > 12:
+        return latest, {t.id: (None, "Too many trials for this view.") for t in active}
+    return latest, dict(await asyncio.gather(*(trial_read(t) for t in active)))
+
+
 @dataclass
 class _Panel:
     """Everything the five screens read, gathered once per request."""
@@ -285,7 +316,7 @@ class _Panel:
     now: datetime
 
 
-async def _gather(request: Request, settings: Settings) -> _Panel:
+async def _gather(request: Request, settings: Settings, *, queue_evidence: bool = False) -> _Panel:
     tenants: list[Tenant] = await request.app.state.tenants.list_tenants()
     (calls, call_source), (pending, _), db_up, inbox, changes = await asyncio.gather(
         _load_calls(settings),
@@ -300,8 +331,10 @@ async def _gather(request: Request, settings: Settings) -> _Panel:
     )
     texts, inbox_error, inbox_off = inbox
     now = datetime.now(UTC)
+    latest, trials = await _queue_evidence(settings, tenants, now) if queue_evidence else (None, {})
     items = build_queue(
-        tenants, calls, now, texts_without_shop=texts, unfinished_requests=pending
+        tenants, calls, now, texts_without_shop=texts, unfinished_requests=pending,
+        phone_freshness=latest, trial_usage=trials,
     )
     return _Panel(
         tenants=tenants,
@@ -338,7 +371,7 @@ async def admin_today(request: Request) -> HTMLResponse:
     """The morning screen: is anything broken, and what needs a person."""
     _authorised(request)
     settings: Settings = request.app.state.settings
-    panel = await _gather(request, settings)
+    panel = await _gather(request, settings, queue_evidence=True)
     month_start = panel.now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     period_calls, period_source = await _load_period_calls(settings, month_start, panel.now)
     return HTMLResponse(
@@ -364,7 +397,7 @@ async def admin_today(request: Request) -> HTMLResponse:
 @router.get("/admin/queue", include_in_schema=False)
 async def admin_queue(request: Request) -> HTMLResponse:
     _authorised(request)
-    panel = await _gather(request, request.app.state.settings)
+    panel = await _gather(request, request.app.state.settings, queue_evidence=True)
     return HTMLResponse(
         render_queue(
                 panel.items, now=panel.now, inbox_error=panel.inbox_error,

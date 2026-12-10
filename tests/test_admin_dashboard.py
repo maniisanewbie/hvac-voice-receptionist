@@ -396,7 +396,45 @@ def test_queue_suppresses_trial_sample_and_calls_show_unknown_nonfinite_length(t
         calls = client.get("/admin/calls", headers=AUTH_COOKIE)
         money = client.get("/admin/money", headers=AUTH_COOKIE)
     assert queue.status_code == calls.status_code == money.status_code == 200
-    assert "Trial usage unavailable from recent reports" in queue.text
+    assert "Trial usage unavailable" in queue.text
+    assert "No durable report store" in queue.text
     assert "Call under 30 seconds" not in queue.text
     assert calls.text.count('data-label="Length">Unknown') == 2
     assert 'data-label="Voice estimate"><strong>Unavailable</strong>' in money.text
+
+
+
+def test_queue_uses_per_shop_phone_freshness_and_skips_expired_trial(tmp_path, monkeypatch):
+    from pydantic import SecretStr
+
+    from app.reporting.outbox import ReportOutbox
+
+    now = datetime.now(UTC)
+    phone = _call_report("demo").model_copy(update={"ended_at": now - timedelta(hours=49)})
+    sample = _call_report("client").model_copy(update={"ended_at": now - timedelta(minutes=5)})
+
+    async def recent(self, limit):
+        return [sample.model_dump(mode="json")]
+
+    async def latest(self, tenants):
+        assert "demo" in tenants
+        return {"demo": phone.ended_at}
+
+    async def no_trial(self, *a, **kw):
+        raise AssertionError("attempted expired trial lookup")
+
+    monkeypatch.setattr(ReportOutbox, "recent_reports", recent)
+    monkeypatch.setattr(ReportOutbox, "latest_phone_reports", latest)
+    monkeypatch.setattr(ReportOutbox, "reports_in_period", no_trial)
+    with _client(_settings(tmp_path)) as client:
+        app.state.settings.call_state_database_url = SecretStr("offline-stub")
+        app.state.tenants = InMemoryTenantRegistry([Tenant(
+            id="demo", business={"name": "Test shop"}, phone_numbers=("+13175587752",),
+            trial={"started_at": now - timedelta(days=5), "ends_at": now - timedelta(days=1),
+                   "max_minutes": 2, "max_call_seconds": 30},
+        )])
+        queue = client.get("/admin/queue", headers=AUTH_COOKIE)
+    assert queue.status_code == 200
+    assert "Last saved report over 48 hours ago" in queue.text
+    assert "Assigned line with no reports in this view" not in queue.text
+    assert "Trial usage unavailable" not in queue.text

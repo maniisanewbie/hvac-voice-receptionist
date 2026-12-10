@@ -23,14 +23,19 @@ async def test_period_filters_tenant_and_half_open_dates_before_limit():
             (tenant, "end", "2050-03-01T00:00:00Z"),
             (tenant, "old", "2050-01-31T23:59:59Z"),
             (other, "newer", "2050-02-28T00:00:00Z"),
+            (other, "phone", "2050-02-27T00:00:00Z"),
         ):
             await conn.execute(
                 "INSERT INTO call_reports (tenant, call_id, payload) VALUES (%s, %s, %s)",
-                (shop, key, Jsonb({"tenant_id": shop, "call_id": key, "ended_at": stamp})),
+                (shop, key, Jsonb({"tenant_id": shop, "call_id": key, "ended_at": stamp,
+                                 "channel": "phone" if key in ("start", "phone") else "browser"})),
             )
     try:
         rows = await db.reports_in_period(start, end, tenant_id=tenant, limit=1)
         assert [row["call_id"] for row in rows] == ["start"]
+        assert await db.latest_phone_reports([tenant, other]) == {
+            tenant: start, other: datetime(2050, 2, 27, tzinfo=UTC),
+        }
     finally:
         async with await db._connection() as conn:
             await conn.execute("DELETE FROM call_reports WHERE tenant IN (%s,%s)", (tenant, other))
