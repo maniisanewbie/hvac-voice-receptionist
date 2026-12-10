@@ -84,7 +84,7 @@ def build_queue(
     *,
     texts_without_shop: Iterable[Any] = (),
     unfinished_requests: Iterable[Any] = (),
-    phone_freshness: dict[str, datetime] | None = None,
+    phone_freshness: dict[str, datetime | None] | None = None,
     trial_usage: dict[str, tuple[float | None, str]] | None = None,
 ) -> list[QueueItem]:
     """Every unresolved exception, oldest first, with the seven-day fold."""
@@ -151,7 +151,8 @@ def build_queue(
     for tenant in shops.values():
         if not tenant.enabled:
             continue
-        if phone_freshness is None:
+        checked = phone_freshness is not None and tenant.id in phone_freshness
+        if not checked:
             stamps = [_call_when(c) for c in calls if c.tenant_id == tenant.id
                       and c.channel == "phone"]
             newest = max((t for t in stamps if t is not None), default=None)
@@ -159,7 +160,7 @@ def build_queue(
             newest = phone_freshness.get(tenant.id)
         has_line = bool(tenant.phone_numbers or getattr(tenant.owner_sms, "number", None))
         if has_line and newest is None:
-            scope = "the recent view" if phone_freshness is None else "the durable report store"
+            scope = "the retained reports checked" if checked else "the recent view"
             items.append(
                 QueueItem(
                     "no_saved_reports", "Assigned line with no reports in this view",
@@ -170,8 +171,7 @@ def build_queue(
                 )
             )
         elif has_line and newest is not None and newest < now - timedelta(hours=QUIET_SHOP_HOURS):
-            evidence = ("Last phone report in this view" if phone_freshness is None
-                        else "Last saved phone report")
+            evidence = "Last saved phone report" if checked else "Last phone report in this view"
             items.append(
                 QueueItem(
                     "quiet_shop", "Last saved report over 48 hours ago", tenant.id, newest,
@@ -203,6 +203,11 @@ def build_queue(
                         f"/admin/shops/{e(tenant.id)}",
                     )
                 )
+
+    if "" in (trial_usage or {}):
+        _, reason = trial_usage[""]
+        items.append(QueueItem("trial_usage_unavailable", "Trial usage unavailable", "All shops",
+                               now, reason, "/admin/shops"))
 
     for request in unfinished_requests:
         when = _aware(getattr(request, "created_at", None) or getattr(request, "when", None))
@@ -432,12 +437,24 @@ def render_today(
             if changes is None else
             "<li class='muted'>No contact-memory changes logged in the last 24 hours.</li>")
     )
+    trial_note = ""
+    if any(t.enabled and t.trial and now < t.trial.ends_at for t in tenants):
+        trial_note = banner(
+            "Trial total caps are not enforced across phone and browser. "
+            "When usage is unavailable, only the phone per-call cap and expiry still apply.",
+            kind="err", next_step="Do not start a capped pilot yet. See Queue or the Shop page.",
+        )
+    if any(item.shop == "All shops" and item.kind == "trial_usage_unavailable" for item in items):
+        trial_note += '<p class="muted">Too many active trials to check on this page.</p>'
     body = f"""
 <h1>Today</h1>
 <p class="muted">{e(now.strftime("%A %d %B, %H:%M"))} UTC. Read-only, as of page load.</p>
 <div class="card"><strong>{e(verdict)}</strong></div>
+{trial_note}
 <h2>Waiting for you</h2>
-<p class="muted">Call flags use the recent report list.</p>
+<p class="muted">Call flags use the recent report list. Shop freshness uses the retained set
+only if there are at most 12 shops and at most 50 reports for that shop. Otherwise it uses the
+recent list.</p>
 {queue_block}
 <h2>Since midnight, by shop</h2>
 {shop_block}
@@ -496,8 +513,11 @@ def render_queue(
             "deployment, so texts with no shop are not listed here.</p>",
         )
     body = (
-        "<h1>Queue</h1><p class='muted'>Call flags use recent saved reports, not carrier traffic."
-        " Rows are derived from available records and fold away after"
+        "<h1>Queue</h1><p class='muted'>Call flags use saved reports, not carrier traffic."
+        " Shop freshness uses the retained set only if there are at most 12 shops and at most "
+        "50 reports for that shop. Otherwise it uses the recent list. Rows are derived from "
+        "available records and"
+        " fold away after"
         f" {QUEUE_DECAY_DAYS} days.</p>" + source_note + "".join(blocks)
     )
     return admin_shell("Queue", body, active="queue")

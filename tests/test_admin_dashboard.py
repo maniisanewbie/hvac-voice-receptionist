@@ -466,3 +466,20 @@ def test_queue_explains_unexpected_trial_read_error_without_failing_page(tmp_pat
     assert "The trial report read did not complete" in result.text
     assert "The total cap is not enforced" in result.text
     assert "internal-only diagnostic" not in result.text
+
+
+def test_today_has_pilot_gate_and_excess_trials_collapse_to_one_notice(tmp_path):
+    now = datetime.now(UTC)
+    trial = {"started_at": now - timedelta(days=1), "ends_at": now + timedelta(days=1),
+             "max_minutes": 2, "max_call_seconds": 30}
+    with _client(_settings(tmp_path)) as client:
+        app.state.tenants = InMemoryTenantRegistry([
+            Tenant(id=f"shop-{i}", business={"name": f"Test {i}"}, trial=trial)
+            for i in range(5)
+        ])
+        today = client.get("/admin", headers=AUTH_COOKIE)
+        queue = client.get("/admin/queue", headers=AUTH_COOKIE)
+    assert "Do not start a capped pilot yet" in today.text
+    assert "not enforced across phone and browser" in today.text
+    assert today.text.count("Too many active trials") == 1
+    assert queue.text.count("Too many active trials") == 1

@@ -350,3 +350,27 @@ async def test_shop_calls_show_missing_and_nonfinite_lengths_as_unknown(tmp_path
     response = await page(app)
     assert response.status_code == 200
     assert response.text.count('data-label="Length">Unknown') == 2
+
+
+async def test_shop_shows_configured_trial_terms_and_usage_status(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from app.api.routes import admin_onboarding
+    from app.telephony.provisioning import Result
+
+    async def owned(*args, **kwargs):
+        return Result(ok=True, data={"phone_numbers": []})
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "list_owned_numbers", owned)
+    now = datetime.now(UTC)
+    ends = now + timedelta(days=1)
+    tenant = shop().model_copy(update={"trial": None}).model_dump()
+    tenant["trial"] = {"started_at": now - timedelta(days=1), "ends_at": ends,
+                       "max_minutes": 2, "max_call_seconds": 30}
+    app = build(tmp_path, tenants=[Tenant.model_validate(tenant)])
+    result = await page(app)
+    assert result.status_code == 200
+    assert "Configured total: 2 minutes" in result.text
+    assert ends.strftime("%d %b %Y, %H:%M UTC") in result.text
+    assert "Usage unavailable. No durable report store" in result.text
+    assert "Do not start a capped pilot" in result.text

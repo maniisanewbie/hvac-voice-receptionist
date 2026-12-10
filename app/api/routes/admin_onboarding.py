@@ -380,6 +380,30 @@ for this shop:
 """
 
 
+async def _trial_card(request: Request, tenant: Tenant) -> str:
+    from app.api.routes.admin import _trial_read
+
+    trial = tenant.trial
+    if trial is None:
+        return ""
+    now = datetime.now(UTC)
+    if now >= trial.ends_at:
+        status = "The configured trial has ended."
+    else:
+        _, (seconds, reason) = await _trial_read(request.app.state.settings, tenant, now)
+        status = (
+            f"Saved phone and browser usage: {seconds / 60:.1f} minutes."
+            if seconds is not None else f"Usage unavailable. {reason}"
+        )
+    return (
+        '<div class="card"><h2>Trial</h2>'
+        f'<p>Configured total: {trial.max_minutes:g} minutes. '
+        f'Ends {_e(trial.ends_at.astimezone(UTC).strftime("%d %b %Y, %H:%M UTC"))}.</p>'
+        f'<p>{_e(status)}</p><p>Do not start a capped pilot: the total cap is not enforced '
+        'across phone and browser.</p></div>'
+    )
+
+
 async def _shop_page(
     request: Request,
     tenant_id: str,
@@ -486,12 +510,14 @@ async def _shop_page(
         else '<p class="muted">Purchasing is unavailable. It requires a working order '
         'store and a carrier key.</p>'
     )
+    trial_card = await _trial_card(request, tenant)
     body = f"""<h1>{_e(tenant.business.name)}</h1>
 <p class="muted">Shop <code>{_e(tenant.id)}</code>. Everything below is a real carrier
 call; purchases require confirming both prices.</p>
 {_banner(result, success)}
 {message_banner}
 {_note_line(note)}
+{trial_card}
 <div class="card"><h2>Setup checklist</h2>{_steps_html(rows)}
 <p class="muted">Forwarding is the one step that stays with the shop: their phone
 system has to point at the new number, and no API can do that for them.</p></div>

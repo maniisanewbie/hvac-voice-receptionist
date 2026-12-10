@@ -31,11 +31,19 @@ async def test_period_filters_tenant_and_half_open_dates_before_limit():
                                  "channel": "phone" if key in ("start", "phone") else "browser"})),
             )
     try:
+        big = uuid4().hex
+        async with await db._connection() as conn:
+            await conn.execute(
+                "INSERT INTO call_reports (tenant, call_id, payload) "
+                "SELECT %s, i::text, '{}'::jsonb FROM generate_series(1, 51) i", (big,),
+            )
         rows = await db.reports_in_period(start, end, tenant_id=tenant, limit=1)
         assert [row["call_id"] for row in rows] == ["start"]
-        assert await db.latest_phone_reports([tenant, other]) == {
-            tenant: start, other: datetime(2050, 2, 27, tzinfo=UTC),
+        assert await db.latest_phone_reports([tenant, other, big, "empty"]) == {
+            tenant: start, other: datetime(2050, 2, 27, tzinfo=UTC), "empty": None,
         }
     finally:
         async with await db._connection() as conn:
-            await conn.execute("DELETE FROM call_reports WHERE tenant IN (%s,%s)", (tenant, other))
+            await conn.execute(
+                "DELETE FROM call_reports WHERE tenant IN (%s,%s,%s)", (tenant, other, big)
+            )

@@ -275,6 +275,19 @@ async def _bounded_recent_changes(request: Request, tenants: list[Tenant]):
         return None
 
 
+async def _trial_read(settings: Settings, tenant: Tenant, now: datetime):
+    try:
+        seconds = await tenant_trial_usage_seconds(
+            settings, tenant.id, tenant.trial.started_at, until=now
+        )
+        return tenant.id, (seconds, "")
+    except TrialUsageUnavailable as exc:
+        return tenant.id, (None, str(exc))
+    except Exception as exc:
+        logger.warning("Queue trial read failed (%s)", type(exc).__name__)
+        return tenant.id, (None, "The trial report read did not complete.")
+
+
 async def _queue_evidence(settings: Settings, tenants: list[Tenant], now: datetime):
     from app.reporting.outbox import ReportOutbox
 
@@ -291,25 +304,14 @@ async def _queue_evidence(settings: Settings, tenants: list[Tenant], now: dateti
             logger.warning("Per-shop report freshness unavailable (%s)", type(exc).__name__)
             return None
 
-    async def trial_read(tenant):
-        try:
-            seconds = await tenant_trial_usage_seconds(
-                settings, tenant.id, tenant.trial.started_at, until=now
-            )
-            return tenant.id, (seconds, "")
-        except TrialUsageUnavailable as exc:
-            return tenant.id, (None, str(exc))
-        except Exception as exc:
-            logger.warning("Queue trial read failed (%s)", type(exc).__name__)
-            return tenant.id, (None, "The trial report read did not complete.")
-
     async def trials():
         active = [t for t in tenants if t.enabled and t.trial and now < t.trial.ends_at]
         if len(active) > 4:
-            return {t.id: (None, "Too many active trials to check on this page.") for t in active}
+            reason = "Too many active trials to check here. Open an individual Shop page."
+            return {"": (None, reason)}
         try:
             async with asyncio.timeout(3):
-                return dict(await asyncio.gather(*(trial_read(t) for t in active)))
+                return dict(await asyncio.gather(*(_trial_read(settings, t, now) for t in active)))
         except TimeoutError:
             return {t.id: (None, "The trial report check timed out.") for t in active}
 

@@ -128,17 +128,28 @@ class ReportOutbox(PostgresCallStateStore):
             cursor = await conn.execute(sql + "LIMIT %s", (*params, limit))
             return [row[0] for row in await cursor.fetchall()]
 
-    async def latest_phone_reports(self, tenant_ids: list[str]) -> dict[str, datetime]:
+    async def latest_phone_reports(self, tenant_ids: list[str]) -> dict[str, datetime | None]:
+        """Latest saved phone report where the tenant has at most 50 retained reports.
+
+        No key means the shop exceeds the bound; a null timestamp means the
+        full retained set was checked and had no phone reports.
+        """
         if not tenant_ids:
+            return {}
+        if len(tenant_ids) > 12:
             return {}
         async with await self._connection() as conn:
             cursor = await conn.execute(
-                "SELECT tenant, MAX((payload->>'ended_at')::timestamptz) "
-                "FROM call_reports WHERE tenant=ANY(%s) AND payload->>'tenant_id'=tenant "
-                "AND payload->>'channel'='phone' GROUP BY tenant",
+                "SELECT shops.id, COUNT(r.payload), MAX(CASE WHEN "
+                "r.payload->>'channel'='phone' AND r.payload->>'tenant_id'=shops.id "
+                "THEN (r.payload->>'ended_at')::timestamptz END) "
+                "FROM unnest(%s::text[]) AS shops(id) LEFT JOIN LATERAL ("
+                "SELECT payload FROM call_reports WHERE tenant=shops.id ORDER BY call_id LIMIT 51"
+                ") r ON TRUE GROUP BY shops.id",
                 (tenant_ids,),
             )
-            return {tenant: stamp for tenant, stamp in await cursor.fetchall() if stamp is not None}
+            rows = await cursor.fetchall()
+            return {tenant: stamp for tenant, count, stamp in rows if count <= 50}
 
     async def enqueue(self, report: Any, reporters: list[Any]) -> None:
         tenant = report.tenant_id or ""
