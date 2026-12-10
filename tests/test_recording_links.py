@@ -248,7 +248,8 @@ async def test_a_deleted_recording_says_so_instead_of_a_dead_link():
     response = await get(build(index), f"/r/{link.code}")
 
     assert response.status_code == 410
-    assert "deleted after 30 days" in response.text
+    assert "This recording has been deleted" in response.text
+    assert "30 days" not in response.text
     assert "location" not in response.headers
 
 

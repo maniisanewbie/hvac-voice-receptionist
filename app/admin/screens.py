@@ -229,17 +229,19 @@ def _spend(estimate: dict[str, Any]) -> float:
 
 def _verdict(tenants: int, calls_today: int, items: list[QueueItem], db_state: str) -> str:
     shop_word = "shop" if tenants == 1 else "shops"
+    report_word = "report" if calls_today == 1 else "reports"
+    snapshot = f"{tenants} {shop_word}, {calls_today} call {report_word} since midnight"
     if db_state == "down":
         return (
-            f"{tenants} {shop_word}, {calls_today} calls since midnight. "
+            f"{snapshot}. "
             "The database is down, so call state is not being saved: fix that first."
         )
     if not items:
-        return f"{tenants} {shop_word}, {calls_today} calls since midnight, nothing needs you."
+        return f"{snapshot}, no flagged items."
     plural = "s" if len(items) != 1 else ""
     verb = "need" if len(items) != 1 else "needs"
     return (
-        f"{tenants} {shop_word}, {calls_today} calls since midnight, "
+        f"{snapshot}, "
         f"{len(items)} thing{plural} {verb} you."
     )
 
@@ -253,28 +255,28 @@ def _today_by_shop(tenants: list[Any], calls: list[Any], now: datetime) -> str:
             for call in calls
             if call.tenant_id == tenant.id and (_call_when(call) or now) >= midnight
         ]
-        reached = sum(1 for call in today if getattr(call.intake, "caller_name", ""))
-        requests = sum(1 for call in today if getattr(call.intake, "service_address", ""))
+        named = sum(1 for call in today if getattr(call.intake, "caller_name", ""))
+        addressed = sum(1 for call in today if getattr(call.intake, "service_address", ""))
         minutes = sum(float(getattr(c, "billed_seconds", 0.0) or 0.0) for c in today) / 60
-        flag = " <span class='pill off'>quiet</span>" if not today else ""
+        flag = " <span class='pill off'>no reports</span>" if not today else ""
         link = f'<a href="/admin/shops/{e(tenant.id)}">{e(tenant.id)}</a>{flag}'
         rows.append(
             "<tr>"
             f'<td data-label="Shop">{link}</td>'
-            f'<td data-label="Calls">{len(today)}</td>'
-            f'<td data-label="Reached a person">{reached}</td>'
-            f'<td data-label="Left a request">{requests}</td>'
-            f'<td data-label="Talk time">{minutes:.1f} min</td>'
+            f'<td data-label="Call reports">{len(today)}</td>'
+            f'<td data-label="With caller name">{named}</td>'
+            f'<td data-label="With address">{addressed}</td>'
+            f'<td data-label="Reported call time">{minutes:.1f} min</td>'
             "</tr>"
         )
     if not rows:
         return "<p class='muted'>No shops configured yet.</p>"
     return (
-        "<table><thead><tr><th>Shop</th><th>Calls</th><th>Reached a person</th>"
-        "<th>Left a request</th><th>Talk time</th></tr></thead>"
+        "<table><thead><tr><th>Shop</th><th>Call reports</th><th>With caller name</th>"
+        "<th>With address</th><th>Reported call time</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
-        "<p class='muted'>Counts are since midnight UTC. A shop with no calls today is"
-        " flagged, because a dead line looks exactly like a quiet day.</p>"
+        "<p class='muted'>These counts use saved call reports since midnight UTC. A call can reach"
+        " the carrier without a report, so no reports does not prove the line was quiet.</p>"
     )
 
 

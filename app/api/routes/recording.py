@@ -73,8 +73,7 @@ async def recording_link(request: Request, code: str) -> Response:
     if link.deleted_at is not None:
         return _page(
             "Recording deleted",
-            "This call recording was deleted after 30 days, as the shop keeps them. "
-            "Ask the shop if you need the details of the call.",
+            "This recording has been deleted. Ask the shop if you need the call details.",
             410,
         )
     if link.expires_at <= datetime.now(UTC):

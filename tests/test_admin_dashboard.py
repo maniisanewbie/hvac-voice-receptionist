@@ -144,7 +144,9 @@ def test_today_is_the_landing_page_and_names_the_shops(tmp_path: Path) -> None:
         assert response.status_code == 200
         assert "<h1>Today</h1>" in response.text
         assert "2 shops" in response.text
-        assert "calls since midnight" in response.text
+        assert any(f"call {word} since midnight" in response.text for word in ("report", "reports"))
+        assert "without a report" in response.text
+        assert "Reached a person" not in response.text
         # The five-screen nav, and none of the retired eleven-area nav.
         for href in ("/admin/queue", "/admin/shops", "/admin/money", "/admin/health"):
             assert f'href="{href}"' in response.text
