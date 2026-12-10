@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from app.agent.agent import check_reasoning_model, create_agent
 from app.api.routes import voice_gate
 from app.api.routes.admin import router as admin_router
+from app.api.routes.admin_clients import router as admin_clients_router
 from app.api.routes.admin_context import SECURITY_HEADERS
 from app.api.routes.admin_context import router as admin_context_router
 from app.api.routes.admin_inbox import router as admin_inbox_router
@@ -455,6 +456,7 @@ def create_app() -> FastAPI:
     # The owner's recording link. 404s with a plain message while recording is
     # switched off, so it is safe to mount everywhere.
     app.include_router(recording_router)
+    app.include_router(admin_clients_router)
     app.include_router(admin_inbox_router)
 
     @app.middleware("http")

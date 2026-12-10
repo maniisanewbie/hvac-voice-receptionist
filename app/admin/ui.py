@@ -93,6 +93,7 @@ ul.list { list-style:none; padding:0; margin:0; }
 
 ADMIN_TABS: tuple[tuple[str, str, str], ...] = (
     ("shops", "Shops", "/admin/shops"),
+    ("clients", "Clients", "/admin/clients"),
     ("inbox", "Texts with no shop", "/admin/inbox"),
     ("memory", "Memory", "/admin/context"),
     ("log", "Change log", "/admin/context/log"),
