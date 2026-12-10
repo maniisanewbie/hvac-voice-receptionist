@@ -183,3 +183,59 @@ async def test_the_retired_network_screens_redirect(tmp_path, path: str) -> None
         response = await client.get(path, follow_redirects=False)
     assert response.status_code == 307
     assert response.headers["location"] == "/admin/shops"
+
+
+async def test_nothing_on_the_page_is_a_stray_quote(tmp_path) -> None:
+    """A lone quote in the markup renders as a visible character to an operator."""
+    import re
+
+    body = (await page(build(tmp_path, Store([contact()], [request_row()])))).text
+    visible = [text.strip() for text in re.findall(r">([^<]*)<", body)]
+    assert '"' not in visible
+    assert "'" not in visible
+
+
+async def test_the_request_details_are_shown_whole(tmp_path) -> None:
+    """An address cut mid-word cannot be called back at."""
+    long_description = (
+        "Name: Marcus Lee; Callback: +13179349288 (unverified); "
+        "Address: 88 Oak Ridge Drive, Carmel; No heat since last night"
+    )
+    job = StaffRequest(
+        request_id="req-87654321", ref="REQ9", tenant_id="shop-a", phone="+13179349288",
+        description=long_description, status="pending_staff_review",
+    )
+    body = (await page(build(tmp_path, Store([contact()], [job])))).text
+    assert "88 Oak Ridge Drive, Carmel" in body
+    assert "No heat since last night" in body
+
+
+async def test_the_call_issue_is_shown_whole(tmp_path) -> None:
+    app = build(tmp_path, Store())
+    report = call()
+    object.__setattr__(
+        report.intake,
+        "issue_summary",
+        "Furnace short-cycling and the upstairs thermostat reads 61 degrees",
+    )
+    write_calls(app.state.settings.call_log_path, report)
+    body = (await page(app)).text
+    assert "the upstairs thermostat reads 61 degrees" in body
+
+
+async def test_the_live_number_is_the_one_the_page_names(tmp_path) -> None:
+    app = build(tmp_path, Store())
+    body = (await page(app)).text
+    assert "Calls and texts come in on +13175587752" in body
+    assert "The setup record says the number bought was" not in body
+
+
+async def test_two_different_numbers_are_named_as_a_mismatch(tmp_path) -> None:
+    app = build(tmp_path, Store())
+    await app.state.setup_store.record(
+        "shop-a", "number_bought", "done", detail="+13175550142", actor="you"
+    )
+    body = (await page(app)).text
+    assert "the number bought was +13175550142" in body
+    assert "configured for +13175587752" in body
+    assert "Calls and texts use +13175587752" in body

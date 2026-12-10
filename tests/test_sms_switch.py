@@ -18,7 +18,8 @@ from pydantic import ValidationError
 
 from app.core.alert_routes import EmergencyRouting
 from app.core.config import Settings
-from app.core.sms_switch import parse_switch, sms_sending_allowed
+from app.core.sms_switch import is_carrier_gateway, parse_switch, sms_sending_allowed
+from app.reporting.email import deliverable_recipients
 from app.reporting.emergency import notify_emergency
 from app.reporting.sms import _send_owner_sms, send_owner_sms
 from app.sms_chat.send import send_chat_sms
@@ -364,7 +365,8 @@ def test_a_gateway_recipient_is_refused_at_startup_while_texting_is_off():
         "3175550100@myboostmobile.com",
         "3175550100@pcs.rogers.com",
         "3175550100@txt.bell.ca",
-        "3175550100@some-unknown-carrier.example",
+        "3175550100@text.rogers.com",
+        "3175550100@sms.telus.com",
     ],
 )
 def test_the_gateway_reading_survives_dots_subdomains_and_unknown_carriers(address):
@@ -431,3 +433,23 @@ async def test_the_owner_alert_email_does_not_text_a_gateway_while_off():
         owner_email_dry_run=True,
     )
     assert await send_owner_email(on, shop, "call-1", "Subject", "Body") != DISABLED
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        # The user's own config: a numeric local part at a university, and an
+        # ordinary numeric mailbox. Neither is a text, and holding either would
+        # silence the owner's alerts while texting is off.
+        "2025503595@student.annauniv.edu",
+        "12345@acmeheating.example",
+        "12345@gmail.com",
+    ],
+)
+def test_a_numeric_local_part_alone_is_not_a_text(address):
+    assert is_carrier_gateway(address) is False
+    assert deliverable_recipients([address], settings(sms_outbound_enabled=False)) == [address]
+
+
+def test_a_numeric_local_part_at_a_carrier_domain_is_still_a_text():
+    assert is_carrier_gateway("2025503595@txt.att.net") is True

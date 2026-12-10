@@ -13,13 +13,10 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import APIRouter, Request, Response
+from fastapi.responses import RedirectResponse
 
-from app.admin.ui import admin_shell, banner, provider_banner
-from app.api.routes.admin_context import SECURITY_HEADERS, _client, _e, _rate_ok, _session
-from app.api.routes.admin_onboarding import _api_key
-from app.telephony import provisioning
+from app.api.routes.admin_context import _e, _session
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -120,39 +117,6 @@ async def numbers_page(request: Request) -> Response:
     """Retired: a shop's numbers are on the shop's own page."""
     _session(request)
     return RedirectResponse("/admin/shops", status_code=307)
-    if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
-        raise HTTPException(status_code=429)
-    try:
-        key = _api_key(request)
-    except HTTPException:
-        body = (
-            "<h1>Numbers</h1>"
-            + banner(
-                "The carrier key is not configured on this deployment.",
-                kind="err",
-                next_step="Set TELNYX_API_KEY, then reload this page.",
-            )
-        )
-        return HTMLResponse(
-            admin_shell("Numbers", body, active="shops"), headers=dict(SECURITY_HEADERS)
-        )
-    result = await provisioning.list_owned_numbers(key)
-    owners = await _owners(request)
-    if result.ok:
-        items = [item for item in result.data.get("data") or [] if isinstance(item, dict)]
-        content = (
-            f'<p class="muted">{len(items)} number(s) on the carrier account. The shop column '
-            "comes from our own shop records.</p>" + _numbers_table(items, owners)
-        )
-    else:
-        content = provider_banner(result.message)
-    body = (
-        "<h1>Numbers</h1>"
-        '<p class="muted">Every number the carrier account holds, across every shop.</p>'
-        f"{content}"
-    )
-    return HTMLResponse(admin_shell("Numbers", body, active="shops"),
-                        headers=dict(SECURITY_HEADERS))
 
 
 @router.get("/admin/verifications", include_in_schema=False)
@@ -160,37 +124,3 @@ async def verifications_page(request: Request) -> Response:
     """Retired: a shop's verification is on the shop's own page."""
     _session(request)
     return RedirectResponse("/admin/shops", status_code=307)
-    if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
-        raise HTTPException(status_code=429)
-    try:
-        key = _api_key(request)
-    except HTTPException:
-        body = (
-            "<h1>Verifications</h1>"
-            + banner(
-                "The carrier key is not configured on this deployment.",
-                kind="err",
-                next_step="Set TELNYX_API_KEY, then reload this page.",
-            )
-        )
-        return HTMLResponse(
-            admin_shell("Verifications", body, active="shops"),
-            headers=dict(SECURITY_HEADERS),
-        )
-    result = await provisioning.list_verifications(key)
-    if result.ok:
-        items = [item for item in result.data.get("data") or [] if isinstance(item, dict)]
-        content = (
-            f'<p class="muted">{len(items)} request(s). The carrier decides the outcome; this '
-            "page cannot speed it up.</p>" + _verifications_table(items)
-        )
-    else:
-        content = provider_banner(result.message)
-    body = (
-        "<h1>Verifications</h1>"
-        '<p class="muted">Toll-free verification requests and the status the carrier gives '
-        "them.</p>"
-        f"{content}"
-    )
-    return HTMLResponse(admin_shell("Verifications", body, active="shops"),
-                        headers=dict(SECURITY_HEADERS))

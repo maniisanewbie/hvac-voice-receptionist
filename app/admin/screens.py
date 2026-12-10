@@ -324,6 +324,7 @@ def render_today(
     changes: list[tuple[str, str, datetime, str]],
     now: datetime,
     inbox_error: str = "",
+    inbox_off: bool = False,
 ) -> str:
     """The morning screen: one page, six blocks, read in about twenty seconds."""
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -347,6 +348,11 @@ def render_today(
             kind="err",
             next_step="The queue below is real, but texts with no shop are not in it.",
         ) + queue_block
+    elif inbox_off:
+        queue_block += (
+            "<p class='muted'>Texts to the shared number are switched off on this "
+            "deployment, so texts with no shop are not part of this queue.</p>"
+        )
     from app.api.routes.admin_money import estimate
 
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -396,9 +402,11 @@ The full call log: <a href="/admin/calls">Calls</a>.</p>
     return admin_shell("Today", body, active="today")
 
 
-def render_queue(items: list[QueueItem], *, now: datetime, inbox_error: str = "") -> str:
+def render_queue(
+    items: list[QueueItem], *, now: datetime, inbox_error: str = "", inbox_off: bool = False
+) -> str:
     """Everything waiting for a person, oldest first, grouped by kind."""
-    if not items and not inbox_error:
+    if not items and not inbox_error and not inbox_off:
         return admin_shell(
             "Queue",
             "<h1>Queue</h1><p class='muted'>Nothing is waiting. Rows appear here on their own"
@@ -425,6 +433,12 @@ def render_queue(items: list[QueueItem], *, now: datetime, inbox_error: str = ""
         )
     if inbox_error:
         blocks.insert(0, banner(inbox_error, kind="err", next_step="Rows below are still real."))
+    elif inbox_off:
+        blocks.insert(
+            0,
+            "<p class='muted'>Texts to the shared number are switched off on this "
+            "deployment, so texts with no shop are not listed here.</p>",
+        )
     body = (
         "<h1>Queue</h1><p class='muted'>Oldest first. Every row is derived from the data, so it"
         " clears itself when the thing it names is fixed, and folds away after"
@@ -442,6 +456,8 @@ def render_health(
     webhook_missing: list[str],
     deploy_marker: str,
     now: datetime,
+    held_recipients: list[str] | None = None,
+    inbox_off: bool = False,
 ) -> str:
     """The detail behind the three lights: what is up, when it last worked, what deployed."""
     last_call = max((_call_when(c) for c in calls if _call_when(c)), default=None)
@@ -472,6 +488,15 @@ def render_health(
         ("Call data source", call_source, True),
         ("Shops in service", str(len([t for t in tenants if t.enabled])), True),
     ]
+    held = held_recipients or []
+    if held:
+        rows.append(
+            (
+                "Owner alerts held",
+                "would arrive as a text: " + ", ".join(held),
+                False,
+            )
+        )
     body = (
         "<h1>Health</h1><p class='muted'>Read-only, as of page load.</p><table><tbody>"
         + "".join(

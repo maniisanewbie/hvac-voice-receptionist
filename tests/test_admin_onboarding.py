@@ -443,3 +443,48 @@ async def test_a_bad_area_code_never_calls_telnyx(monkeypatch, area_code):
         response = await client.get(f"/admin/shops/{tenant.id}?area_code={area_code}")
     assert response.status_code == 200
     assert called == []
+
+
+async def test_a_failed_checklist_write_does_not_undo_a_bought_number(monkeypatch):
+    """The carrier call happened. A bookkeeping blip must not answer 500."""
+    app, tenant = build()
+    monkeypatch.setattr(
+        admin_onboarding.provisioning,
+        "search_numbers",
+        lambda key, **k: _done(
+            Result(
+                ok=True,
+                data={
+                    "phone_numbers": [
+                        {
+                            "phone_number": "+13175550142",
+                            "cost_information": {"upfront_cost": "1.00", "currency": "USD"},
+                        }
+                    ]
+                },
+            )
+        ),
+    )
+
+    async def fake_buy(key, number, **kwargs):
+        return Result(ok=True, data={"id": "order-1", "status": "pending"})
+
+    async def broken_record(*args, **kwargs):
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", fake_buy)
+    monkeypatch.setattr(app.state.setup_store, "record", broken_record)
+    async with client_for(app) as client:
+        await client.get(f"/admin/shops/{tenant.id}?area_code=317")
+        response = await client.post(
+            f"/admin/shops/{tenant.id}/buy",
+            data={
+                **form_for(app),
+                "number": "+13175550142",
+                "quoted": "1.00 USD",
+                "confirm_amount": "1.00 USD",
+            },
+        )
+    assert response.status_code == 200
+    assert "Ordered +13175550142" in response.text
+    assert "checklist entry (number_bought) could not be saved" in response.text

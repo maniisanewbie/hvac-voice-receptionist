@@ -103,6 +103,48 @@ def _steps_html(rows: list[dict[str, Any]]) -> str:
     return f"<ul>{''.join(items)}</ul>"
 
 
+def _note_line(note: str) -> str:
+    """A bookkeeping problem is a muted note, never a red "nothing happened"."""
+    if not note:
+        return ""
+    return f'<p class="muted" data-note="bookkeeping">{_e(note)}</p>'
+
+
+def _readable(value: str) -> str:
+    """An operator reads "pending staff review", not "pending_staff_review"."""
+    return value.replace("_", " ")
+
+
+async def _record_step(
+    request: Request,
+    tenant_id: str,
+    step: str,
+    status: str,
+    *,
+    detail: str = "",
+    actor: str = "admin",
+) -> str:
+    """Save a checklist step. Never raise: the carrier call already happened.
+
+    A bookkeeping write that fails must not turn a bought number, an attached
+    connection or a filed verification into an error page. It returns what to
+    tell the operator instead.
+    """
+    try:
+        await _setup_store(request).record(
+            tenant_id, step, status, detail=detail, actor=actor
+        )
+        return ""
+    except Exception as exc:
+        logger.warning(
+            "Checklist step %s not saved for %s (%s)", step, tenant_id, type(exc).__name__
+        )
+        return (
+            f"The carrier call went through, but the checklist entry ({step}) could not "
+            "be saved. The shop page may show that step as not done."
+        )
+
+
 async def _readonly_sections(request: Request, tenant: Tenant) -> str:
     """The read-only record: who has texted, what they asked for, what changed.
 
@@ -135,8 +177,8 @@ async def _readonly_sections(request: Request, tenant: Tenant) -> str:
 
     jobs = "".join(
         f"<tr><td data-label=\"Ref\"><code>{_e(item.ref)}</code></td>"
-        f"<td data-label=\"What\">{_e(item.description[:80])}</td>"
-        f"<td data-label=\"Status\">{_e(item.status)}</td>"
+        f"<td data-label=\"Details\">{_e(item.description)}</td>"
+        f"<td data-label=\"Status\">{_e(_readable(item.status))}</td>"
         f"<td data-label=\"Urgency\">{_e(item.urgency)}</td></tr>"
         for item in requests
     ) or '<tr><td class="muted">No requests recorded.</td></tr>'
@@ -150,7 +192,7 @@ async def _readonly_sections(request: Request, tenant: Tenant) -> str:
         calls = "".join(
             f"<tr><td data-label=\"When\">{_e(report.ended_at.strftime('%d %b %H:%M'))}</td>"
             f"<td data-label=\"Caller\">{_e(report.intake.caller_name or 'no name')}</td>"
-            f"<td data-label=\"Issue\">{_e((report.intake.issue_summary or '')[:60])}</td>"
+            f"<td data-label=\"Issue\">{_e(report.intake.issue_summary or '')}</td>"
             f"<td data-label=\"Length\">{float(report.billed_seconds or 0.0):.0f}s</td></tr>"
             for report in mine
         ) or f'<tr><td class="muted">No calls recorded in {_e(source)} yet.</td></tr>'
@@ -168,7 +210,7 @@ async def _readonly_sections(request: Request, tenant: Tenant) -> str:
 <p class="muted">Read-only here. A client's details change by the client telling the
 assistant, never by editing them on this page.</p></div>
 <div class="card"><h2>Requests</h2>
-<table><thead><tr><th>Ref</th><th>What</th><th>Status</th><th>Urgency</th></tr></thead>
+<table><thead><tr><th>Ref</th><th>Details</th><th>Status</th><th>Urgency</th></tr></thead>
 <tbody>{jobs}</tbody></table></div>
 <div class="card"><h2>Recent calls</h2>
 <table><thead><tr><th>When</th><th>Caller</th><th>Issue</th><th>Length</th></tr></thead>
@@ -187,6 +229,7 @@ async def _shop_page(
     success: str = "",
     choices: list[dict[str, str]] | None = None,
     message: str = "",
+    note: str = "",
 ) -> HTMLResponse:
     _token, csrf = _session(request)
     tenant = await _tenant(request, tenant_id)
@@ -215,6 +258,23 @@ async def _shop_page(
                 f"placeholder='{_e(choice['upfront'])}' autocomplete='off'>"
                 "<button class='primary' type='submit'>Buy this number</button></form></li>"
             )
+    live_number = tenant.owner_sms.number or "no number yet"
+    bought = next(
+        (row["detail"] for row in rows if row["key"] == "number_bought" and row["detail"]),
+        "",
+    )
+    number_note = ""
+    if bought and tenant.owner_sms.number and bought != tenant.owner_sms.number:
+        number_note = banner(
+            f"The setup record says the number bought was {bought}, but this shop is "
+            f"configured for {tenant.owner_sms.number}. Calls and texts use "
+            f"{tenant.owner_sms.number}.",
+            kind="err",
+            next_step=(
+                "If the purchase record is the right number, put it on the shop and "
+                "re-wire. Until then the configured number is the one that rings."
+            ),
+        )
     message_banner = banner(
         message,
         kind="err",
@@ -225,9 +285,10 @@ async def _shop_page(
 call; nothing is charged until you type the amount and confirm.</p>
 {_banner(result, success)}
 {message_banner}
+{_note_line(note)}
 <div class="card"><h2>Setup checklist</h2>{_steps_html(rows)}
 <p class="muted">Forwarding is the one step that stays with the shop: their phone
-system has to point at the new number, and no API can do that for them.</p></div>"
+system has to point at the new number, and no API can do that for them.</p></div>
 <div class="card"><h2>Buy a number</h2>
 <form method="get" action="/admin/shops/{_e(tenant.id)}">
 <p><label class="muted">Area code</label>
@@ -240,8 +301,9 @@ only after you type the exact amount.</p>{numbers}</div>
 <input type="hidden" name="csrf" value="{_e(csrf)}">
 <button type="submit">Attach the voice connection, set the profile and wire the
 webhook</button></form>
-<p class="muted">Number on file: {_e(tenant.owner_sms.number or "none")} &middot;
-profile: {_e(tenant.owner_sms.messaging_profile_id or "none")}</p></div>
+<p><strong>Calls and texts come in on {_e(live_number)}</strong></p>
+<p class="muted">Messaging profile: {_e(tenant.owner_sms.messaging_profile_id or "none")}</p>
+{number_note}</div>
 <div class="card"><h2>Toll-free verification</h2>
 <form method="post" action="/admin/shops/{_e(tenant.id)}/verify">
 <input type="hidden" name="csrf" value="{_e(csrf)}">
@@ -320,15 +382,11 @@ async def buy_number(request: Request, tenant_id: str) -> Response:
     result = await provisioning.buy_number(_api_key(request), number)
     if result.ok:
         _QUOTES.pop((tenant.id, number), None)
-        await _setup_store(request).record(
-            tenant.id,
-            "number_bought",
-            "done",
-            detail=f"{number} ({quoted})",
-            actor="admin",
+        note = await _record_step(
+            request, tenant.id, "number_bought", "done", detail=f"{number} ({quoted})"
         )
         return await _shop_page(
-            request, tenant.id, result=result, success=f"Ordered {number}."
+            request, tenant.id, result=result, success=f"Ordered {number}.", note=note
         )
     return await _shop_page(request, tenant.id, result=result)
 
@@ -341,7 +399,7 @@ async def wire_shop(request: Request, tenant_id: str) -> Response:
     tenant = await _tenant(request, tenant_id)
     settings = request.app.state.settings
     key = _api_key(request)
-    store = _setup_store(request)
+    _setup_store(request)  # 503 now if there is no store, before any carrier call
     number = tenant.owner_sms.number
     profile = tenant.owner_sms.messaging_profile_id
     connection = getattr(settings, "telnyx_voice_connection_id", None)
@@ -366,29 +424,33 @@ async def wire_shop(request: Request, tenant_id: str) -> Response:
         )
     voice = await provisioning.attach_voice_connection(key, number_id, connection)
     if not voice.ok:
-        await store.record(
-            tenant.id, "connection_attached", "failed", detail=voice.message, actor="admin"
+        note = await _record_step(
+            request, tenant.id, "connection_attached", "failed", detail=voice.message
         )
-        return await _shop_page(request, tenant.id, result=voice)
-    await store.record(tenant.id, "connection_attached", "done", actor="admin")
+        return await _shop_page(request, tenant.id, result=voice, note=note)
+    note = await _record_step(request, tenant.id, "connection_attached", "done")
     messaging = await provisioning.set_messaging_profile(key, number_id, profile)
     if not messaging.ok:
-        await store.record(
-            tenant.id, "profile_set", "failed", detail=messaging.message, actor="admin"
+        note += await _record_step(
+            request, tenant.id, "profile_set", "failed", detail=messaging.message
         )
-        return await _shop_page(request, tenant.id, result=messaging)
-    await store.record(tenant.id, "profile_set", "done", actor="admin")
+        return await _shop_page(request, tenant.id, result=messaging, note=note)
+    note += await _record_step(request, tenant.id, "profile_set", "done")
     webhook = await provisioning.set_profile_webhook(
         key, profile, f"{base}/webhooks/unified-sms"
     )
     if not webhook.ok:
-        await store.record(
-            tenant.id, "webhook_wired", "failed", detail=webhook.message, actor="admin"
+        note += await _record_step(
+            request, tenant.id, "webhook_wired", "failed", detail=webhook.message
         )
-        return await _shop_page(request, tenant.id, result=webhook)
-    await store.record(tenant.id, "webhook_wired", "done", actor="admin")
+        return await _shop_page(request, tenant.id, result=webhook, note=note)
+    note += await _record_step(request, tenant.id, "webhook_wired", "done")
     return await _shop_page(
-        request, tenant.id, result=webhook, success="Number wired and webhook set."
+        request,
+        tenant.id,
+        result=webhook,
+        success="Number wired and webhook set.",
+        note=note,
     )
 
 
@@ -411,7 +473,7 @@ async def file_verification(request: Request, tenant_id: str) -> Response:
     form = await _form(request)
     _guard(request, token, form)
     tenant = await _tenant(request, tenant_id)
-    store = _setup_store(request)
+    _setup_store(request)  # 503 now if there is no store, before any carrier call
     number = tenant.owner_sms.number
     if not number:
         return await _shop_page(request, tenant.id, message="This shop has no number yet.")
@@ -422,16 +484,17 @@ async def file_verification(request: Request, tenant_id: str) -> Response:
     }
     result = await provisioning.file_toll_free_verification(_api_key(request), payload)
     status = str(result.data.get("status") or ("filed" if result.ok else "failed"))
-    await store.record(
+    note = await _record_step(
+        request,
         tenant.id,
         "verification_filed",
         status if result.ok else "failed",
         detail=result.message or f"request {result.data.get('id', '')}".strip(),
-        actor="admin",
     )
     return await _shop_page(
         request,
         tenant.id,
         result=result,
         success=f"Verification filed, Telnyx status: {status}.",
+        note=note,
     )

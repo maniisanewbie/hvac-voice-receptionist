@@ -38,7 +38,7 @@ CREATE INDEX IF NOT EXISTS call_recordings_created ON call_recordings (created_a
 
 # Hex only: the SMS sanitiser keeps letters, digits and a few marks, and an
 # underscore would be rewritten to a space and break the link.
-CODE_BYTES = 4  # 8 characters, short enough to keep the owner text one segment.
+CODE_BYTES = 6  # 12 hex characters: an 8-character code is guessable enough to matter.
 
 
 @dataclass(frozen=True)

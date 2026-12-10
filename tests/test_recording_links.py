@@ -133,13 +133,14 @@ async def test_delete_recording_reports_deleted_missing_and_failed():
 # -- the index --------------------------------------------------------------
 
 
-async def test_a_code_is_eight_hex_characters_and_survives_the_sms_sanitiser():
+async def test_a_code_is_twelve_hex_characters_and_survives_the_sms_sanitiser():
     from app.reporting.sms_text import sms_text
 
     index = recordings.InMemoryRecordingIndex()
     link = await index.ensure_link("shop-a", "call-1")
-    assert len(link.code) == 8 and all(c in "0123456789abcdef" for c in link.code)
-    assert sms_text(link.code, 8) == link.code
+    # 12 characters, not 8: an 8-character code is short enough to guess.
+    assert len(link.code) == 12 and all(c in "0123456789abcdef" for c in link.code)
+    assert sms_text(link.code, 12) == link.code
 
 
 async def test_a_second_call_keeps_the_same_code_and_can_learn_the_recording_id():
@@ -374,7 +375,7 @@ async def test_the_owner_alert_carries_the_link_when_recording_is_on(monkeypatch
     await reporter.report(urgent)
 
     assert link is not None and link.startswith(BASE + "/r/")
-    assert len(link.rsplit("/", 1)[-1]) == 8
+    assert len(link.rsplit("/", 1)[-1]) == 12
     assert sent and link in sent[0] and len(sent[0]) <= ALERT_LIMIT
 
 
@@ -447,3 +448,28 @@ async def test_the_retention_pass_does_nothing_without_a_telnyx_key():
     index = recordings.InMemoryRecordingIndex()
     await index.ensure_link("shop-a", "old", recording_id="rec-old", ttl_seconds=300)
     assert await _recording_retention_pass(index, settings(telnyx_api_key=None)) == []
+
+
+async def test_the_lookup_is_told_how_long_the_call_was(monkeypatch):
+    """Two calls from one number in the window: duration picks the right audio."""
+    from app.api.routes import recording as route
+    from app.telephony import recordings_api
+
+    seen: dict[str, object] = {}
+
+    async def fake_find(key, **kwargs):
+        seen.update(kwargs)
+        return "rec-right"
+
+    monkeypatch.setattr(recordings_api, "find_recording", fake_find)
+    monkeypatch.setattr(route, "find_recording", fake_find)
+    index = recordings.InMemoryRecordingIndex()
+    recordings.set_index(index)
+    link = await index.ensure_link(
+        "shop-a", "call-1", from_number="+13175550142", to_number="+13175550001",
+        started_at=datetime(2026, 12, 10, 13, 0, tzinfo=UTC),
+        ended_at=datetime(2026, 12, 10, 13, 4, tzinfo=UTC),
+    )
+    app = build(index)
+    await get(app, f"/r/{link.code}")
+    assert seen.get("expected_seconds") == 240.0

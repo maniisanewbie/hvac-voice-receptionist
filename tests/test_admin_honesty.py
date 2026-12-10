@@ -1,0 +1,64 @@
+"""The screens an operator trusts: off is not an error, and held alerts are named."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from app.admin.screens import render_health, render_queue, render_today
+from app.api.routes.admin import _held_recipients
+from app.core.config import Settings
+from app.tenants.models import Tenant
+
+
+def settings(**values) -> Settings:
+    base = {"_env_file": None, "sms_outbound_enabled": values.pop("sms_outbound_enabled", False)}
+    base.update(values)
+    return Settings(**base)
+
+
+def shop(tenant_id="shop-a", address=None) -> Tenant:
+    data = {"id": tenant_id, "business": {"name": "Northside Heating"}}
+    if address:
+        data["owner_email"] = {"enabled": True, "address": address}
+    return Tenant(**data)
+
+
+NOW = datetime(2026, 12, 10, 15, 0, tzinfo=UTC)
+
+
+def test_an_off_inbox_is_a_muted_line_not_a_red_error() -> None:
+    today = render_today(
+        tenants=[], calls=[], items=[], db_state="up", webhook_missing=[],
+        deploy_marker="?", changes=[], now=NOW, inbox_off=True,
+    )
+    assert "switched off on this deployment" in today
+    assert "banner err" not in today
+
+    queue = render_queue([], now=NOW, inbox_off=True)
+    assert "switched off on this deployment" in queue
+    assert "banner err" not in queue
+
+
+def test_a_real_read_failure_is_still_red() -> None:
+    queue = render_queue([], now=NOW, inbox_error="Could not read the inbox just now.")
+    assert "Could not read the inbox just now." in queue
+    assert "banner err" in queue
+
+
+def test_held_owner_addresses_are_named_while_texting_is_off() -> None:
+    tenants = [shop("shop-a", "2025503595@student.annauniv.edu")]
+    assert _held_recipients(tenants, settings()) == []
+
+    tenants = [shop("shop-b", "3175550100@txt.att.net")]
+    held = _held_recipients(tenants, settings())
+    assert held == ["shop-b 3175550100@txt.att.net"]
+    health = render_health(
+        tenants=tenants, calls=[], call_source="jsonl", db_state="up",
+        webhook_missing=[], deploy_marker="?", now=NOW, held_recipients=held,
+    )
+    assert "3175550100@txt.att.net" in health
+
+
+def test_nothing_is_held_once_texting_is_on() -> None:
+    tenants = [shop("shop-b", "3175550100@txt.att.net")]
+    assert _held_recipients(tenants, settings(sms_outbound_enabled=True)) == []

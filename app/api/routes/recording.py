@@ -8,6 +8,7 @@ minutes and anyone holding it could open it.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from html import escape
 
@@ -15,10 +16,16 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from app.admin.ui import shell
+from app.api.routes.admin_context import _client, _rate_ok
 from app.reporting import recordings
 from app.telephony.recordings_api import download_url, find_recording
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+# A recording code is a capability. Guessing one is worth slowing down, and a
+# person opening their own link twice a minute is not.
+RECORDING_READ_LIMIT = 20
 
 HEADERS = {
     "Cache-Control": "no-store",
@@ -44,6 +51,13 @@ login.</p>"""
 
 @router.get("/r/{code}", include_in_schema=False)
 async def recording_link(request: Request, code: str) -> Response:
+    if not _rate_ok(f"recording:{_client(request)}", RECORDING_READ_LIMIT):
+        return _page(
+            "Too many tries",
+            "That is a lot of recording links in a short time. Wait a minute and open "
+            "the link again.",
+            429,
+        )
     settings = getattr(request.app.state, "settings", None)
     index = recordings.get_index() or (recordings.index_for(settings) if settings else None)
     if index is None or not getattr(settings, "recording_enabled", False):
@@ -53,9 +67,11 @@ async def recording_link(request: Request, code: str) -> Response:
             404,
         )
     if not code.replace("-", "").replace("_", "").isalnum() or len(code) > 24:
+        logger.warning("Recording link refused: malformed code from %s", _client(request))
         return _page("Recording not available", "That link is not one we issued.", 404)
     link = await index.by_code(code)
     if link is None:
+        logger.warning("Recording link refused: unknown code from %s", _client(request))
         return _page("Recording not available", "That link is not one we issued.", 404)
     if link.deleted_at is not None:
         return _page(
@@ -87,12 +103,19 @@ async def recording_link(request: Request, code: str) -> Response:
                 "in a minute.",
                 404,
             )
+        # The billed duration picks the right recording when one number made two
+        # calls in the window. Without it, candidates[0] could be another
+        # caller's audio, saved permanently.
+        expected = None
+        if link.ended_at is not None and link.started_at is not None:
+            expected = max(0.0, (link.ended_at - link.started_at).total_seconds())
         recording_id = await find_recording(
             key,
             from_number=link.from_number,
             to_number=link.to_number,
             started_at=link.started_at,
             ended_at=link.ended_at or link.started_at,
+            expected_seconds=expected,
         )
         if recording_id is not None:
             await index.set_recording_id(link.tenant_id, link.call_id, recording_id)

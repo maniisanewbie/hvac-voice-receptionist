@@ -248,3 +248,19 @@ async def test_file_reload_disable_and_reenable_cannot_restore_an_old_session(tm
     )
     assert login(client).status_code == 303
     assert client.get("/client/shop-a").status_code == 200
+
+
+async def test_the_login_limiter_keys_on_the_ingress_peer_not_the_socket(tmp_path):
+    """Behind the ingress every request has the ingress address; a shared key
+    would throttle the whole shop instead of the attacker."""
+    from starlette.requests import Request
+
+    from app.api.routes.clients import _client_key
+
+    scope = {
+        "type": "http",
+        "headers": [(b"x-forwarded-for", b"203.0.113.9, 198.51.100.7")],
+        "client": ("10.0.0.1", 4444),
+    }
+    request = Request(scope)
+    assert _client_key(request) == "198.51.100.7"

@@ -195,7 +195,7 @@ def _db_state(db_up: bool, settings: Settings) -> str:
     return "not_configured" if settings.call_state_database_url is None else "down"
 
 
-async def _texts_without_shop(request: Request) -> tuple[list[Any], str]:
+async def _texts_without_shop(request: Request) -> tuple[list[Any], str, bool]:
     """Unassigned texts, and whether the inbox answered at all.
 
     An empty list and a dead inbox look identical on a page whose only job is
@@ -203,13 +203,34 @@ async def _texts_without_shop(request: Request) -> tuple[list[Any], str]:
     """
     inbox = getattr(request.app.state, "sms_inbox", None)
     if inbox is None:
-        return [], "The shared-number inbox is not configured."
+        # The feature is off on this deployment, which is the normal deploy-day
+        # state, not a fault. A red banner here would train the operator to
+        # ignore the screen that is supposed to be trusted.
+        return [], "", True
     try:
         async with asyncio.timeout(2):
-            return await inbox.list(limit=50), ""
+            return await inbox.list(limit=50), "", False
     except Exception as exc:
         logger.warning("Unassigned texts unavailable (%s)", type(exc).__name__)
-        return [], f"Could not read the inbox just now ({type(exc).__name__})."
+        return [], f"Could not read the inbox just now ({type(exc).__name__}).", False
+
+
+def _held_recipients(tenants: list[Tenant], settings: Settings) -> list[str]:
+    """Owner email addresses held because they would arrive as a text.
+
+    A held recipient means an alert that never arrives, so it belongs on the
+    screen an operator checks, not only in a log line.
+    """
+    from app.core.sms_switch import is_carrier_gateway, sms_sending_allowed
+
+    if sms_sending_allowed(settings):
+        return []
+    held: list[str] = []
+    for tenant in tenants:
+        for address in tenant.owner_email.recipients():
+            if is_carrier_gateway(address):
+                held.append(f"{tenant.id} {address}")
+    return held
 
 
 def _webhook_missing(tenants: list[Tenant], settings: Settings) -> list[str]:
@@ -268,7 +289,9 @@ class _Panel:
     items: list[Any]
     changes: list[tuple[str, str, datetime, str]]
     webhook_missing: list[str]
+    held_recipients: list[str]
     inbox_error: str
+    inbox_off: bool
     deploy_marker: str
     now: datetime
 
@@ -286,7 +309,7 @@ async def _gather(request: Request, settings: Settings) -> _Panel:
         _texts_without_shop(request),
         _recent_changes(request, tenants),
     )
-    texts, inbox_error = inbox
+    texts, inbox_error, inbox_off = inbox
     now = datetime.now(UTC)
     items = build_queue(
         tenants, calls, now, texts_without_shop=texts, unfinished_requests=pending
@@ -300,7 +323,9 @@ async def _gather(request: Request, settings: Settings) -> _Panel:
         items=items,
         changes=changes,
         webhook_missing=_webhook_missing(tenants, settings),
+        held_recipients=_held_recipients(tenants, settings),
         inbox_error=inbox_error,
+        inbox_off=inbox_off,
         deploy_marker=os.environ.get("DEPLOY_BUMP", "?"),
         now=now,
     )
@@ -331,6 +356,7 @@ async def admin_today(request: Request) -> HTMLResponse:
             changes=panel.changes,
             now=panel.now,
             inbox_error=panel.inbox_error,
+            inbox_off=panel.inbox_off,
         ),
         headers={"Cache-Control": "no-store"},
     )
@@ -341,7 +367,10 @@ async def admin_queue(request: Request) -> HTMLResponse:
     _authorised(request)
     panel = await _gather(request, request.app.state.settings)
     return HTMLResponse(
-        render_queue(panel.items, now=panel.now, inbox_error=panel.inbox_error),
+        render_queue(
+                panel.items, now=panel.now, inbox_error=panel.inbox_error,
+                inbox_off=panel.inbox_off,
+            ),
         headers={"Cache-Control": "no-store"},
     )
 

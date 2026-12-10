@@ -72,27 +72,9 @@ CARRIER_GATEWAY_SUFFIXES = frozenset(
     }
 )
 
-# Mailboxes a digits-only local part is innocent in. Anywhere else, an address
-# like 3175550100@something is treated as a text, because that is what it
-# almost always is, and guessing the other way costs somebody a message.
-ORDINARY_MAILBOX_DOMAINS = frozenset(
-    {
-        "gmail.com",
-        "googlemail.com",
-        "outlook.com",
-        "hotmail.com",
-        "live.com",
-        "yahoo.com",
-        "icloud.com",
-        "me.com",
-        "proton.me",
-        "protonmail.com",
-        "aol.com",
-        "gmx.com",
-        "zoho.com",
-        "yandex.com",
-    }
-)
+# Only the domain decides whether an address becomes a text. A numeric local
+# part alone does not: 2025503595@student.annauniv.edu is a person's inbox, and
+# holding it would silence the owner's own alerts.
 
 
 def _domain_of(address: str) -> str:
@@ -112,10 +94,9 @@ def is_carrier_gateway(address: str) -> bool:
     for suffix in CARRIER_GATEWAY_SUFFIXES:
         if domain == suffix or domain.endswith("." + suffix):
             return True
-    local = address.strip().split("@", 1)[0].lstrip("+")
-    digits = local.replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
-    if digits.isdigit() and domain not in ORDINARY_MAILBOX_DOMAINS:
-        return True
+    # A numeric local part used to be enough on its own, which held ordinary
+    # addresses like 2025503595@student.annauniv.edu and silenced the owner's
+    # own alerts. Only the domain decides now.
     return False
 
 

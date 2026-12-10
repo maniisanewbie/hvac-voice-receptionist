@@ -11,11 +11,16 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from app.admin.ui import banner as banner_with_next
 from app.admin.ui import shell
-from app.api.routes.admin_context import _csrf, _csrf_ok, _form
+from app.api.routes.admin_context import _client, _csrf, _csrf_ok, _form
 from app.api.routes.dashboard import _read_models, _render
 from app.owner_auth import OwnerSessions, verify_password
 from app.reporting.report import CallReport
 from app.unified_sms.customer_texts import day_text, window_text
+
+
+def _client_key(request: Request) -> str:
+    """Who is trying to log in. Behind the ingress the socket peer is the ingress."""
+    return _client(request)
 
 router = APIRouter()
 HEADERS = {
@@ -238,7 +243,7 @@ async def login(request: Request, tenant_id: str):
     same_origin(request)
     tenant = await configured_tenant(request, tenant_id)
     store = auth_store(request)
-    if not store.allow_login(tenant.id, request.client.host if request.client else "unknown"):
+    if not store.allow_login(tenant.id, _client_key(request)):
         raise HTTPException(429, headers={"Retry-After": "300"})
     body = bytearray()
     async for chunk in request.stream():
