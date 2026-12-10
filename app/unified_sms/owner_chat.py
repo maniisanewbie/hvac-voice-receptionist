@@ -147,18 +147,17 @@ def trial_line(tenant: Tenant, used_seconds: float | None) -> str | None:
     trial = tenant.trial
     if trial is None:
         return None
-    used_minutes = (used_seconds or 0.0) / 60.0
-    left = max(0.0, trial.max_minutes - used_minutes)
     zone = ZoneInfo(tenant.business.timezone)
     ends = trial.ends_at.astimezone(zone).strftime("%d %b %I:%M %p").replace(" 0", " ")
     if used_seconds is None:
         return (
             f"Trial: {trial.max_minutes:g} minutes total, usage not readable right now. "
-            f"Trial ends {ends}."
+            f"The total cap is not enforced when usage is unknown. Trial ends {ends}."
         )
+    used_minutes = used_seconds / 60.0
     return (
-        f"Trial: {left:.0f} of {trial.max_minutes:g} minutes left "
-        f"({used_minutes:.0f} used). Trial ends {ends}."
+        f"Trial: {used_minutes:.0f} of {trial.max_minutes:g} minutes in saved reports. "
+        f"This is not a guaranteed balance. Trial ends {ends}."
     )
 
 

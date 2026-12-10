@@ -266,19 +266,30 @@ async def _recent_changes(
     return sorted(rows, key=lambda row: row[2], reverse=True)[:20]
 
 
+async def _bounded_recent_changes(request: Request, tenants: list[Tenant]):
+    try:
+        async with asyncio.timeout(2):
+            return await _recent_changes(request, tenants)
+    except TimeoutError:
+        logger.warning("Recent memory change read timed out")
+        return None
+
+
 async def _queue_evidence(settings: Settings, tenants: list[Tenant], now: datetime):
     from app.reporting.outbox import ReportOutbox
 
-    dsn = settings.call_state_database_url
-    latest: dict[str, datetime] | None = None
-    if dsn is not None:
+    async def freshness():
+        dsn = settings.call_state_database_url
+        if dsn is None or not tenants:
+            return None
         try:
             async with asyncio.timeout(3):
-                latest = await ReportOutbox(dsn.get_secret_value()).latest_phone_reports(
+                return await ReportOutbox(dsn.get_secret_value()).latest_phone_reports(
                     [t.id for t in tenants if t.enabled]
                 )
         except Exception as exc:
             logger.warning("Per-shop report freshness unavailable (%s)", type(exc).__name__)
+            return None
 
     async def trial_read(tenant):
         try:
@@ -288,12 +299,22 @@ async def _queue_evidence(settings: Settings, tenants: list[Tenant], now: dateti
             return tenant.id, (seconds, "")
         except TrialUsageUnavailable as exc:
             return tenant.id, (None, str(exc))
+        except Exception as exc:
+            logger.warning("Queue trial read failed (%s)", type(exc).__name__)
+            return tenant.id, (None, "The trial report read did not complete.")
 
-    active = [t for t in tenants if t.enabled and t.trial is not None and now < t.trial.ends_at]
-    # Avoid an unbounded fan-out from an operator page.
-    if len(active) > 12:
-        return latest, {t.id: (None, "Too many trials for this view.") for t in active}
-    return latest, dict(await asyncio.gather(*(trial_read(t) for t in active)))
+    async def trials():
+        active = [t for t in tenants if t.enabled and t.trial and now < t.trial.ends_at]
+        if len(active) > 4:
+            return {t.id: (None, "Too many active trials to check on this page.") for t in active}
+        try:
+            async with asyncio.timeout(3):
+                return dict(await asyncio.gather(*(trial_read(t) for t in active)))
+        except TimeoutError:
+            return {t.id: (None, "The trial report check timed out.") for t in active}
+
+    latest, usage = await asyncio.gather(freshness(), trials())
+    return latest, usage
 
 
 @dataclass
@@ -306,7 +327,7 @@ class _Panel:
     pending: list[PendingAppointmentRequest]
     db_state: str
     items: list[Any]
-    changes: list[tuple[str, str, datetime, str]]
+    changes: list[tuple[str, str, datetime, str]] | None
     webhook_missing: list[str]
     held_recipients: list[str]
     phone_like_recipients: list[str]
@@ -318,7 +339,8 @@ class _Panel:
 
 async def _gather(request: Request, settings: Settings, *, queue_evidence: bool = False) -> _Panel:
     tenants: list[Tenant] = await request.app.state.tenants.list_tenants()
-    (calls, call_source), (pending, _), db_up, inbox, changes = await asyncio.gather(
+    now = datetime.now(UTC)
+    (calls, call_source), (pending, _), db_up, inbox, changes, evidence = await asyncio.gather(
         _load_calls(settings),
         asyncio.to_thread(
             _read_models,
@@ -327,11 +349,13 @@ async def _gather(request: Request, settings: Settings, *, queue_evidence: bool 
         ),
         _postgres_up(settings),
         _texts_without_shop(request),
-        _recent_changes(request, tenants),
+        _bounded_recent_changes(request, tenants),
+        _queue_evidence(settings, tenants if queue_evidence else [], now),
     )
     texts, inbox_error, inbox_off = inbox
-    now = datetime.now(UTC)
-    latest, trials = await _queue_evidence(settings, tenants, now) if queue_evidence else (None, {})
+    latest, trials = evidence
+    if queue_evidence and latest is None and settings.call_state_database_url is not None:
+        call_source += "; shop freshness limited to this view"
     items = build_queue(
         tenants, calls, now, texts_without_shop=texts, unfinished_requests=pending,
         phone_freshness=latest, trial_usage=trials,

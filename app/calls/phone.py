@@ -438,6 +438,11 @@ class PhoneCallService:
                     "Trial usage unavailable for %s; the per-call cap still applies: %s",
                     resolved.id, exc,
                 )
+            except Exception as exc:
+                logger.warning(
+                    "Unexpected trial read error for %s (%s); per-call cap still applies",
+                    resolved.id, type(exc).__name__,
+                )
             decision = decide_trial_call(
                 trial=resolved.trial,
                 used_seconds=used,

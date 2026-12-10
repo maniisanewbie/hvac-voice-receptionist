@@ -176,7 +176,9 @@ async def test_owner_asks_how_much_trial_time_is_left():
 
     assert "Trial:" in reply.reply
     assert "30" in reply.reply
-    assert "minutes left" in reply.reply
+    assert "usage not readable" in reply.reply
+    assert "total cap is not enforced" in reply.reply
+    assert "minutes left" not in reply.reply
 
 
 async def test_owner_question_without_a_record_says_so_instead_of_guessing():

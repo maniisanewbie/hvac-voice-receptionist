@@ -303,8 +303,12 @@ def test_money_and_today_include_shop_outside_global_recent_sample(tmp_path, mon
         return [c.model_dump(mode="json") for c in [*sample, old]
                 if tenant_id is None or c.tenant_id == tenant_id][:limit]
 
+    async def latest(self, tenants):
+        return {"demo": sample[0].ended_at, "client": old.ended_at}
+
     monkeypatch.setattr(ReportOutbox, "recent_reports", recent)
     monkeypatch.setattr(ReportOutbox, "reports_in_period", period)
+    monkeypatch.setattr(ReportOutbox, "latest_phone_reports", latest)
     settings = _settings(tmp_path).model_copy(update={"call_state_database_url": None})
     with _client(settings) as client:
         from pydantic import SecretStr
@@ -363,6 +367,8 @@ def test_queue_names_assigned_line_without_reports_and_database_fallback(tmp_pat
         raise RuntimeError("offline stub")
 
     monkeypatch.setattr(ReportOutbox, "recent_reports", down)
+    monkeypatch.setattr(ReportOutbox, "latest_phone_reports", down)
+    monkeypatch.setattr(ReportOutbox, "reports_in_period", down)
     settings = _settings(tmp_path)
     settings.call_log_path.write_text("")
     with _client(settings) as client:
@@ -398,6 +404,7 @@ def test_queue_suppresses_trial_sample_and_calls_show_unknown_nonfinite_length(t
     assert queue.status_code == calls.status_code == money.status_code == 200
     assert "Trial usage unavailable" in queue.text
     assert "No durable report store" in queue.text
+    assert "The total cap is not enforced when usage is unknown" in queue.text
     assert "Call under 30 seconds" not in queue.text
     assert calls.text.count('data-label="Length">Unknown') == 2
     assert 'data-label="Voice estimate"><strong>Unavailable</strong>' in money.text
@@ -438,3 +445,24 @@ def test_queue_uses_per_shop_phone_freshness_and_skips_expired_trial(tmp_path, m
     assert "Last saved report over 48 hours ago" in queue.text
     assert "Assigned line with no reports in this view" not in queue.text
     assert "Trial usage unavailable" not in queue.text
+
+
+def test_queue_explains_unexpected_trial_read_error_without_failing_page(tmp_path, monkeypatch):
+    from app.api.routes import admin
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("internal-only diagnostic")
+
+    monkeypatch.setattr(admin, "tenant_trial_usage_seconds", broken)
+    now = datetime.now(UTC)
+    with _client(_settings(tmp_path)) as client:
+        app.state.tenants = InMemoryTenantRegistry([Tenant(
+            id="demo", business={"name": "Test shop"},
+            trial={"started_at": now - timedelta(days=1), "ends_at": now + timedelta(days=1),
+                   "max_minutes": 2, "max_call_seconds": 30},
+        )])
+        result = client.get("/admin/queue", headers=AUTH_COOKIE)
+    assert result.status_code == 200
+    assert "The trial report read did not complete" in result.text
+    assert "The total cap is not enforced" in result.text
+    assert "internal-only diagnostic" not in result.text

@@ -188,7 +188,9 @@ def build_queue(
                 items.append(
                     QueueItem(
                         "trial_usage_unavailable", "Trial usage unavailable", tenant.id, now,
-                        reason, f"/admin/shops/{e(tenant.id)}",
+                        f"{reason} The total cap is not enforced when usage is unknown. "
+                        "Phone calls still have a per-call cap and trial expiry.",
+                        f"/admin/shops/{e(tenant.id)}",
                     )
                 )
             elif seconds >= 0.8 * trial.max_minutes * 60:
@@ -196,7 +198,8 @@ def build_queue(
                     QueueItem(
                         "near_plan", "Saved trial usage is at least 80% of the cap", tenant.id,
                         now, f"{seconds / 60:.1f} of {trial.max_minutes:g} minutes in saved phone "
-                        "and browser reports. Ongoing or unsaved calls are not included.",
+                        "and browser reports. Ongoing or unsaved calls are not included; "
+                        "a strict total cap is not enforced across both channels.",
                         f"/admin/shops/{e(tenant.id)}",
                     )
                 )
@@ -353,7 +356,7 @@ def render_today(
     db_state: str,
     webhook_missing: list[str],
     deploy_marker: str,
-    changes: list[tuple[str, str, datetime, str]],
+    changes: list[tuple[str, str, datetime, str]] | None,
     now: datetime,
     inbox_error: str = "",
     inbox_off: bool = False,
@@ -418,14 +421,16 @@ def render_today(
     )
     verdict = _verdict(len(tenants), len(calls_today) if period_calls is not None else None,
                        items, db_state)
-    recent = [row for row in changes if row[2] >= now - timedelta(hours=24)]
+    recent = [row for row in changes or [] if row[2] >= now - timedelta(hours=24)]
     changes_block = (
         "".join(
             f'<li>{e(when.strftime("%d %b %H:%M"))} UTC: <strong>{e(what)}</strong> '
             f'in {e(shop)} by {e(actor)}</li>'
             for shop, actor, when, what in recent
         )
-        or "<li class='muted'>No contact-memory changes logged in the last 24 hours.</li>"
+        or ("<li class='muted'>Recent memory changes could not be read in time.</li>"
+            if changes is None else
+            "<li class='muted'>No contact-memory changes logged in the last 24 hours.</li>")
     )
     body = f"""
 <h1>Today</h1>
