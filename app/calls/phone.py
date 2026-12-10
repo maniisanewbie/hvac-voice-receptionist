@@ -46,6 +46,7 @@ from app.telephony.sip import called_number, caller_number
 from app.tenants.models import Tenant, openai_webhook_secret_for
 from app.tenants.registry import TenantRegistry
 from app.unified_sms.voice_context import apply_shared_memory
+from app.voice.notice import notice_seconds, resolve_recording_notice
 from app.voice.openai_live import build_greeting, resolve_greeting_fixture
 from app.voice.session import (
     DelegationRequestEvent,
@@ -177,6 +178,14 @@ class _RunningCall:
         # server's `fixture.played` never arrives.
         self.fixture_sent = asyncio.Event()
         self.greeting_fixture_seconds = 0.0
+        # The recording notice is a clip of its own, played before the approved
+        # greeting. `notice_played` opens on its `fixture.played` so the
+        # greeting is not queued on top of it.
+        self.notice_sent = False
+        self.notice_played = asyncio.Event()
+        self.notice_seconds = 0.0
+        # Held so the notice-then-greeting task is not collected mid-flight.
+        self.greeting_task: asyncio.Task[None] | None = None
         # Per-call duration cap from trial admission; None uses the global
         # phone_max_call_seconds. Never extended once set.
         self.max_call_seconds: float | None = None
@@ -640,41 +649,45 @@ class PhoneCallService:
                     # opening on send. Falls back to the commentary nudge when
                     # no fixture resolves or the play command fails.
                     fixture_b64 = resolve_greeting_fixture(self._settings, running.tenant)
-                    if fixture_b64 is not None:
+                    notice_b64 = (
+                        resolve_recording_notice(self._settings)
+                        if self._settings.recording_enabled
+                        else None
+                    )
+                    notice_playing = False
+                    if notice_b64 is not None and fixture_b64 is not None:
                         try:
                             await voice.send_greeting_fixture(
-                                fixture_b64,
-                                event_id=f"greeting_{running.session_id}",
+                                notice_b64,
+                                event_id=f"notice_{running.session_id}",
                             )
                         except Exception:
                             logger.warning(
-                                "Greeting fixture play failed for %s; falling back "
-                                "to the model greeting",
+                                "Recording notice play failed for %s; greeting follows",
                                 running.session_id,
                             )
                         else:
-                            running.greeting_sent = True
-                            # Raw mono PCM16 at 24 kHz: 48000 bytes per second.
-                            running.greeting_fixture_seconds = (
-                                len(base64.b64decode(fixture_b64)) / 48000.0
+                            notice_playing = True
+                            running.notice_sent = True
+                            running.notice_seconds = notice_seconds(
+                                self._settings, notice_b64
                             )
-                            running.fixture_sent.set()
-                            logger.info("Greeting fixture playing for %s", running.session_id)
-                    if not running.greeting_sent:
-                        try:
-                            await voice.send_greeting(
-                                running.tenant.greeting
-                                or build_greeting(deps.business, self._settings.prompt_mode),
-                                event_id=f"greeting_{running.session_id}",
+                            logger.info(
+                                "Recording notice playing for %s", running.session_id
                             )
-                        except Exception:
-                            logger.warning("Greeting nudge failed for %s", running.session_id)
-                        else:
-                            running.greeting_sent = True
-                            logger.info("Greeting nudge sent for %s", running.session_id)
-                        running.greeting_delivered.set()
+                    if notice_playing:
+                        # The greeting follows the notice, but the wait happens
+                        # off this event stream: blocking here would mean the
+                        # notice's own `fixture.played` is never read.
+                        running.greeting_task = asyncio.create_task(
+                            self._greet_after_notice(running, voice, deps, fixture_b64)
+                        )
+                    else:
+                        await self._send_greeting(running, voice, deps, fixture_b64)
             elif isinstance(event, SessionEvent) and event.kind == "fixture_played":
-                if not running.greeting_delivered.is_set():
+                if running.notice_sent and not running.notice_played.is_set():
+                    running.notice_played.set()
+                elif not running.greeting_delivered.is_set():
                     logger.info("Greeting fixture finished playing for %s", running.session_id)
                     running.greeting_delivered.set()
             elif isinstance(event, SessionEvent) and event.kind == "ended":
@@ -803,6 +816,70 @@ class PhoneCallService:
                 running.session_id,
             )
             stalled.set()
+
+    async def _greet_after_notice(
+        self, running: _RunningCall, voice, deps, fixture_b64: str | None
+    ) -> None:
+        await self._await_notice(running)
+        await self._send_greeting(running, voice, deps, fixture_b64)
+
+    async def _send_greeting(
+        self, running: _RunningCall, voice, deps, fixture_b64: str | None
+    ) -> None:
+        """Play the greeting, falling back to the spoken nudge, exactly once."""
+        if fixture_b64 is not None:
+            try:
+                await voice.send_greeting_fixture(
+                    fixture_b64,
+                    event_id=f"greeting_{running.session_id}",
+                )
+            except Exception:
+                logger.warning(
+                    "Greeting fixture play failed for %s; falling back to the model "
+                    "greeting",
+                    running.session_id,
+                )
+            else:
+                running.greeting_sent = True
+                # Raw mono PCM16 at 24 kHz: 48000 bytes per second.
+                running.greeting_fixture_seconds = (
+                    len(base64.b64decode(fixture_b64)) / 48000.0
+                )
+                running.fixture_sent.set()
+                logger.info("Greeting fixture playing for %s", running.session_id)
+        if not running.greeting_sent:
+            try:
+                await voice.send_greeting(
+                    running.tenant.greeting
+                    or build_greeting(deps.business, self._settings.prompt_mode),
+                    event_id=f"greeting_{running.session_id}",
+                )
+            except Exception:
+                logger.warning("Greeting nudge failed for %s", running.session_id)
+            else:
+                running.greeting_sent = True
+                logger.info("Greeting nudge sent for %s", running.session_id)
+            running.greeting_delivered.set()
+
+    async def _await_notice(self, running: _RunningCall) -> None:
+        """Wait for the notice clip to finish, bounded, before the greeting.
+
+        A lost `fixture.played` must not hold the greeting: the bound is the
+        clip length plus the stalled-log margin, and the call continues either
+        way. The notice is spoken into an already-running recording, which is
+        what the strictest all-party state requires.
+        """
+        margin = self._settings.phone_stalled_log_seconds or 15.0
+        limit = running.notice_seconds + margin
+        try:
+            await asyncio.wait_for(running.notice_played.wait(), limit)
+        except TimeoutError:
+            logger.warning(
+                "No fixture.played for the recording notice within %.1fs for %s; "
+                "playing the greeting anyway",
+                limit,
+                running.session_id,
+            )
 
     async def _watch_greeting_fixture(self, running: _RunningCall) -> None:
         """Bound the greeting gate when a fixture was sent.

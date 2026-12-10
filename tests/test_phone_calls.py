@@ -1570,3 +1570,92 @@ async def test_stalled_progress_silent_when_progress_arrives(caplog) -> None:
 
     assert not any("No voice progress" in r.message for r in caplog.records)
 
+
+
+async def test_recording_notice_plays_before_the_greeting(tmp_path) -> None:
+    """The notice is a clip of its own, inside the recording, before the greeting."""
+    greeting = tmp_path / "greeting.pcm"
+    greeting.write_bytes(b"\x01\x02" * 2400)  # 0.1 s of PCM16
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x03\x04" * 4800)  # 0.2 s of PCM16
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(greeting),
+        recording_enabled=True,
+        recording_notice_file=str(notice),
+    )
+    body = incoming_payload("live_notice")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_notice"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    # The notice goes first and the greeting waits for it.
+    assert len(voice.fixture_plays) == 1
+    audio_b64, event_id = voice.fixture_plays[0]
+    assert event_id == "notice_live_notice"
+    assert base64.b64decode(audio_b64) == notice.read_bytes()
+
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await asyncio.sleep(0.2)
+
+    assert len(voice.fixture_plays) == 2
+    greeting_b64, greeting_event = voice.fixture_plays[1]
+    assert greeting_event == "greeting_live_notice"
+    assert base64.b64decode(greeting_b64) == greeting.read_bytes()
+
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_notice")
+
+
+async def test_no_notice_plays_while_recording_is_off(tmp_path) -> None:
+    greeting = tmp_path / "greeting.pcm"
+    greeting.write_bytes(b"\x01\x02" * 2400)
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x03\x04" * 4800)
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(greeting),
+        recording_notice_file=str(notice),
+    )
+    body = incoming_payload("live_nonotice")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_nonotice"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert [event for _clip, event in voice.fixture_plays] == ["greeting_live_nonotice"]
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_nonotice")
+
+
+async def test_a_missing_notice_clip_still_greets(tmp_path) -> None:
+    greeting = tmp_path / "greeting.pcm"
+    greeting.write_bytes(b"\x01\x02" * 2400)
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(greeting),
+        recording_enabled=True,
+        recording_notice_file=str(tmp_path / "missing.pcm"),
+    )
+    body = incoming_payload("live_notice_missing")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_notice_missing"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert [event for _clip, event in voice.fixture_plays] == ["greeting_live_notice_missing"]
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_notice_missing")
