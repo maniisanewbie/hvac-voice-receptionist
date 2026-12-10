@@ -19,20 +19,27 @@ import asyncio
 import hmac
 import logging
 import os
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app.admin.ui import admin_shell
+from app.admin.screens import (
+    build_queue,
+    render_calls,
+    render_consoles,
+    render_health,
+    render_queue,
+    render_today,
+)
 from app.api.routes.dashboard import (
     _by_tenant,
     _e,
     _read_models,
-    _render_call,
-    _render_pending,
 )
 from app.core.config import Settings
 from app.reporting.report import CallReport
@@ -182,61 +189,185 @@ def _render_costs(calls: list[CallReport], source: str) -> str:
     )
 
 
-def _render_page(
-    tenants: list[Tenant],
-    calls: list[CallReport],
-    call_source: str,
-    pending: list[PendingAppointmentRequest],
-    postgres_up: bool,
-) -> str:
-    pending_groups = _by_tenant(pending)
-    all_pending = [req for group in pending_groups.values() for req in group]
-    jobs_block = (
-        _render_pending(all_pending)
-        if all_pending
-        else "<p class='empty'>No pending appointment requests.</p>"
+def _db_state(db_up: bool, settings: Settings) -> str:
+    if db_up:
+        return "up"
+    return "not_configured" if settings.call_state_database_url is None else "down"
+
+
+async def _texts_without_shop(request: Request) -> list[Any]:
+    """Texts the shared number could not give to one shop, for the queue."""
+    inbox = getattr(request.app.state, "sms_inbox", None)
+    if inbox is None:
+        return []
+    try:
+        async with asyncio.timeout(2):
+            return await inbox.list(limit=50)
+    except Exception as exc:
+        logger.warning("Unassigned texts unavailable (%s)", type(exc).__name__)
+        return []
+
+
+async def _recent_changes(
+    request: Request, tenants: list[Tenant], *, hours: int = 24
+) -> list[tuple[str, str, datetime, str]]:
+    """What changed in the window, so Today can show edits nobody made by phone."""
+    service = getattr(request.app.state, "sms_chat_admin", None)
+    if service is None:
+        return []
+    cutoff = datetime.now(UTC) - timedelta(hours=hours)
+    rows: list[tuple[str, str, datetime, str]] = []
+    for tenant in tenants:
+        try:
+            async with asyncio.timeout(2):
+                records = await service.changelog(tenant.id, limit=20)
+        except Exception as exc:
+            logger.warning("Change log unavailable for %s (%s)", tenant.id, type(exc).__name__)
+            continue
+        for record in records:
+            when = record.created_at
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=UTC)
+            if when < cutoff:
+                continue
+            rows.append(
+                (
+                    record.tenant_id,
+                    str(record.actor),
+                    when,
+                    f"{record.field} {record.action} on {record.scope}",
+                )
+            )
+    return sorted(rows, key=lambda row: row[2], reverse=True)[:20]
+
+
+@dataclass
+class _Panel:
+    """Everything the five screens read, gathered once per request."""
+
+    tenants: list[Tenant]
+    calls: list[CallReport]
+    call_source: str
+    pending: list[PendingAppointmentRequest]
+    db_state: str
+    items: list[Any]
+    changes: list[tuple[str, str, datetime, str]]
+    webhook_ok: bool
+    deploy_marker: str
+    now: datetime
+
+
+async def _gather(request: Request, settings: Settings) -> _Panel:
+    tenants: list[Tenant] = await request.app.state.tenants.list_tenants()
+    (calls, call_source), (pending, _), db_up, texts, changes = await asyncio.gather(
+        _load_calls(settings),
+        asyncio.to_thread(
+            _read_models,
+            settings.work_calendar_path,
+            PendingAppointmentRequest.model_validate_json,
+        ),
+        _postgres_up(settings),
+        _texts_without_shop(request),
+        _recent_changes(request, tenants),
     )
-    call_groups = _by_tenant(calls)
-    call_sections = []
-    for tenant_id in sorted(call_groups):
-        tenant_calls = call_groups[tenant_id]
-        shown = tenant_calls[-MAX_CALLS_SHOWN:][::-1]
-        items = "".join(_render_call(call) for call in shown)
-        call_sections.append(
-            f"<h3>Tenant: {_e(tenant_id)} ({len(tenant_calls)} calls)</h3>"
-            f"<ul class='list'>{items}</ul>"
-        )
-    calls_block = (
-        "".join(call_sections)
-        if call_sections
-        else "<p class='empty'>No calls recorded in the current data source.</p>"
+    now = datetime.now(UTC)
+    items = build_queue(
+        tenants, calls, now, texts_without_shop=texts, unfinished_requests=pending
     )
-    db_state = "up" if postgres_up else "DOWN (call state is not persisting)"
-    deploy_bump = os.environ.get("DEPLOY_BUMP", "?")
-    health_block = (
-        "<table><tbody>"
-        f"<tr><td>Postgres (Aiven)</td><td>{_e(db_state)}</td></tr>"
-        f"<tr><td>Deploy marker</td><td>DEPLOY_BUMP={_e(deploy_bump)}</td></tr>"
-        f"<tr><td>Call data source</td><td>{_e(call_source)}</td></tr>"
-        "</tbody></table>"
+    return _Panel(
+        tenants=tenants,
+        calls=calls,
+        call_source=call_source,
+        pending=pending,
+        db_state=_db_state(db_up, settings),
+        items=items,
+        changes=changes,
+        webhook_ok=settings.openai_webhook_secret is not None,
+        deploy_marker=os.environ.get("DEPLOY_BUMP", "?"),
+        now=now,
     )
-    return admin_shell(
-        "Health and usage",
-        f"""
-<h1>Health and usage</h1>
-<p class="muted">Read-only, as of page load. Every shop, number and call on the system.</p>
-<h2>Numbers and clients</h2>
-{_render_numbers(tenants, calls)}
-<h2>Jobs (pending appointment requests, {len(all_pending)})</h2>
-{jobs_block}
-<h2>Health</h2>
-{health_block}
-<h2>Usage per client</h2>
-{_render_costs(calls, call_source)}
-<h2>Recent calls</h2>
-{calls_block}
-""",
-        active="health",
+
+
+def _authorised(request: Request) -> None:
+    expected = _expected_token(request)
+    if expected is None:
+        raise HTTPException(status_code=404)
+    if not _is_authenticated(request, expected):
+        raise HTTPException(status_code=403)
+
+
+@router.get("/admin", include_in_schema=False)
+async def admin_today(request: Request) -> HTMLResponse:
+    """The morning screen: is anything broken, and what needs a person."""
+    _authorised(request)
+    settings: Settings = request.app.state.settings
+    panel = await _gather(request, settings)
+    return HTMLResponse(
+        render_today(
+            tenants=panel.tenants,
+            calls=panel.calls,
+            items=panel.items,
+            db_state=panel.db_state,
+            webhook_ok=panel.webhook_ok,
+            deploy_marker=panel.deploy_marker,
+            changes=panel.changes,
+            now=panel.now,
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/admin/queue", include_in_schema=False)
+async def admin_queue(request: Request) -> HTMLResponse:
+    _authorised(request)
+    panel = await _gather(request, request.app.state.settings)
+    return HTMLResponse(
+        render_queue(panel.items, now=panel.now), headers={"Cache-Control": "no-store"}
+    )
+
+
+@router.get("/admin/health", include_in_schema=False)
+async def admin_health(request: Request) -> HTMLResponse:
+    _authorised(request)
+    panel = await _gather(request, request.app.state.settings)
+    return HTMLResponse(
+        render_health(
+            tenants=panel.tenants,
+            calls=panel.calls,
+            call_source=panel.call_source,
+            db_state=panel.db_state,
+            webhook_ok=panel.webhook_ok,
+            deploy_marker=panel.deploy_marker,
+            now=panel.now,
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/admin/consoles", include_in_schema=False)
+async def admin_consoles(request: Request) -> HTMLResponse:
+    _authorised(request)
+    panel = await _gather(request, request.app.state.settings)
+    base = str(request.base_url).rstrip("/")
+    return HTMLResponse(
+        render_consoles(panel.tenants, admin_url=base, webhook_url=f"{base}/webhooks/openai"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/admin/calls", include_in_schema=False)
+async def admin_calls(request: Request) -> HTMLResponse:
+    """The global call log: the record read most, so it keeps its own page."""
+    _authorised(request)
+    panel = await _gather(request, request.app.state.settings)
+    return HTMLResponse(
+        render_calls(
+            panel.calls,
+            source=panel.call_source,
+            now=panel.now,
+            focus=request.query_params.get("call", ""),
+        ),
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -262,30 +393,6 @@ button { margin-top: 0.75rem; }
 </form>
 </body>
 </html>"""
-
-
-@router.get("/admin", include_in_schema=False)
-async def admin_dashboard(request: Request) -> HTMLResponse:
-    expected = _expected_token(request)
-    if expected is None:
-        raise HTTPException(status_code=404)
-    if not _is_authenticated(request, expected):
-        raise HTTPException(status_code=403)
-    settings: Settings = request.app.state.settings
-    tenants: list[Tenant] = await request.app.state.tenants.list_tenants()
-    (calls, call_source), (pending, _), postgres_up = await asyncio.gather(
-        _load_calls(settings),
-        asyncio.to_thread(
-            _read_models,
-            settings.work_calendar_path,
-            PendingAppointmentRequest.model_validate_json,
-        ),
-        _postgres_up(settings),
-    )
-    return HTMLResponse(
-        _render_page(tenants, calls, call_source, pending, postgres_up),
-        headers={"Cache-Control": "no-store"},
-    )
 
 
 @router.get("/admin/login", include_in_schema=False)

@@ -27,9 +27,14 @@ def test_shell_carries_the_shared_styles_and_every_tab() -> None:
 
 
 def test_shell_marks_the_active_tab_once() -> None:
-    page = admin_shell("Texts", "<h1>Texts</h1>", active="inbox")
+    page = admin_shell("Queue", "<h1>Queue</h1>", active="queue")
     assert page.count('class="tab on"') == 1
     assert 'aria-current="page"' in page
+
+
+def test_a_retired_area_highlights_nothing() -> None:
+    page = admin_shell("Clients", "<h1>Clients</h1>", active="clients")
+    assert page.count('class="tab on"') == 0
 
 
 def test_client_shell_links_the_shop_pages() -> None:

@@ -1,0 +1,522 @@
+"""Today, Queue, Health and Consoles: the screens an operator opens first.
+
+The panel is five screens, in the order a day uses them: Today answers "is
+anything broken", Queue holds everything waiting for a person, Shops and Money
+and Health are where you go when Today sends you. Two utilities sit outside
+that list: Consoles, the external links with the ids to copy, and the change
+log.
+
+The queue is derived, never stored. A row exists because the underlying thing
+is still wrong, and it disappears when that changes: a missing address is
+cleared by the address arriving, not by a done button that goes stale and lies.
+Rows older than seven days fold away, because an unresolved row nobody has
+touched in a week is a decision about the product, not a task.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from html import escape
+from typing import Any
+
+from app.admin.ui import admin_shell
+
+QUEUE_DECAY_DAYS = 7
+QUIET_SHOP_HOURS = 48
+SHORT_CALL_SECONDS = 30.0
+PLAN_WARN_FRACTION = 0.8
+
+
+def e(value: Any) -> str:
+    return escape(str(value), quote=True)
+
+
+@dataclass(frozen=True)
+class QueueItem:
+    """One thing waiting for a person, with the single place to go next."""
+
+    kind: str
+    label: str
+    shop: str
+    since: datetime
+    line: str
+    href: str
+
+    def age(self, now: datetime) -> str:
+        delta = now - self.since
+        hours = delta.total_seconds() / 3600
+        if hours < 1:
+            return f"{int(delta.total_seconds() // 60)} min"
+        if hours < 48:
+            return f"{int(hours)} h"
+        return f"{int(hours // 24)} d"
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _call_when(call: Any) -> datetime | None:
+    return _aware(getattr(call, "ended_at", None))
+
+
+def build_queue(
+    tenants: Iterable[Any],
+    calls: Iterable[Any],
+    now: datetime,
+    *,
+    texts_without_shop: Iterable[Any] = (),
+    unfinished_requests: Iterable[Any] = (),
+) -> list[QueueItem]:
+    """Every unresolved exception, oldest first, with the seven-day fold."""
+    shops = {tenant.id: tenant for tenant in tenants}
+    horizon = now - timedelta(days=QUEUE_DECAY_DAYS)
+    items: list[QueueItem] = []
+
+    def fresh(when: datetime | None) -> bool:
+        return when is not None and when >= horizon
+
+    calls = list(calls)
+    for call in calls:
+        when = _call_when(call)
+        if not fresh(when):
+            continue
+        intake = getattr(call, "intake", None)
+        name = getattr(intake, "caller_name", "") or ""
+        address = getattr(intake, "service_address", "") or ""
+        shop = call.tenant_id or "no shop"
+        href = f"/admin/calls?call={e(call.call_id)}"
+        billed = float(getattr(call, "billed_seconds", 0.0) or 0.0)
+        hazard = getattr(intake, "safety_hazard", "") or ""
+        if hazard and not address:
+            items.append(
+                QueueItem(
+                    "emergency",
+                    "Emergency with no address",
+                    shop,
+                    when,
+                    f"{hazard.replace('_', ' ')} reported, nothing to send a technician to",
+                    href,
+                )
+            )
+        if not name or not address:
+            missing = " and ".join(
+                part
+                for part, value in (("name", name), ("address", address))
+                if not value
+            )
+            items.append(
+                QueueItem(
+                    "missing_details",
+                    "Call missing a name or address",
+                    shop,
+                    when,
+                    f"no {missing} captured on a {billed:.0f}s call",
+                    href,
+                )
+            )
+        if billed < SHORT_CALL_SECONDS and not hazard:
+            items.append(
+                QueueItem(
+                    "short_call",
+                    "Call under 30 seconds",
+                    shop,
+                    when,
+                    f"ended after {billed:.0f}s "
+                    f"({getattr(call, 'end_reason', '') or 'no reason recorded'})",
+                    href,
+                )
+            )
+
+    for tenant in shops.values():
+        shop_calls = [call for call in calls if call.tenant_id == tenant.id]
+        newest = max((_call_when(call) for call in shop_calls), default=None)
+        if tenant.phone_numbers and newest is not None:
+            silent_since = now - timedelta(hours=QUIET_SHOP_HOURS)
+            if newest < silent_since:
+                items.append(
+                    QueueItem(
+                        "quiet_shop",
+                        "Shop with no calls in 48 hours",
+                        tenant.id,
+                        newest,
+                        f"last call {newest.strftime('%d %b %H:%M')} UTC;"
+                        " a dead line looks like this",
+                        f"/admin/shops/{e(tenant.id)}",
+                    )
+                )
+        trial = getattr(tenant, "trial", None)
+        if trial is not None:
+            used_min = sum(
+                float(getattr(call, "billed_seconds", 0.0) or 0.0)
+                for call in shop_calls
+                if (_call_when(call) or now) >= _aware(trial.started_at)
+            ) / 60.0
+            limit = float(getattr(trial, "max_minutes", 0) or 0)
+            if limit and used_min >= limit * PLAN_WARN_FRACTION:
+                items.append(
+                    QueueItem(
+                        "near_plan",
+                        "Shop past 80% of its plan",
+                        tenant.id,
+                        now,
+                        f"{used_min:.0f} of {limit:.0f} minutes used",
+                        f"/admin/money?tenant_id={e(tenant.id)}",
+                    )
+                )
+
+    for request in unfinished_requests:
+        when = _aware(getattr(request, "created_at", None) or getattr(request, "when", None))
+        if not fresh(when):
+            continue
+        urgency = str(getattr(request, "urgency", "") or "routine")
+        items.append(
+            QueueItem(
+                "unfinished_request",
+                "Request with no decision",
+                str(getattr(request, "tenant_id", "") or "no shop"),
+                when,
+                f"{urgency} request, "
+                f"{str(getattr(request, 'issue_summary', '') or 'no summary')[:80]}",
+                f"/admin/shops/{e(str(getattr(request, 'tenant_id', '') or ''))}",
+            )
+        )
+
+    for text in texts_without_shop:
+        when = _aware(
+            getattr(text, "created_at", None)
+            or getattr(text, "received_at", None)
+            or getattr(text, "when", None)
+        )
+        if not fresh(when):
+            continue
+        items.append(
+            QueueItem(
+                "text_no_shop",
+                "Text that matched no shop",
+                "no shop",
+                when,
+                str(getattr(text, "preview", "") or getattr(text, "body", "") or "text waiting"),
+                "/admin/inbox",
+            )
+        )
+
+    return sorted(items, key=lambda item: item.since)
+
+
+def queue_counts(items: Iterable[QueueItem]) -> dict[str, tuple[str, int]]:
+    """Label and count per kind, in the order the queue shows them."""
+    counts: dict[str, tuple[str, int]] = {}
+    for item in items:
+        label, seen = counts.get(item.kind, (item.label, 0))
+        counts[item.kind] = (label, seen + 1)
+    return counts
+
+
+# ------------------------------------------------------------------ the screens
+
+
+def _spend(estimate: dict[str, Any]) -> float:
+    return estimate["voice"] + estimate["recording"] + estimate["texts"]
+
+
+def _verdict(tenants: int, calls_today: int, items: list[QueueItem], db_state: str) -> str:
+    shop_word = "shop" if tenants == 1 else "shops"
+    if db_state == "down":
+        return (
+            f"{tenants} {shop_word}, {calls_today} calls since midnight. "
+            "The database is down, so call state is not being saved: fix that first."
+        )
+    if not items:
+        return f"{tenants} {shop_word}, {calls_today} calls since midnight, nothing needs you."
+    plural = "s" if len(items) != 1 else ""
+    verb = "need" if len(items) != 1 else "needs"
+    return (
+        f"{tenants} {shop_word}, {calls_today} calls since midnight, "
+        f"{len(items)} thing{plural} {verb} you."
+    )
+
+
+def _today_by_shop(tenants: list[Any], calls: list[Any], now: datetime) -> str:
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = []
+    for tenant in tenants:
+        today = [
+            call
+            for call in calls
+            if call.tenant_id == tenant.id and (_call_when(call) or now) >= midnight
+        ]
+        reached = sum(1 for call in today if getattr(call.intake, "caller_name", ""))
+        requests = sum(1 for call in today if getattr(call.intake, "service_address", ""))
+        minutes = sum(float(getattr(c, "billed_seconds", 0.0) or 0.0) for c in today) / 60
+        flag = " <span class='pill off'>quiet</span>" if not today else ""
+        link = f'<a href="/admin/shops/{e(tenant.id)}">{e(tenant.id)}</a>{flag}'
+        rows.append(
+            "<tr>"
+            f'<td data-label="Shop">{link}</td>'
+            f'<td data-label="Calls">{len(today)}</td>'
+            f'<td data-label="Reached a person">{reached}</td>'
+            f'<td data-label="Left a request">{requests}</td>'
+            f'<td data-label="Talk time">{minutes:.1f} min</td>'
+            "</tr>"
+        )
+    if not rows:
+        return "<p class='muted'>No shops configured yet.</p>"
+    return (
+        "<table><thead><tr><th>Shop</th><th>Calls</th><th>Reached a person</th>"
+        "<th>Left a request</th><th>Talk time</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
+        "<p class='muted'>Counts are since midnight UTC. A shop with no calls today is"
+        " flagged, because a dead line looks exactly like a quiet day.</p>"
+    )
+
+
+def _lights(
+    db_state: str, webhook_ok: bool, last_call: datetime | None, now: datetime
+) -> str:
+    def pill(ok: bool, yes: str, no: str) -> str:
+        kind = "on" if ok else "off"
+        return f"<span class='pill {kind}'>{e(yes if ok else no)}</span>"
+
+    age = "never"
+    if last_call is not None:
+        age = f"{int((now - last_call).total_seconds() // 60)} min ago"
+    rows = [
+        ("App", pill(True, "up", "down")),
+        ("Database", pill(db_state == "up", "up", db_state.replace("_", " "))),
+        ("Phone webhook", pill(webhook_ok, "configured", "not configured")),
+        ("Last successful call", e(age)),
+    ]
+    return (
+        "<table><tbody>"
+        + "".join(f'<tr><td data-label="{e(k)}">{v}</td></tr>' for k, v in rows)
+        + "</tbody></table>"
+    )
+
+
+def render_today(
+    *,
+    tenants: list[Any],
+    calls: list[Any],
+    items: list[QueueItem],
+    db_state: str,
+    webhook_ok: bool,
+    deploy_marker: str,
+    changes: list[tuple[str, str, datetime, str]],
+    now: datetime,
+) -> str:
+    """The morning screen: one page, six blocks, read in about twenty seconds."""
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    calls_today = [c for c in calls if (_call_when(c) or now) >= midnight]
+    last_call = max((_call_when(c) for c in calls if _call_when(c)), default=None)
+    counts = queue_counts(items)
+    queue_rows = "".join(
+        f'<tr><td data-label="Type"><a href="/admin/queue#{e(kind)}">{e(label)}</a></td>'
+        f'<td data-label="Waiting">{count}</td></tr>'
+        for kind, (label, count) in sorted(counts.items(), key=lambda row: -row[1][1])
+    )
+    queue_block = (
+        "<table><thead><tr><th>Type</th><th>Waiting</th></tr></thead>"
+        f"<tbody>{queue_rows}</tbody></table>"
+        if queue_rows
+        else "<p class='muted'>Nothing waiting.</p>"
+    )
+    from app.api.routes.admin_money import estimate
+
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    today_spend = estimate(
+        [c for c in calls if (_call_when(c) or now) >= midnight], recording_on=True
+    )
+    month_spend = estimate(
+        [c for c in calls if (_call_when(c) or now) >= month_start], recording_on=True
+    )
+    money_block = (
+        "<table><tbody>"
+        f'<tr><td data-label="Today">${_spend(today_spend):.2f}'
+        " <span class='muted'>(estimate from our own call records)</span></td></tr>"
+        f'<tr><td data-label="This month">${_spend(month_spend):.2f}</td></tr>'
+        "</tbody></table>"
+        '<p class="muted">Runway needs the carrier balance, which this page does not read:'
+        ' see <a href="/admin/money">Money</a> for the figures we hold.</p>'
+    )
+    verdict = _verdict(len(tenants), len(calls_today), items, db_state)
+    recent = [row for row in changes if row[2] >= now - timedelta(hours=24)]
+    changes_block = (
+        "".join(
+            f'<li>{e(when.strftime("%d %b %H:%M"))} UTC: <strong>{e(what)}</strong> '
+            f'in {e(shop)} by {e(actor)}</li>'
+            for shop, actor, when, what in recent
+        )
+        or "<li class='muted'>Nothing changed in the last 24 hours.</li>"
+    )
+    body = f"""
+<h1>Today</h1>
+<p class="muted">{e(now.strftime("%A %d %B, %H:%M"))} UTC. Read-only, as of page load.</p>
+<div class="card"><strong>{e(verdict)}</strong></div>
+<h2>Waiting for you</h2>
+{queue_block}
+<h2>Overnight by shop</h2>
+{_today_by_shop(tenants, calls, now)}
+<h2>Money now</h2>
+{money_block}
+<h2>Lights</h2>
+{_lights(db_state, webhook_ok, last_call, now)}
+<p class="muted">Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>.
+Detail behind the lights: <a href="/admin/health">Health</a>.
+The full call log: <a href="/admin/calls">Calls</a>.</p>
+<h2>Changed in the last 24 hours</h2>
+<ul class="list">{changes_block}</ul>
+"""
+    return admin_shell("Today", body, active="today")
+
+
+def render_queue(items: list[QueueItem], *, now: datetime) -> str:
+    """Everything waiting for a person, oldest first, grouped by kind."""
+    if not items:
+        return admin_shell(
+            "Queue",
+            "<h1>Queue</h1><p class='muted'>Nothing is waiting. Rows appear here on their own"
+            " when a call is missing a detail, a text matches no shop, or a shop goes quiet,"
+            " and they clear themselves when the underlying thing is fixed.</p>",
+            active="queue",
+        )
+    blocks = []
+    for kind, (label, count) in queue_counts(items).items():
+        rows = "".join(
+            f'<tr><td data-label="Shop">{e(item.shop)}</td>'
+            f'<td data-label="Waiting">{e(item.age(now))}</td>'
+            f'<td data-label="What happened">{e(item.line)}<br>'
+            f'<a href="{item.href}">Open</a></td></tr>'
+            for item in items
+            if item.kind == kind
+        )
+        blocks.append(
+            f'<h2 id="{e(kind)}">{e(label)} ({count})</h2>'
+            "<table><thead><tr><th>Shop</th><th>Waiting</th><th>What happened</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table>"
+        )
+    body = (
+        "<h1>Queue</h1><p class='muted'>Oldest first. Every row is derived from the data, so it"
+        " clears itself when the thing it names is fixed, and folds away after"
+        f" {QUEUE_DECAY_DAYS} days.</p>" + "".join(blocks)
+    )
+    return admin_shell("Queue", body, active="queue")
+
+
+def render_health(
+    *,
+    tenants: list[Any],
+    calls: list[Any],
+    call_source: str,
+    db_state: str,
+    webhook_ok: bool,
+    deploy_marker: str,
+    now: datetime,
+) -> str:
+    """The detail behind the three lights: what is up, when it last worked, what deployed."""
+    last_call = max((_call_when(c) for c in calls if _call_when(c)), default=None)
+    rows = [
+        ("App", "up (this page rendered)", True),
+        (
+            "Database",
+            {
+                "up": "up",
+                "down": "down, call state is not persisting",
+                "not_configured": "not configured, call state is in memory only",
+            }[db_state],
+            db_state == "up",
+        ),
+        (
+            "Phone webhook",
+            "signing secret configured" if webhook_ok else "no OpenAI webhook secret set",
+            webhook_ok,
+        ),
+        (
+            "Last successful call",
+            last_call.strftime("%d %b %H:%M UTC") if last_call else "never",
+            last_call is not None,
+        ),
+        ("Deploy marker", f"DEPLOY_BUMP={deploy_marker}", deploy_marker != "?"),
+        ("Call data source", call_source, True),
+        ("Shops in service", str(len([t for t in tenants if t.enabled])), True),
+    ]
+    body = (
+        "<h1>Health</h1><p class='muted'>Read-only, as of page load.</p><table><tbody>"
+        + "".join(
+            f'<tr><td data-label="Check">{e(name)}</td><td data-label="State">'
+            f"<span class='pill {'on' if ok else 'off'}'>{e(state)}</span></td></tr>"
+            for name, state, ok in rows
+        )
+        + "</tbody></table>"
+        '<p class="muted">The full call log is at <a href="/admin/calls">Calls</a>.'
+        " Usage per shop is at <a href=\"/admin/money\">Money</a>.</p>"
+    )
+    return admin_shell("Health", body, active="health")
+
+
+def render_consoles(tenants: list[Any], *, admin_url: str, webhook_url: str) -> str:
+    """Every external console, with the ids for each shop ready to copy."""
+    if not tenants:
+        return admin_shell(
+            "Consoles", "<h1>Consoles</h1><p class='muted'>No shops yet.</p>", active="consoles"
+        )
+    blocks = []
+    for tenant in tenants:
+        numbers = ", ".join(tenant.phone_numbers) or "none"
+        profile = tenant.owner_sms.messaging_profile_id or "none"
+        project = tenant.openai_project_id or "none (calls cannot be told apart)"
+        blocks.append(
+            f"<h2>{e(tenant.id)}</h2><table><tbody>"
+            f'<tr><td data-label="Telnyx number"><code>{e(numbers)}</code></td></tr>'
+            f'<tr><td data-label="Telnyx messaging profile">'
+            f"<code>{e(profile)}</code></td></tr>"
+            f'<tr><td data-label="OpenAI project id"><code>{e(project)}</code></td></tr>'
+            f'<tr><td data-label="Webhook URL">'
+            f"<code>{e(webhook_url)}/{e(tenant.id)}</code></td></tr>"
+            f'<tr><td data-label="Admin page">'
+            f"<code>{e(admin_url)}/admin/shops/{e(tenant.id)}</code></td></tr>"
+            "</tbody></table>"
+        )
+    body = (
+        "<h1>Consoles</h1>"
+        "<p class='muted'>Buying a number, attaching the SIP connection, setting the webhook"
+        " and submitting toll-free verification happen in Telnyx, not here. This page holds the"
+        " ids you need for each shop so those steps do not start with hunting.</p>"
+        + "".join(blocks)
+    )
+    return admin_shell("Consoles", body, active="consoles")
+
+
+def render_calls(calls: list[Any], *, source: str, now: datetime, focus: str = "") -> str:
+    """The global call log: the record read most, so it keeps its own page."""
+    rows = []
+    for call in sorted(calls, key=lambda c: _call_when(c) or now, reverse=True)[:200]:
+        when = _call_when(call)
+        intake = getattr(call, "intake", None)
+        name = getattr(intake, "caller_name", "") or "no name"
+        address = getattr(intake, "service_address", "") or "no address"
+        highlighted = ' class="card"' if focus and call.call_id == focus else ""
+        stamp = e(when.strftime("%d %b %H:%M") if when else "?")
+        length = float(getattr(call, "billed_seconds", 0.0) or 0.0)
+        rows.append(
+            f'<tr{highlighted}><td data-label="When">{stamp}</td>'
+            f'<td data-label="Shop">{e(call.tenant_id or "no shop")}</td>'
+            f'<td data-label="Caller">{e(name)}</td>'
+            f'<td data-label="Address">{e(address)}</td>'
+            f'<td data-label="Length">{length:.0f}s</td>'
+            f'<td data-label="Ended">{e(getattr(call, "end_reason", "") or "")}</td></tr>'
+        )
+    body = (
+        f"<h1>Calls</h1><p class='muted'>Newest first, from {e(source)}.</p>"
+        + (
+            "<table><thead><tr><th>When</th><th>Shop</th><th>Caller</th><th>Address</th>"
+            "<th>Length</th><th>Ended</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+            if rows
+            else "<p class='muted'>No calls recorded in the current data source.</p>"
+        )
+    )
+    return admin_shell("Calls", body, active="calls")

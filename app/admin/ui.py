@@ -91,17 +91,23 @@ ul.list { list-style:none; padding:0; margin:0; }
 }
 """
 
+# Five screens, in the order a day uses them. Everything the old eleven-area
+# nav offered is reached from one of these, or from a shop.
 ADMIN_TABS: tuple[tuple[str, str, str], ...] = (
+    ("today", "Today", "/admin"),
+    ("queue", "Queue", "/admin/queue"),
     ("shops", "Shops", "/admin/shops"),
-    ("clients", "Clients", "/admin/clients"),
-    ("numbers", "Numbers", "/admin/numbers"),
-    ("verifications", "Verifications", "/admin/verifications"),
     ("money", "Money", "/admin/money"),
-    ("inbox", "Texts with no shop", "/admin/inbox"),
-    ("memory", "Memory", "/admin/context"),
-    ("log", "Change log", "/admin/changelog"),
-    ("health", "Health and usage", "/admin"),
+    ("health", "Health", "/admin/health"),
 )
+
+# Two utilities sit below the line: the external consoles with the ids to copy,
+# and the audit trail.
+ADMIN_UTILITY_TABS: tuple[tuple[str, str, str], ...] = (
+    ("consoles", "Consoles", "/admin/consoles"),
+    ("log", "Change log", "/admin/changelog"),
+)
+
 
 CLIENT_TABS: tuple[tuple[str, str, str], ...] = (
     ("calls", "Calls", ""),
@@ -143,7 +149,10 @@ def shell(
 
 
 def admin_shell(title: str, body: str, *, active: str = "", subtitle: str = "") -> str:
-    return shell(title, body, active=active, subtitle=subtitle, tabs=ADMIN_TABS)
+    """The admin chrome: the five screens, then the two utilities below them."""
+    page = shell(title, body, active=active, subtitle=subtitle, tabs=ADMIN_TABS)
+    utility = _tabs(ADMIN_UTILITY_TABS, active, None)
+    return page.replace("</nav>", "</nav>" + utility, 1)
 
 
 def client_shell(

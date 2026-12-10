@@ -122,31 +122,73 @@ def test_login_wrong_token_is_generic_403(tmp_path: Path) -> None:
         assert response.status_code == 403
 
 
-def test_admin_lists_numbers_and_clients(tmp_path: Path) -> None:
+def test_today_is_the_landing_page_and_names_the_shops(tmp_path: Path) -> None:
     with _client(_settings(tmp_path)) as client:
         response = client.get("/admin", headers=AUTH_COOKIE)
         assert response.status_code == 200
+        assert "<h1>Today</h1>" in response.text
+        assert "2 shops" in response.text
+        assert "calls since midnight" in response.text
+        # The five-screen nav, and none of the retired eleven-area nav.
+        for href in ("/admin/queue", "/admin/shops", "/admin/money", "/admin/health"):
+            assert f'href="{href}"' in response.text
+        for gone in ("/admin/verifications", "/admin/numbers", "/admin/clients"):
+            assert f'href="{gone}"' not in response.text
+
+
+def test_consoles_holds_the_number_and_the_ids_to_copy(tmp_path: Path) -> None:
+    with _client(_settings(tmp_path)) as client:
+        response = client.get("/admin/consoles", headers=AUTH_COOKIE)
+        assert response.status_code == 200
         assert "+13175587752" in response.text
-        assert "River City Heating &amp; Air" in response.text
-        assert "Placeholder Client" in response.text
-        assert "Postgres" in response.text
+        assert "/webhooks/openai/demo" in response.text
 
 
-def test_admin_lists_jobs_and_calls_from_jsonl(tmp_path: Path) -> None:
+def test_calls_page_lists_the_recorded_calls(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    _write_calls(
-        settings.call_log_path, _call_report(), _call_report(tenant_id="client")
-    )
+    _write_calls(settings.call_log_path, _call_report(), _call_report(tenant_id="client"))
+    with _client(settings) as client:
+        response = client.get("/admin/calls", headers=AUTH_COOKIE)
+        assert response.status_code == 200
+        assert "Jordan" in response.text
+        assert "42s" in response.text
+        assert "no address" in response.text
+
+
+def test_queue_carries_an_unfinished_request(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    request = _pending_request()
+    request = request.model_copy(
+        update={"created_at": datetime.now(UTC)}
+    ) if hasattr(request, "created_at") else request
     settings.work_calendar_path.write_text(
-        _pending_request().model_dump_json() + "\n", encoding="utf-8"
+        request.model_dump_json() + "\n", encoding="utf-8"
     )
     with _client(settings) as client:
-        response = client.get("/admin", headers=AUTH_COOKIE)
+        response = client.get("/admin/queue", headers=AUTH_COOKIE)
         assert response.status_code == 200
+        assert "Request with no decision" in response.text
         assert "AC not cooling" in response.text
-        assert "42s" in response.text
-        # Usage rollup: one row per tenant, 42s billed each.
-        assert response.text.count("42s (0.7 min)") == 2
+
+
+def test_queue_carries_a_call_missing_an_address_from_today(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    call = _call_report()
+    call = call.model_copy(update={"ended_at": datetime.now(UTC)})
+    _write_calls(settings.call_log_path, call)
+    with _client(settings) as client:
+        response = client.get("/admin/queue", headers=AUTH_COOKIE)
+        assert "Call missing a name or address" in response.text
+        today = client.get("/admin", headers=AUTH_COOKIE)
+        assert "needs you" in today.text
+
+
+def test_a_call_older_than_a_week_folds_out_of_the_queue(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _write_calls(settings.call_log_path, _call_report())
+    with _client(settings) as client:
+        response = client.get("/admin/queue", headers=AUTH_COOKIE)
+        assert "Call missing a name or address" not in response.text
 
 
 def test_admin_escapes_caller_supplied_html(tmp_path: Path) -> None:
@@ -156,6 +198,6 @@ def test_admin_escapes_caller_supplied_html(tmp_path: Path) -> None:
         _call_report(intake=CallIntake(caller_name="<script>alert(1)</script>")),
     )
     with _client(settings) as client:
-        response = client.get("/admin", headers=AUTH_COOKIE)
+        response = client.get("/admin/calls", headers=AUTH_COOKIE)
         assert "<script>alert(1)</script>" not in response.text
         assert "&lt;script&gt;" in response.text

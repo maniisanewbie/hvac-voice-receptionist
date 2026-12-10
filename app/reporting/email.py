@@ -254,6 +254,7 @@ async def send_owner_email(
     if route is None or not route.enabled or not route.alerts:
         return DISABLED
     recipients = route.recipients() if hasattr(route, "recipients") else [route.address]
+    recipients = deliverable_recipients(list(recipients), settings)
     if not recipients:
         return DISABLED
     if not getattr(settings, "owner_email_enabled", False):

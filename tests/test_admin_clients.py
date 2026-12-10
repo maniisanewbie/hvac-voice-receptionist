@@ -103,10 +103,21 @@ async def test_the_screen_is_behind_the_admin_token() -> None:
     assert refused.status_code in {401, 403}
 
 
-async def test_the_tab_row_links_every_admin_screen() -> None:
+async def test_the_tab_row_links_the_five_screens_and_two_utilities() -> None:
     page = await get(app_with(Store([])))
-    for href in ("/admin/shops", "/admin/clients", "/admin/inbox", "/admin/context", "/admin"):
+    for href in (
+        "/admin",
+        "/admin/queue",
+        "/admin/shops",
+        "/admin/money",
+        "/admin/health",
+        "/admin/consoles",
+        "/admin/changelog",
+    ):
         assert f'href="{href}"' in page.text, href
+    # The eleven-area nav is retired: these are no longer destinations.
+    for gone in ("/admin/numbers", "/admin/verifications", "/admin/clients"):
+        assert f'href="{gone}"' not in page.text, gone
 
 
 @pytest.mark.parametrize("path", ["/admin/clients", "/admin/clients?tenant_id=shop-a"])

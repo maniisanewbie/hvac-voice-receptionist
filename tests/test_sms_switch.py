@@ -386,3 +386,28 @@ def test_a_tenant_reporting_block_also_drops_a_gateway_address():
     assert isinstance(held, NoCallReporter)
     allowed = reporter_for(tenant, settings(sms_outbound_enabled=True))
     assert not isinstance(allowed, NoCallReporter)
+
+
+async def test_the_owner_alert_email_does_not_text_a_gateway_while_off():
+    """The third path: an owner alert addressed to a gateway is a text."""
+    from app.reporting.email import DISABLED, send_owner_email
+
+    shop = Tenant(
+        id="gateway-owner",
+        business={"name": "Synthetic Shop"},
+        owner_email={"enabled": True, "address": GATEWAY, "alerts": True},
+    )
+    off = settings(
+        sms_outbound_enabled=False,
+        owner_email_enabled=True,
+        owner_email_dry_run=False,
+        smtp_host="smtp.example.com",
+    )
+    assert await send_owner_email(off, shop, "call-1", "Subject", "Body") == DISABLED
+
+    on = settings(
+        sms_outbound_enabled=True,
+        owner_email_enabled=True,
+        owner_email_dry_run=True,
+    )
+    assert await send_owner_email(on, shop, "call-1", "Subject", "Body") != DISABLED
