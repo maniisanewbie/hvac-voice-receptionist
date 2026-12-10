@@ -247,10 +247,15 @@ call.
   the carrier times out, and no report is written, so the call is missing from
   the shop's list. The saved call state for that call id stays in Postgres but
   nothing reads it back. Check the carrier's own call log for the window.
-- **A booking in flight.** The intent is written to Postgres as `unknown` before
-  the calendar call, so a restart in the middle leaves `unknown`, and the shop
-  checks the calendar before retrying. Never re-run a booking on the assumption
-  that it failed.
+- **A booking in flight.** With durable storage configured and working, the
+  intent is written to Postgres as `unknown` before the calendar call, so a
+  restart in the middle leaves `unknown`, and the shop checks the calendar before
+  retrying. Never re-run a booking on the assumption that it failed. Without
+  `CALL_STATE_DATABASE_URL` there is no write-ahead record at all: the booking
+  tool proceeds as if the intent were saved, so a restart between the calendar
+  call and the confirmed write leaves nothing to reconcile and the calendar entry
+  is the only trace. That is why slot booking stays off until durable storage is
+  verified end to end.
 - **Number purchases.** The claim is committed before the carrier call and is
   never freed by a restart, so nothing is ordered twice. The shop page lists
   recent order attempts with their references and statuses; `unconfirmed` means
@@ -270,8 +275,10 @@ call.
 
 One replica is part of this design. With two replicas the in-memory pieces are
 per replica: a portal session or a price quote created on one is missing on the
-other, and a logout only revokes on the replica that served it. Do not scale past
-one replica until sessions and quotes move to durable storage.
+other, a logout only revokes on the replica that served it, and the slot-booking
+lock is per process, so two replicas could book the same slot for two callers.
+Do not scale past one replica until sessions and quotes move to durable storage
+and booking has a cross-replica guard.
 
 ## What is still manual
 
