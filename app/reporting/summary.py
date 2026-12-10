@@ -20,7 +20,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
 
 from app.agent.intake import CallIntake
-from app.reporting.emergency import alert_outcome_text
+from app.reporting.emergency import alert_outcome_text, recorded_alert_status
 
 
 class SummaryFact(BaseModel):
@@ -56,7 +56,7 @@ def stored_facts(intake: CallIntake) -> dict[str, str]:
     )
     facts["shop_answers"] = json.dumps(intake.custom_answers, sort_keys=True, ensure_ascii=False)
     facts["deferred_shop_questions"] = json.dumps(intake.custom_deferred, sort_keys=True)
-    facts["emergency_alert_status"] = intake.emergency_alert_status
+    facts["emergency_alert_status"] = recorded_alert_status(intake)
     facts["transfer_requested"] = str(intake.transfer_requested).lower()
     return facts
 

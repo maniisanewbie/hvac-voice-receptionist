@@ -207,6 +207,7 @@ async def _report_call_locked(
 ) -> None:
     """Dispatch the finished call's report; sink failures are logged, never raised."""
     from app.agent.state import PostgresCallStateStore, state_key
+    from app.reporting.emergency import with_recorded_alert
     from app.reporting.outbox import ReportOutbox, sink_id, sinks
     from app.reporting.summary import generate_summary, render_facts, stored_facts
 
@@ -229,6 +230,10 @@ async def _report_call_locked(
             logger.warning("Final call persistence failed (%s)", type(exc).__name__)
             intake = deps.intake.model_copy(deep=True)
             state_source = "persistence_failed"
+    # The call has ended on a build that records this field, so the one outcome
+    # it can state is that no alert was ever asked for. Historical rows and
+    # hazard calls keep None and read as not recorded.
+    intake = with_recorded_alert(intake)
     summary = render_facts(stored_facts(intake))
     summary_status = "deterministic"
     if state_source == "postgres" and deps.settings.call_summary_enabled:

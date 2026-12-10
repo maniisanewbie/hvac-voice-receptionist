@@ -172,3 +172,12 @@ def test_the_deterministic_summary_speaks_plain_words_not_internal_tokens():
     assert "no recipient or sending credential is configured" in text
     assert "outcome unknown, staff must check" in text
     assert "pending_confirmation" not in text
+
+
+def test_the_summary_does_not_turn_an_unrecorded_alert_into_a_decision():
+    from app.reporting.summary import render_facts
+
+    intake = CallIntake(caller_name="Jordan", urgency="emergency")
+    text = render_facts(stored_facts(intake))
+    assert "no saved owner-alert outcome" in text
+    assert "No owner alert was requested" not in text

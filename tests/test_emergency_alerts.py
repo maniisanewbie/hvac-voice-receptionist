@@ -22,7 +22,10 @@ from app.reporting.emergency import (
     alert_short_text,
     message_body,
     notify_emergency,
+    recorded_alert_status,
+    with_recorded_alert,
 )
+from app.reporting.report import CallReport
 from tests.test_dashboard import _call_report
 from tests.test_reporting import make_deps
 
@@ -377,3 +380,56 @@ def test_a_routine_call_with_no_alert_is_not_in_the_queue():
     call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="routine"))
     items = build_queue([], [call], call.ended_at)
     assert [item for item in items if item.kind == "emergency_alert"] == []
+
+
+def test_an_unrecorded_alert_survives_a_call_state_round_trip():
+    """Save and reload must not turn "never recorded" into "not requested"."""
+    intake = CallIntake(caller_name="Jordan", urgency="emergency")
+    assert intake.emergency_alert_status is None
+    reloaded = CallIntake.model_validate_json(intake.model_dump_json())
+    assert reloaded.emergency_alert_status is None
+    assert recorded_alert_status(reloaded) == "not_recorded"
+
+    explicit = CallIntake(
+        caller_name="Jordan", urgency="routine", emergency_alert_status="not_requested"
+    )
+    again = CallIntake.model_validate_json(explicit.model_dump_json())
+    assert recorded_alert_status(again) == "not_requested"
+
+
+def test_an_unrecorded_alert_survives_a_report_round_trip():
+    """The report outbox stores and reloads the same intake; the two stay apart."""
+    call = _call_report(intake=CallIntake(caller_name="Jordan", urgency="emergency"))
+    stored = CallReport.model_validate_json(call.model_dump_json())
+    assert recorded_alert_status(stored.intake) == "not_recorded"
+    assert "no saved owner-alert outcome" in _render_call(stored)
+
+    explicit = _call_report(
+        intake=CallIntake(
+            caller_name="Jordan", urgency="emergency", emergency_alert_status="not_requested"
+        )
+    )
+    stored = CallReport.model_validate_json(explicit.model_dump_json())
+    assert recorded_alert_status(stored.intake) == "not_requested"
+    assert "No owner alert was requested" in _render_call(stored)
+
+
+def test_a_finished_routine_call_states_that_no_alert_was_requested():
+    routine = CallIntake(caller_name="Jordan", urgency="routine")
+    assert with_recorded_alert(routine).emergency_alert_status == "not_requested"
+
+
+@pytest.mark.parametrize(
+    "intake",
+    [
+        CallIntake(caller_name="Jordan", urgency="emergency"),
+        CallIntake(caller_name="Jordan", urgency="routine", safety_hazard="gas_smell"),
+    ],
+)
+def test_a_hazard_or_emergency_call_never_claims_an_alert_was_not_requested(intake):
+    assert with_recorded_alert(intake).emergency_alert_status is None
+
+
+def test_an_existing_alert_outcome_is_left_alone():
+    held = CallIntake(caller_name="Jordan", urgency="routine", emergency_alert_status="failed")
+    assert with_recorded_alert(held).emergency_alert_status == "failed"

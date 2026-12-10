@@ -296,3 +296,31 @@ def test_the_shop_calls_page_states_an_alert_that_did_not_go_out(
     assert "Owner alert:" in page.text
     assert wording in page.text
     assert "not proof it was delivered" not in page.text
+
+
+def test_a_historical_report_without_the_alert_field_is_not_called_unrequested(tmp_path):
+    """Rows saved before the field existed read as unrecorded, never as a decision."""
+    import json
+
+    app, client, _a, _b = setup(tmp_path)
+    report = _call_report(
+        "shop-a", intake=CallIntake(caller_name="Jordan", urgency="emergency")
+    )
+    payload = json.loads(report.model_dump_json())
+    payload["intake"].pop("emergency_alert_status", None)
+    app.state.settings.call_log_path.write_text(json.dumps(payload) + "\n")
+    login(client)
+    page = client.get("/client/shop-a")
+    assert page.status_code == 200
+    assert "no saved owner-alert outcome" in page.text
+    assert "No owner alert was requested" not in page.text
+
+
+def test_a_routine_call_with_no_alert_shows_no_alert_line(tmp_path):
+    app, client, _a, _b = setup(tmp_path)
+    report = _call_report("shop-a", intake=CallIntake(caller_name="Jordan", urgency="routine"))
+    app.state.settings.call_log_path.write_text(report.model_dump_json() + "\n")
+    login(client)
+    page = client.get("/client/shop-a")
+    assert page.status_code == 200
+    assert "Owner alert" not in page.text

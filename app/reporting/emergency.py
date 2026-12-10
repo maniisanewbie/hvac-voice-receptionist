@@ -104,14 +104,22 @@ def recorded_alert_status(intake: Any) -> str:
     An older saved report has no alert outcome in it at all. That is not the same
     as "no alert was requested", and must not read as if it were.
     """
-    status = getattr(intake, "emergency_alert_status", "") or ""
-    if not status:
-        return "not_recorded"
-    if status == "not_requested" and "emergency_alert_status" not in getattr(
-        intake, "model_fields_set", set()
+    status = getattr(intake, "emergency_alert_status", None) or ""
+    return status or "not_recorded"
+
+
+def with_recorded_alert(intake: Any) -> Any:
+    """Fill in the one alert outcome a finished call can honestly state.
+
+    A call with no emergency never asked for an alert, so the record can say so.
+    A hazard or emergency call with nothing recorded stays unknown: an attempt
+    that failed before writing its outcome must not be reported as unrequested.
+    """
+    if intake.emergency_alert_status is None and not (
+        intake.urgency == "emergency" or intake.safety_hazard
     ):
-        return "not_recorded"
-    return status
+        return intake.model_copy(update={"emergency_alert_status": "not_requested"})
+    return intake
 
 
 def alert_short_text(status: str) -> str:

@@ -68,7 +68,11 @@ class CallIntake(BaseModel):
     custom_deferred: dict[str, Literal["later", "declined"]] = Field(
         default_factory=dict, max_length=30
     )
-    emergency_alert_status: str = "not_requested"
+    # None means this record never carried an alert outcome at all, which is not
+    # the same as an alert that was deliberately not requested. Serialization
+    # keeps the two apart: None survives a save/reload, and an explicit
+    # "not_requested" is only ever written by a build that decided it.
+    emergency_alert_status: str | None = None
     offered_slots: list[AppointmentSlot] = Field(default_factory=list)
     transfer_requested: bool = False
     message_for_staff: str | None = None
@@ -109,7 +113,9 @@ class CallIntake(BaseModel):
         for key, status in self.custom_deferred.items():
             if key not in self.custom_answers:
                 lines.append(f"- shop question {key}: {status}; do not ask again")
-        lines.append(f"- emergency owner alert: {self.emergency_alert_status}")
+        lines.append(
+            f"- emergency owner alert: {self.emergency_alert_status or 'not recorded'}"
+        )
         next_fields = ", ".join(self.next_fields()) or "none; offer staff follow-up"
         lines.append(f"- next eligible fields to ask: {next_fields}")
         missing = ", ".join(self.missing_for_booking()) or "none"
