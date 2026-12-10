@@ -338,6 +338,7 @@ async def _readonly_sections(request: Request, tenant: Tenant) -> str:
     ) or '<tr><td class="muted">No requests recorded.</td></tr>'
 
     calls = ""
+    source = "unavailable"
     try:
         from app.api.routes.admin import _load_calls
 
@@ -349,7 +350,7 @@ async def _readonly_sections(request: Request, tenant: Tenant) -> str:
             f"<td data-label=\"Issue\">{_e(report.intake.issue_summary or '')}</td>"
             f"<td data-label=\"Length\">{_e(report_length(report))}</td></tr>"
             for report in mine
-        ) or f'<tr><td class="muted">No calls recorded in {_e(source)} yet.</td></tr>'
+        ) or '<tr><td class="muted">No saved calls in this view.</td></tr>'
     except Exception as exc:
         logger.warning("Shop calls unavailable for %s (%s)", tenant.id, type(exc).__name__)
         calls = '<tr><td class="muted">The call log did not answer just now.</td></tr>'
@@ -372,6 +373,7 @@ assistant, never by editing them on this page.</p></div>
 <table><thead><tr><th>Ref</th><th>Details</th><th>Status</th><th>Urgency</th></tr></thead>
 <tbody>{jobs}</tbody></table></div>
 <div class="card"><h2>Recent calls</h2>
+<p class="muted">Report source: {_e(source)}.</p>
 <table><thead><tr><th>When</th><th>Caller</th><th>Issue</th><th>Length</th></tr></thead>
 <tbody>{calls}</tbody></table>
 <p class="muted">Every call: <a href="/admin/calls">the call log</a>. Contact-memory edits

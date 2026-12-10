@@ -102,6 +102,8 @@ async def tenant_trial_usage_seconds(
         raise TrialUsageUnavailable("The durable trial report read did not complete.") from exc
     total = 0.0
     for call in reports:
+        if call.tenant_id != tenant_id:
+            raise TrialUsageUnavailable("A saved report has inconsistent shop attribution.")
         duration = call.billed_seconds
         if duration is None or not math.isfinite(duration) or duration < 0:
             raise TrialUsageUnavailable(f"At least one saved {call.channel} duration is unknown.")

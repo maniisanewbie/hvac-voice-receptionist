@@ -118,12 +118,15 @@ class ReportOutbox(PostgresCallStateStore):
     async def reports_in_period(
         self, start: datetime, end: datetime, *, tenant_id: str | None, limit: int
     ) -> list[dict]:
-        sql = "SELECT payload FROM call_reports WHERE (payload->>'ended_at')::timestamptz >= %s "
-        sql += "AND (payload->>'ended_at')::timestamptz < %s "
+        # Missing timestamps might belong to the requested period. Include those rows
+        # so a completeness-sensitive caller cannot mistake them for absent reports.
+        date = "(payload->>'ended_at')::timestamptz"
+        sql = ("SELECT payload FROM call_reports WHERE "
+               f"({date} IS NULL OR ({date} >= %s AND {date} < %s)) ")
         params: tuple[Any, ...] = (start, end)
         if tenant_id is not None:
-            sql += "AND tenant=%s AND payload->>'tenant_id'=%s "
-            params += (tenant_id, tenant_id)
+            sql += "AND tenant=%s "
+            params += (tenant_id,)
         async with await self._connection() as conn:
             cursor = await conn.execute(sql + "LIMIT %s", (*params, limit))
             return [row[0] for row in await cursor.fetchall()]

@@ -27,6 +27,7 @@ from urllib.parse import parse_qsl
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import ValidationError
 
 from app.admin.screens import (
     build_queue,
@@ -82,9 +83,14 @@ async def _load_calls(settings: Settings) -> tuple[list[CallReport], str]:
                 stored = await ReportOutbox(
                     settings.call_state_database_url.get_secret_value()
                 ).recent_reports(MAX_CALLS_SHOWN)
-            return [CallReport.model_validate(item) for item in stored], "postgres"
         except Exception as exc:
             logger.warning("Admin report store unavailable (%s)", type(exc).__name__)
+        else:
+            calls, skipped = _decode_report_rows(stored)
+            source = "postgres"
+            if skipped:
+                source += f"; skipped {skipped} unreadable recent report(s)"
+            return calls, source
     database_failed = settings.call_state_database_url is not None
     prefix = "Database report read failed; " if database_failed else ""
     path = settings.call_log_path
@@ -99,6 +105,17 @@ async def _load_calls(settings: Settings) -> tuple[list[CallReport], str]:
     if skipped:
         local += "; some entries could not be read"
     return calls, prefix + local
+
+
+def _decode_report_rows(rows: list[Any]) -> tuple[list[CallReport], int]:
+    calls = []
+    skipped = 0
+    for row in rows:
+        try:
+            calls.append(CallReport.model_validate(row))
+        except ValidationError:
+            skipped += 1
+    return calls, skipped
 
 
 _PERIOD_LIMIT = 1000
@@ -118,7 +135,12 @@ async def _load_period_calls(
                 ).reports_in_period(start, end, tenant_id=tenant_id, limit=_PERIOD_LIMIT + 1)
                 if len(stored) > _PERIOD_LIMIT:
                     return None, "the period exceeds the safe reporting limit"
-                calls = [CallReport.model_validate(item) for item in stored]
+                calls, skipped = _decode_report_rows(stored)
+                wrong_tenant = tenant_id is not None and any(
+                    c.tenant_id != tenant_id for c in calls
+                )
+                if skipped or wrong_tenant:
+                    return None, "at least one relevant database report could not be read"
                 return calls, "saved database reports"
             path = settings.call_log_path
             if path is None or not path.is_file():
@@ -414,6 +436,7 @@ async def admin_today(request: Request) -> HTMLResponse:
             inbox_off=panel.inbox_off,
             period_calls=period_calls,
             period_source=period_source,
+            recent_source=panel.call_source,
             recording_on=settings.recording_enabled,
         ),
         headers={"Cache-Control": "no-store"},

@@ -24,6 +24,7 @@ async def test_period_filters_tenant_and_half_open_dates_before_limit():
             (tenant, "old", "2050-01-31T23:59:59Z"),
             (other, "newer", "2050-02-28T00:00:00Z"),
             (other, "phone", "2050-02-27T00:00:00Z"),
+            (other, "legacy-no-date", None),
         ):
             await conn.execute(
                 "INSERT INTO call_reports (tenant, call_id, payload) VALUES (%s, %s, %s)",
@@ -39,6 +40,8 @@ async def test_period_filters_tenant_and_half_open_dates_before_limit():
             )
         rows = await db.reports_in_period(start, end, tenant_id=tenant, limit=1)
         assert [row["call_id"] for row in rows] == ["start"]
+        other_rows = await db.reports_in_period(start, end, tenant_id=other, limit=10)
+        assert {r["call_id"] for r in other_rows} == {"newer", "phone", "legacy-no-date"}
         assert await db.latest_phone_reports([tenant, other, big, "empty"]) == {
             tenant: start, other: datetime(2050, 2, 27, tzinfo=UTC), "empty": None,
         }

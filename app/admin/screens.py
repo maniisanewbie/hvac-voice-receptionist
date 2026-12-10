@@ -367,6 +367,7 @@ def render_today(
     inbox_off: bool = False,
     period_calls: list[Any] | None = None,
     period_source: str = "source unavailable",
+    recent_source: str = "",
     recording_on: bool = False,
 ) -> str:
     """The morning screen: one page, six blocks, read in about twenty seconds."""
@@ -455,6 +456,7 @@ def render_today(
 <p class="muted">Call flags use the recent report list. Shop freshness uses the retained set
 only if there are at most 12 shops and at most 50 reports for that shop. Otherwise it uses the
 recent list.</p>
+{f'<p class="muted">Recent report source: {e(recent_source)}.</p>' if recent_source else ""}
 {queue_block}
 <h2>Since midnight, by shop</h2>
 {shop_block}

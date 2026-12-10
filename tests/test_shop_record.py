@@ -172,7 +172,7 @@ async def test_the_shop_page_still_works_with_no_clients_and_no_calls(tmp_path) 
     body = (await page(build(tmp_path, Store()))).text
     assert "Nobody has texted this shop yet" in body
     assert "No requests recorded" in body
-    assert "No calls recorded" in body
+    assert "No saved calls in this view" in body
 
 
 async def test_one_shop_cannot_see_another_shops_clients(tmp_path) -> None:

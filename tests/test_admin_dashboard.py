@@ -483,3 +483,35 @@ def test_today_has_pilot_gate_and_excess_trials_collapse_to_one_notice(tmp_path)
     assert "not enforced across phone and browser" in today.text
     assert today.text.count("Too many active trials") == 1
     assert queue.text.count("Too many active trials") == 1
+
+
+def test_recent_keeps_valid_rows_but_period_totals_reject_mixed_reports(tmp_path, monkeypatch):
+    from pydantic import SecretStr
+
+    from app.reporting.outbox import ReportOutbox
+
+    good = _call_report().model_copy(update={"ended_at": datetime.now(UTC)})
+    legacy = {"tenant_id": "demo", "call_id": "legacy", "ended_at": None}
+
+    async def mixed(*args, **kwargs):
+        return [good.model_dump(mode="json"), legacy]
+
+    async def latest(*args, **kwargs):
+        return {}
+
+    monkeypatch.setattr(ReportOutbox, "recent_reports", mixed)
+    monkeypatch.setattr(ReportOutbox, "reports_in_period", mixed)
+    monkeypatch.setattr(ReportOutbox, "latest_phone_reports", latest)
+    with _client(_settings(tmp_path)) as client:
+        app.state.settings.call_state_database_url = SecretStr("offline-stub")
+        calls = client.get("/admin/calls", headers=AUTH_COOKIE)
+        queue = client.get("/admin/queue", headers=AUTH_COOKIE)
+        today = client.get("/admin", headers=AUTH_COOKIE)
+        money = client.get("/admin/money?tenant_id=demo", headers=AUTH_COOKIE)
+    assert calls.status_code == queue.status_code == today.status_code == money.status_code == 200
+    assert "Jordan" in calls.text
+    for response in (calls, queue, today):
+        assert "skipped 1 unreadable recent report" in response.text
+    assert "at least one relevant database report could not be read" in today.text
+    assert "at least one relevant database report could not be read" in money.text
+    assert 'data-label="Saved call reports"' not in money.text
