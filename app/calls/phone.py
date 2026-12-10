@@ -311,22 +311,34 @@ class PhoneCallService:
 
         resolved = tenant
         route = "path" if tenant is not None else "called_number"
+        called = called_number(call.sip_headers) or ""
         if resolved is None:
-            resolved = await self._tenants.get_by_phone_number(
-                called_number(call.sip_headers) or ""
-            )
+            resolved = await self._tenants.get_by_phone_number(called)
+        shops: list[Tenant] = []
         if resolved is None:
-            resolved = await self._tenants.get_default()
-            route = "default"
+            shops = list(await self._tenants.list_tenants())
+            if len(shops) == 1:
+                # One line: the only shop answers, which is what it expects.
+                resolved = shops[0]
+                route = "only_shop"
+            elif not called:
+                # The headers carry no dialled number (Telnyx sends the OpenAI
+                # project id in To when it translates the number), so nothing
+                # says the caller reached another shop. The default answers, as
+                # it always has, and the log records that it did.
+                resolved = await self._tenants.get_default()
+                route = "default_no_called_number"
 
         if self._closing:
             self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
             return True
         if resolved is None:
             logger.warning(
-                "No tenant for call %s; SIP header names: %s",
+                "No shop owns called number %r (%d shops configured); refusing call %s "
+                "instead of answering as another shop",
+                called or None,
+                len(shops),
                 call.session_id,
-                sorted({h.name for h in call.sip_headers}),
             )
             self._track(self._reject(None, call.session_id, SIP_NOT_FOUND))
             return True
