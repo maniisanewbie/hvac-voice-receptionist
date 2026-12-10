@@ -300,3 +300,89 @@ async def test_chat_reply_reaches_the_carrier_with_the_switch_on():
     )
     assert result == ("accepted", "provider-message-id")
     assert len(recorder.posts) == 1
+
+
+# ------------------------------------------- the path that texts a customer
+
+
+async def test_the_whole_customer_text_path_stops_at_the_switch(monkeypatch):
+    """The real agent, the real change_status, with every HTTP client booby-trapped."""
+    from tests.test_customer_texts import DAYTIME, intake, make_agent, request_for, shop
+
+    no_http(monkeypatch)
+    store, agent, _ = make_agent(sms_outbound_enabled=False)
+    tenant = shop()
+    await intake(agent, tenant)
+    request = await request_for(store, tenant)
+
+    _updated, outcome, _contact = await agent.change_status(
+        tenant, "confirmed", request.ref, DAYTIME
+    )
+
+    assert outcome == "sms_off"
+    events = await store.timeline(tenant.id, "13179349201")
+    outbound = [
+        event for event in events if event.payload.get("direction") == "outbound"
+    ]
+    assert outbound == []
+
+
+def test_no_module_reaches_the_carrier_without_asking_the_switch():
+    """A new direct post to the message endpoint would fail this."""
+    carrier = "api.telnyx.com/v2/messages"
+    unguarded = sorted(
+        str(path.relative_to(ROOT))
+        for path in (ROOT / "app").rglob("*.py")
+        if carrier in path.read_text() and "sms_sending_allowed" not in path.read_text()
+    )
+    assert unguarded == []
+
+
+# ------------------------------------- the email-to-SMS gateway is texting too
+
+
+GATEWAY = "3175550100@txt.att.net"
+
+
+def test_a_gateway_recipient_is_held_while_texting_is_off(caplog):
+    from app.reporting.email import email_reporter_from_settings
+
+    off = settings(sms_outbound_enabled=False, report_email_to=GATEWAY)
+    with caplog.at_level("WARNING"):
+        assert email_reporter_from_settings(off) is None
+    assert any("carrier gateway" in record.message for record in caplog.records)
+
+
+def test_the_same_gateway_recipient_is_used_once_texting_is_on():
+    from app.reporting.email import email_reporter_from_settings
+
+    on = settings(sms_outbound_enabled=True, report_email_to=GATEWAY)
+    reporter = email_reporter_from_settings(on)
+    assert reporter is not None
+    assert reporter._to == [GATEWAY]
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_an_ordinary_address_is_never_touched(switch):
+    from app.reporting.email import email_reporter_from_settings
+
+    address = "owner@rivercityheating.example"
+    reporter = email_reporter_from_settings(
+        settings(sms_outbound_enabled=switch, report_email_to=address)
+    )
+    assert reporter is not None
+    assert reporter._to == [address]
+
+
+def test_a_tenant_reporting_block_also_drops_a_gateway_address():
+    from app.reporting.report import NoCallReporter, reporter_for
+
+    tenant = Tenant(
+        id="gateway-shop",
+        business={"name": "Synthetic Shop"},
+        reporting={"type": "email", "to": [GATEWAY]},
+    )
+    held = reporter_for(tenant, settings(sms_outbound_enabled=False))
+    assert isinstance(held, NoCallReporter)
+    allowed = reporter_for(tenant, settings(sms_outbound_enabled=True))
+    assert not isinstance(allowed, NoCallReporter)

@@ -45,6 +45,32 @@ def parse_switch(value: Any) -> bool:
     return False
 
 
+# Addresses that turn an email into a text on someone's phone. Sending a call
+# report to one of these is texting, so the same switch has to govern it.
+CARRIER_GATEWAY_DOMAINS = frozenset(
+    {
+        "txt.att.net",
+        "mms.att.net",
+        "vtext.com",
+        "vzwpix.com",
+        "tmomail.net",
+        "messaging.sprintpcs.com",
+        "pm.sprint.com",
+        "mymetropcs.com",
+        "email.uscc.net",
+        "msg.fi.google.com",
+    }
+)
+
+
+def is_carrier_gateway(address: str) -> bool:
+    """True when this email address is a carrier's email-to-SMS gateway."""
+    if "@" not in address:
+        return False
+    domain = address.rsplit("@", 1)[1].strip().lower()
+    return domain in CARRIER_GATEWAY_DOMAINS
+
+
 def sms_sending_allowed(settings: Any) -> bool:
     """True only when the deployment has clearly switched texting on.
 

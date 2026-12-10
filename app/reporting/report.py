@@ -157,7 +157,11 @@ def _reporter_from_config(config: ReportingConfig, settings: Settings) -> CallRe
     if config.type == "jsonl":
         return JsonlCallReporter(config.path)
     if config.type == "email":
-        from app.reporting.email import EmailCallReporter
+        from app.reporting.email import EmailCallReporter, deliverable_recipients
+
+        to = deliverable_recipients(list(config.to), settings)
+        if not to:
+            return NoCallReporter()
 
         password = (
             settings.smtp_password.get_secret_value()
@@ -171,7 +175,7 @@ def _reporter_from_config(config: ReportingConfig, settings: Settings) -> CallRe
                 "SMTP_USERNAME and SMTP_PASSWORD"
             )
         return EmailCallReporter(
-            to=list(config.to),
+            to=to,
             username=settings.smtp_username or "",
             password=password,
             sender=settings.report_email_from,

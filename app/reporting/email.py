@@ -142,6 +142,25 @@ def split_recipients(raw: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def deliverable_recipients(to: list[str], settings: Any) -> list[str]:
+    """Drop carrier email-to-SMS gateway addresses while texting is switched off.
+
+    An email to 3175550100@txt.att.net lands on a phone as a text, so it has to
+    obey the same switch as every other text. Ordinary addresses are untouched.
+    """
+    from app.core.sms_switch import is_carrier_gateway, sms_sending_allowed
+
+    if sms_sending_allowed(settings):
+        return to
+    kept = [address for address in to if not is_carrier_gateway(address)]
+    if len(kept) != len(to):
+        logger.warning(
+            "Held %d carrier gateway recipient(s): texting is switched off",
+            len(to) - len(kept),
+        )
+    return kept
+
+
 def email_reporter_from_settings(settings: Any) -> EmailCallReporter | None:
     """Platform-level email reporter from env settings; None when unconfigured.
 
@@ -151,7 +170,7 @@ def email_reporter_from_settings(settings: Any) -> EmailCallReporter | None:
     """
     if settings.report_email_to is None:
         return None
-    to = split_recipients(settings.report_email_to)
+    to = deliverable_recipients(split_recipients(settings.report_email_to), settings)
     if not to:
         return None
     username = settings.smtp_username or ""

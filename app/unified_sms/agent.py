@@ -27,7 +27,6 @@ from app.unified_sms.models import Contact, StaffRequest, utc_now
 from app.unified_sms.store import ContactMemoryStore
 
 logger = logging.getLogger(__name__)
-SMS_URL = "https://api.telnyx.com/v2/messages"
 
 STOP_WORDS = frozenset(
     {
