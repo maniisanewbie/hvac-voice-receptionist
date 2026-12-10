@@ -17,6 +17,7 @@ Two rules are enforced here rather than left to the model:
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -30,6 +31,8 @@ from app.tenants.models import Tenant
 from app.unified_sms.customer_texts import day_text, window_text
 from app.unified_sms.models import Contact, MemoryEvent, StaffRequest
 from app.unified_sms.store import ContactMemoryStore
+
+logger = logging.getLogger(__name__)
 
 MAX_CONTEXT_CHARS = 3500
 MAX_ANSWER_CHARS = 306
@@ -446,7 +449,11 @@ async def answer(
     if model is not None:
         try:
             reply = (await model.answer(question, context.rendered)).strip()
-        except Exception:
+        except Exception as exc:
+            # Falls back to the recorded facts below. Logged so a model that is
+            # failing every question is visible instead of looking like terse
+            # answers.
+            logger.warning("Owner answer model failed (%s)", type(exc).__name__)
             reply = ""
         if reply and not _CONTACT_CLAIM.search(reply):
             return sms_text(reply, MAX_ANSWER_CHARS)

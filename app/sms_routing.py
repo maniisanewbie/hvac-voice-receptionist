@@ -8,10 +8,13 @@ ambiguous, no match is unassigned.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from app.tenants.models import Tenant
+
+logger = logging.getLogger(__name__)
 
 SHOP = "shop"
 AMBIGUOUS = "ambiguous"
@@ -54,7 +57,12 @@ async def resolve_shared_text(
             continue
         try:
             contact = await store.contact(tenant.id, phone)
-        except Exception:
+        except Exception as exc:
+            # A failed lookup can send the text to the wrong place or to no shop
+            # at all, so it is logged rather than read as "not a customer".
+            logger.warning(
+                "Contact lookup failed for tenant %s (%s)", tenant.id, type(exc).__name__
+            )
             contact = None
         if contact is not None:
             matched.append(tenant)

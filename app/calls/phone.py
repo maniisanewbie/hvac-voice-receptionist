@@ -413,7 +413,14 @@ class PhoneCallService:
 
             try:
                 resolved = await apply_owner_tone(resolved, self._settings)
-            except Exception:
+            except Exception as exc:
+                # The call is refused, so the operator has to be able to see why
+                # rather than reading a bare 503 in the SIP trace.
+                logger.error(
+                    "Owner tone load failed for tenant %s (%s); call refused",
+                    resolved.id,
+                    type(exc).__name__,
+                )
                 self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
                 return True
         if not resolved.coverage.covers(resolved.business.timezone):
@@ -1105,8 +1112,14 @@ class PhoneCallService:
     ) -> None:
         control = running.control
         if control is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await control.aclose()
+            except Exception as exc:
+                logger.warning(
+                    "Closing call control failed for %s (%s)",
+                    running.session_id,
+                    type(exc).__name__,
+                )
             if (
                 not running.remote_ended
                 # _fallback already transferred or hung up on these two paths.
@@ -1121,8 +1134,14 @@ class PhoneCallService:
             except Exception:
                 logger.exception("Failed to close sideband session")
         if deps is not None:
-            log_call_summary(deps)
-            await report_call(deps, end_reason=end_reason, billed_seconds=billed_seconds)
+            # Reporting must never stop a call from finishing cleanly, and a
+            # reporting crash must not be silent: report_call is documented not
+            # to raise, so anything here is a real fault worth an exception log.
+            try:
+                log_call_summary(deps)
+                await report_call(deps, end_reason=end_reason, billed_seconds=billed_seconds)
+            except Exception:
+                logger.exception("Call reporting failed for %s", running.session_id)
         logger.info(
             "Phone call ended: tenant=%s session=%s reason=%s billed=%.1fs transfer=%s",
             running.tenant.id,
