@@ -99,27 +99,23 @@ async def recording_link(request: Request, code: str) -> Response:
                 "in a minute.",
                 404,
             )
-        # The billed duration picks the right recording when one number made two
-        # calls in the window. Without it, candidates[0] could be another
-        # caller's audio, saved permanently.
-        expected = None
-        if link.ended_at is not None and link.started_at is not None:
-            expected = max(0.0, (link.ended_at - link.started_at).total_seconds())
+        # The stored window is a search filter padded around the call, never a
+        # duration and never an identity. One match attaches; two attach nothing.
         recording_id = await find_recording(
             key,
             from_number=link.from_number,
             to_number=link.to_number,
             started_at=link.started_at,
             ended_at=link.ended_at or link.started_at,
-            expected_seconds=expected,
         )
         if recording_id is not None:
             await index.set_recording_id(link.tenant_id, link.call_id, recording_id)
     if recording_id is None:
         return _page(
             "No recording for this call",
-            "Telnyx has no recording for this call yet. If it just ended, try again in a "
-            "minute.",
+            "No single recording is matched to this call yet. If it just ended, try again "
+            "in a minute. If the caller dialled more than once, ask the shop: this page "
+            "will not guess which audio belongs to this call.",
             404,
         )
     url = await download_url(key, recording_id)

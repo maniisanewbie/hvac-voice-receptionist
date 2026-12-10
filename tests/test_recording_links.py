@@ -58,6 +58,27 @@ async def test_find_recording_filters_by_both_numbers_and_the_window():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen["url"] = str(request.url)
+        return httpx.Response(200, json={"data": [{"id": "the-call", "duration_millis": 181000}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        found = await find_recording(
+            KEY,
+            from_number="+15555550123",
+            to_number="+13175587752",
+            started_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 12, 10, 9, 5, tzinfo=UTC),
+            client=client,
+        )
+    assert found == "the-call"
+    assert "filter%5Bfrom%5D=%2B15555550123" in seen["url"]
+    assert "filter%5Bto%5D=%2B13175587752" in seen["url"]
+    assert "filter%5Bcreated_at%5D%5Bgte%5D" in seen["url"]
+
+
+async def test_two_calls_from_one_number_attach_nothing():
+    """The closest duration is a guess, and a wrong guess saves the wrong audio."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={
@@ -75,13 +96,9 @@ async def test_find_recording_filters_by_both_numbers_and_the_window():
             to_number="+13175587752",
             started_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
             ended_at=datetime(2026, 12, 10, 9, 5, tzinfo=UTC),
-            expected_seconds=180.0,
             client=client,
         )
-    assert found == "the-call"
-    assert "filter%5Bfrom%5D=%2B15555550123" in seen["url"]
-    assert "filter%5Bto%5D=%2B13175587752" in seen["url"]
-    assert "filter%5Bcreated_at%5D%5Bgte%5D" in seen["url"]
+    assert found is None
 
 
 async def test_find_recording_returns_none_when_telnyx_has_nothing():
@@ -451,8 +468,8 @@ async def test_the_retention_pass_does_nothing_without_a_telnyx_key():
     assert await _recording_retention_pass(index, settings(telnyx_api_key=None)) == []
 
 
-async def test_the_lookup_is_told_how_long_the_call_was(monkeypatch):
-    """Two calls from one number in the window: duration picks the right audio."""
+async def test_the_route_never_offers_a_padded_window_as_a_duration(monkeypatch):
+    """The stored window is padded around the call, so it cannot be a duration."""
     from app.api.routes import recording as route
     from app.telephony import recordings_api
 
@@ -473,7 +490,32 @@ async def test_the_lookup_is_told_how_long_the_call_was(monkeypatch):
     )
     app = build(index)
     await get(app, f"/r/{link.code}")
-    assert seen.get("expected_seconds") == 240.0
+    assert "expected_seconds" not in seen
+    assert seen.get("from_number") == "+13175550142"
+
+
+async def test_an_ambiguous_lookup_plays_nothing_and_saves_no_id(monkeypatch):
+    """Two recordings in the window: no playback, and nothing persisted."""
+    from app.api.routes import recording as route
+    from app.telephony import recordings_api
+
+    async def fake_find(key, **kwargs):
+        return None
+
+    monkeypatch.setattr(recordings_api, "find_recording", fake_find)
+    monkeypatch.setattr(route, "find_recording", fake_find)
+    index = recordings.InMemoryRecordingIndex()
+    recordings.set_index(index)
+    link = await index.ensure_link(
+        "shop-a", "call-1", from_number="+13175550142", to_number="+13175550001",
+        started_at=datetime(2026, 12, 10, 13, 0, tzinfo=UTC),
+        ended_at=datetime(2026, 12, 10, 13, 4, tzinfo=UTC),
+    )
+    app = build(index)
+    response = await get(app, f"/r/{link.code}")
+    assert response.status_code == 404
+    assert "will not guess" in response.text
+    assert (await index.by_code(link.code)).recording_id is None
 
 
 

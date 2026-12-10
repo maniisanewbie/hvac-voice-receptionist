@@ -60,6 +60,19 @@ configuration serving the shop:
   deletion attempts. Confirm removal at the carrier, not only that the link
   stopped working.
 
+Recording-to-call identity is unproven as well. A recording is found afterwards
+by the two numbers and a padded time window, and that window is a search filter,
+not a duration and not an identity. The lookup now attaches a recording only when
+exactly one matches and plays nothing when a caller dialled twice inside the
+window, because choosing the closest duration is a guess that would save another
+caller's audio against this call. Telnyx documents an exact `filter[sip_call_id]`
+on the recordings list endpoint
+(https://developers.telnyx.com/api-reference/call-recordings/list-all-call-recordings),
+but the SIP Call-ID OpenAI forwards has not been verified to be the value Telnyx
+stores, and the app does not keep it on the call. Until that identifier is
+verified end to end on a real call, treat every recording link as unproven and
+keep playback off.
+
 The current cleanup is not proof of either condition: it can only select rows
 with a known carrier recording ID, which may be filled only after someone opens
 a link, and uses link expiry rather than capture time. Do not promise that

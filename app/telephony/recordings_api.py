@@ -4,6 +4,21 @@ Real calls run Telnyx to OpenAI over SIP, so there is no Call Control leg to
 start a recording on. Recording is enabled on the number itself and the audio
 is found afterwards through the Recordings API by the two numbers and the time
 window, then played through a link minted at the moment someone taps it.
+
+Identity is the open problem. The numbers and the window are a search filter,
+not proof: the same caller can dial twice inside one window, and this call has
+no Telnyx identifier we have verified end to end. So a lookup that returns more
+than one recording attaches nothing. Duration is never used to choose between
+candidates: the closest length is a guess, and a wrong guess is another caller's
+audio saved permanently against this call.
+
+Telnyx documents an exact filter, `filter[sip_call_id]`, on
+https://developers.telnyx.com/api-reference/call-recordings/list-all-call-recordings
+(fields also include call_session_id, call_leg_id and call_control_id). It is
+not used yet: the SIP Call-ID OpenAI forwards in `live.transport.incoming` has
+not been verified to be the same value Telnyx records, and the app does not
+store it on the call. Until that is verified against a real call, playback
+stays off rather than guessing.
 """
 
 from __future__ import annotations
@@ -50,13 +65,13 @@ async def find_recording(
     to_number: str,
     started_at: datetime,
     ended_at: datetime,
-    expected_seconds: float | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> str | None:
     """Return the recording id for one call, or None.
 
-    Filters by both numbers and the call window, then prefers the recording
-    whose duration is closest to what the call billed. Never raises.
+    Filters by both numbers and the call window and attaches a recording only
+    when exactly one comes back. Two candidates mean the identity is unproven,
+    so nothing is returned. Never raises.
     """
     params = {
         "filter[from]": from_number,
@@ -83,18 +98,16 @@ async def find_recording(
             for item in data
             if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
         ]
-        if not candidates:
-            return None
-        if expected_seconds and len(candidates) > 1:
-
-            def distance(item: dict) -> float:
-                millis = item.get("duration_millis")
-                if not isinstance(millis, (int, float)):
-                    return float("inf")
-                return abs(millis / 1000.0 - expected_seconds)
-
-            candidates.sort(key=distance)
-        return candidates[0]["id"]
+        if len(candidates) == 1:
+            return candidates[0]["id"]
+        if candidates:
+            # Two calls from one number inside the window. Picking by closest
+            # duration would attach audio on a guess.
+            logger.warning(
+                "Recording lookup ambiguous: %s candidates in the window; nothing attached",
+                len(candidates),
+            )
+        return None
     except Exception as exc:
         logger.warning("Recording lookup error: %s", type(exc).__name__)
         return None
