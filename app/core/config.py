@@ -146,6 +146,17 @@ class Settings(BaseSettings):
     business_owner_sms: OwnerSmsRoute = Field(default_factory=OwnerSmsRoute)
     owner_sms_enabled: bool = False
     owner_sms_dry_run: bool = True
+    # Owner alerts can also go by email. Off until a shop is given an address, and
+    # dry run by default so a test run never mails a real person.
+    owner_email_enabled: bool = False
+    owner_email_dry_run: bool = True
+    owner_email_sink_path: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_starttls: bool = True
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_from: str | None = None
     owner_sms_api_key: SecretStr | None = None
     owner_sms_public_key: str | None = None
     owner_sms_llm_enabled: bool = False

@@ -67,6 +67,11 @@
         "daily_outbound_parts": 40,
         "daily_model_requests": 10
       },
+      "owner_email": {
+        "enabled": true,
+        "address": "itsmemanikandan25@gmail.com",
+        "alerts": true
+      },
       "dashboard_password_hash": null
     },
     {

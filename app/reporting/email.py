@@ -13,10 +13,13 @@ configuring a recipient alone never sends traffic.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import smtplib
 import ssl
+from datetime import UTC, datetime
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Any
 
 from app.reporting.report import CallReport
@@ -170,3 +173,99 @@ def email_reporter_from_settings(settings: Any) -> EmailCallReporter | None:
         port=settings.smtp_port,
         dry_run=dry_run,
     )
+
+# -- owner alerts by email ------------------------------------------------
+# The alert channel beside the text message: same facts, one shop address,
+# dry run by default, and the attempt logged so the admin sees the result.
+
+ACCEPTED = "accepted"
+DRY_RUN = "dry_run"
+DISABLED = "disabled"
+FAILED = "failed"
+
+
+def alert_email(report: CallReport, link: str | None) -> tuple[str, str]:
+    """Subject and plain-text body: the same facts the alert text carries."""
+    intake = report.intake
+    flag = {"emergency": "EMERGENCY", "urgent": "URGENT"}.get(intake.urgency or "", "")
+    if not flag and report.caller_is_new:
+        flag = "New caller"
+    subject_bits = [part for part in (flag, report.business_name) if part]
+    subject = " - ".join(subject_bits) + ": " + (intake.issue_summary or "a call")
+    lines = [
+        f"{flag + ': ' if flag else ''}{report.business_name} needs a person.",
+        "",
+        f"Customer: {intake.caller_name or 'name not given'}",
+        f"Callback: {intake.callback_phone or report.caller_number or 'not given'}",
+        f"Address: {intake.service_address or 'not given'}",
+        f"Issue: {intake.issue_summary or 'not given'}",
+    ]
+    if intake.urgency:
+        lines.append(f"Urgency: {intake.urgency}")
+    if intake.safety_hazard:
+        lines.append(f"Safety: {intake.safety_hazard}")
+    if intake.message_for_staff:
+        lines.append(f"Message for the shop: {intake.message_for_staff}")
+    if report.summary:
+        lines += ["", report.summary]
+    if link:
+        lines += ["", f"Recording of the call: {link}", "This link works for one day."]
+    lines += ["", f"Call ended {report.ended_at.strftime('%a %d %b, %I:%M %p UTC')}."]
+    return subject, "\n".join(lines)
+
+
+def _sink_write(path: str, row: dict) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+async def send_owner_email(
+    settings, tenant, key: str, subject: str, body: str
+) -> str:
+    """One attempt, no retries. Returns a status the admin can read."""
+    route = getattr(tenant, "owner_email", None)
+    if route is None or not route.enabled or not route.alerts or not route.address:
+        return DISABLED
+    if not getattr(settings, "owner_email_enabled", False):
+        return DISABLED
+    row = {
+        "at": datetime.now(UTC).isoformat(),
+        "tenant": tenant.id,
+        "key": key,
+        "to": route.address,
+        "subject": subject,
+        "body": body,
+    }
+    sink = getattr(settings, "owner_email_sink_path", None)
+    if getattr(settings, "owner_email_dry_run", True) or not getattr(settings, "smtp_host", None):
+        if sink:
+            await asyncio.to_thread(_sink_write, str(sink), {**row, "status": DRY_RUN})
+        return DRY_RUN
+    message = EmailMessage()
+    message["From"] = settings.smtp_from or route.address
+    message["To"] = route.address
+    message["Subject"] = subject
+    message.set_content(body)
+
+    def deliver() -> None:
+        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=20) as smtp:
+            if getattr(settings, "smtp_starttls", True):
+                smtp.starttls()
+            if getattr(settings, "smtp_username", None):
+                smtp.login(settings.smtp_username, settings.smtp_password or "")
+            smtp.send_message(message)
+
+    try:
+        await asyncio.to_thread(deliver)
+    except Exception as exc:
+        logger.warning("Owner email failed (%s)", type(exc).__name__)
+        if sink:
+            await asyncio.to_thread(
+                _sink_write, str(sink), {**row, "status": FAILED, "error": str(exc)[:200]}
+            )
+        return FAILED
+    if sink:
+        await asyncio.to_thread(_sink_write, str(sink), {**row, "status": ACCEPTED})
+    return ACCEPTED

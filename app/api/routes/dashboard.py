@@ -145,6 +145,11 @@ def _render_call(call: CallReport) -> str:
             + ", ".join(f"{_e(k)}: {_e(v)}" for k, v in intake.custom_deferred.items())
             + "</div>"
         )
+    if call.delivery_status:
+        channels = " · ".join(
+            f"{name}: {value}" for name, value in sorted(call.delivery_status.items())
+        )
+        answers += f'<div class="muted">Owner alert: {_e(channels)}</div>'
     if intake.emergency_alert_status == "accepted":
         answers += (
             '<div class="muted">The owner was alerted: Telnyx accepted the message. That is '
