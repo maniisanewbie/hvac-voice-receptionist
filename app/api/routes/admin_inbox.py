@@ -116,7 +116,18 @@ async def admin_inbox_page(request: Request) -> HTMLResponse:
     _token, csrf = _session(request)
     if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
         raise HTTPException(status_code=429)
-    inbox = _inbox(request)
+    inbox = getattr(request.app.state, "sms_inbox", None)
+    if inbox is None:
+        return HTMLResponse(
+            _page(
+                "<h1>Texts with no shop</h1>"
+                "<p class='muted'>Texts to the shared number are switched off on this "
+                "deployment, so there is nothing to sort here. This page fills up once "
+                "UNIFIED_SMS_ENABLED is on.</p>"
+                "<p class='muted'><a href='/admin/shops'>Back to Shops</a></p>"
+            ),
+            headers=dict(SECURITY_HEADERS),
+        )
     items = await inbox.list(statuses=OPEN, limit=50)
     tenants = await request.app.state.tenants.list_tenants()
     return HTMLResponse(

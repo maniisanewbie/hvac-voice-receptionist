@@ -71,7 +71,16 @@ def _page(body: str, *, title: str = "Shops") -> str:
     return admin_shell(title, body, active="shops")
 
 
-def _shop_rows(tenants: list[Tenant]) -> str:
+def _texts_cell(route: Any, allowed: bool) -> str:
+    """What texting looks like for this shop, switch included."""
+    if not route.enabled:
+        return "texts off for this shop"
+    if not allowed:
+        return "texts off: the platform switch is off"
+    return "texts on"
+
+
+def _shop_rows(tenants: list[Tenant], *, sms_allowed: bool = True) -> str:
     rows = []
     for tenant in tenants:
         route = tenant.owner_sms
@@ -82,7 +91,7 @@ def _shop_rows(tenants: list[Tenant]) -> str:
 <br><span class="muted"><code>{_e(tenant.id)}</code></span></td>
 <td data-label="Numbers" class="muted">{_e(route.number or "no shop number")}
 <br>owner {_e(route.owner_number or "not set")}</td>
-<td data-label="Texts" class="muted">{"texts on" if route.enabled else "texts off"}</td>
+<td data-label="Texts" class="muted">{_texts_cell(route, sms_allowed)}</td>
 </tr>"""
         )
     if not rows:
@@ -159,6 +168,9 @@ def _build(values: dict[str, str]) -> Tenant:
 async def admin_shops_page(request: Request) -> HTMLResponse:
     _session(request)
     tenants = await request.app.state.tenants.list_tenants()
+    from app.core.sms_switch import sms_sending_allowed
+
+    allowed = sms_sending_allowed(request.app.state.settings)
     inbox = getattr(request.app.state, "sms_inbox", None)
     waiting = await inbox.open_count() if inbox is not None else 0
     inbox_link = (
@@ -169,7 +181,8 @@ async def admin_shops_page(request: Request) -> HTMLResponse:
     body = f"""<h1>Shops</h1>
 <p class="muted"><a href="/admin/context">Memory admin</a> {inbox_link}</p>
 <div class="card"><table>
-<tr><th>Shop</th><th>Numbers</th><th>Texts</th></tr>{_shop_rows(tenants)}</table>
+<tr><th>Shop</th><th>Numbers</th><th>Texts</th></tr>
+{_shop_rows(tenants, sms_allowed=allowed)}</table>
 <p class="muted">Adding a shop gives it its own number, owner number, context, clients and
 jobs. It still needs its own carrier verification before it can text anyone.</p>
 <p><a href="/admin/shops/new">Add a shop</a></p></div>"""
