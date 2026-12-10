@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from app.admin.ui import admin_shell
+from app.admin.ui import banner as ui_banner
 from app.api.routes.admin_context import (
     SECURITY_HEADERS,
     _client,
@@ -85,17 +87,20 @@ def _render(
     tenants: list[Any],
     csrf: str,
     message: str = "",
+    error: str = "",
 ) -> str:
     names = _shop_names(tenants)
     shared = getattr(request.app.state.settings, "sms_shared_number", None) or "not set"
-    banner = f'<div class="banner ok">{_e(message)}</div>' if message else ""
+    banner = ""
+    if message:
+        banner += ui_banner(message)
+    if error:
+        banner += ui_banner(error, kind="err", next_step="Nothing was changed.")
     body = "".join(_row(item, names, csrf) for item in items)
     if not body:
         body = '<p class="muted">Nothing waiting.</p>'
     return _page(
         f"""<h1>Texts with no shop</h1>
-<p class="muted"><a href="/admin/shops">Shops</a> &middot;
-<a href="/admin/context">Memory admin</a></p>
 {banner}
 <p class="muted">Texts to the shared number <code>{_e(shared)}</code> that could not be
 given to one shop. Nothing here has been answered. Giving one to a shop files the text
@@ -115,8 +120,22 @@ async def admin_inbox_page(request: Request) -> HTMLResponse:
     items = await inbox.list(statuses=OPEN, limit=50)
     tenants = await request.app.state.tenants.list_tenants()
     return HTMLResponse(
-        _render(request, items, tenants, csrf, request.query_params.get("msg", "")),
+        _render(
+            request,
+            items,
+            tenants,
+            csrf,
+            request.query_params.get("msg", ""),
+            request.query_params.get("err", ""),
+        ),
         headers=dict(SECURITY_HEADERS),
+    )
+
+
+def _fail(message: str) -> RedirectResponse:
+    """A write that could not finish says so on the page, with what to do next."""
+    return RedirectResponse(
+        url="/admin/inbox?err=" + quote(message, safe=""), status_code=303
     )
 
 
@@ -144,7 +163,14 @@ async def admin_inbox_assign(request: Request) -> Response:
         raise HTTPException(status_code=503, detail="Contact memory is not configured")
     # Make the sender a client of this shop, and file the text in its memory, so
     # this number routes here next time without anyone touching the inbox again.
-    await store.upsert_contact(tenant.id, item.from_number, "customer")
+    try:
+        await store.upsert_contact(tenant.id, item.from_number, "customer")
+    except Exception as exc:
+        logger.warning("inbox assign could not save the contact (%s)", type(exc).__name__)
+        return _fail(
+            "That number could not be saved as a client just now. Nothing was changed. "
+            "Try again in a minute."
+        )
     await store.add_event(
         tenant.id,
         item.from_number,
@@ -159,7 +185,13 @@ async def admin_inbox_assign(request: Request) -> Response:
         },
         item.received_at,
     )
-    await inbox.assign(item.id, tenant.id)
+    try:
+        await inbox.assign(item.id, tenant.id)
+    except Exception as exc:
+        logger.warning("inbox assign could not move the text (%s)", type(exc).__name__)
+        return _fail(
+            "The text was not moved to that shop. Nothing was changed. Try again in a minute."
+        )
     logger.info("inbox text %s assigned to shop %s", item.id, tenant.id)
     return RedirectResponse(
         url=f"/admin/inbox?msg={tenant.business.name}+now+owns+that+number",
