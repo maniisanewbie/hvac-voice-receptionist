@@ -161,16 +161,14 @@ async def buy_number(
     api_key: str,
     number: str,
     *,
+    reference: str | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> Result:
-    """Order one number. This spends money: the caller confirms the amount first."""
-    return await _call(
-        "POST",
-        "/number_orders",
-        api_key,
-        json={"phone_numbers": [{"phone_number": number}]},
-        client=client,
-    )
+    """Order one number. The optional Telnyx reference lets staff reconcile the order."""
+    payload: dict[str, Any] = {"phone_numbers": [{"phone_number": number}]}
+    if reference:
+        payload["customer_reference"] = reference
+    return await _call("POST", "/number_orders", api_key, json=payload, client=client)
 
 
 async def attach_voice_connection(

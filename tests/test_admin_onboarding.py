@@ -6,9 +6,9 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from app.admin.setup import InMemorySetupStore, checklist
+from app.admin.setup import InMemorySetupStore, PostgresSetupStore, checklist
 from app.api.routes import admin_onboarding
-from app.api.routes.admin_context import _csrf
+from app.api.routes.admin_context import _HITS, _csrf
 from app.api.routes.admin_onboarding import router
 from app.core.config import Settings
 from app.owner_auth import hash_password
@@ -24,8 +24,10 @@ PASSWORD = "synthetic-test-password-only"
 def _clean_quotes():
     """No quote survives a test, and no test can inherit a fresh one."""
     admin_onboarding._QUOTES.clear()
+    _HITS.clear()
     yield
     admin_onboarding._QUOTES.clear()
+    _HITS.clear()
 
 
 def shop(**values):
@@ -44,6 +46,35 @@ def shop(**values):
     return Tenant(**data)
 
 
+class TestOrderStore(PostgresSetupStore):
+    __test__ = False
+
+    def __init__(self):
+        self.checklist = InMemorySetupStore()
+        self.orders = {}
+
+    async def load(self, tenant_id):
+        return await self.checklist.load(tenant_id)
+
+    async def record(self, *args, **kwargs):
+        return await self.checklist.record(*args, **kwargs)
+
+    async def claim_number_order(self, tenant, number, reference):
+        if number in self.orders:
+            return False
+        self.orders[number] = (tenant, reference, "unconfirmed", "")
+        return True
+
+    async def set_number_order_status(self, number, reference, status, provider_id):
+        tenant, saved_ref, _, _ = self.orders[number]
+        assert saved_ref == reference
+        self.orders[number] = (tenant, reference, status, provider_id)
+
+    async def recent_number_orders(self, tenant):
+        return [(number, ref, status, pid) for number, (shop, ref, status, pid)
+                in self.orders.items() if shop == tenant]
+
+
 def build(tenant=None, **settings_values):
     tenant = tenant or shop()
     app = FastAPI()
@@ -58,7 +89,7 @@ def build(tenant=None, **settings_values):
     values.update(settings_values)
     app.state.settings = Settings(**values)
     app.state.tenants = InMemoryTenantRegistry([tenant])
-    app.state.setup_store = InMemorySetupStore()
+    app.state.setup_store = TestOrderStore()
     return app, tenant
 
 
@@ -214,7 +245,7 @@ async def test_the_exact_amount_buys_the_number_and_records_the_step(monkeypatch
 
     async def fake_buy(key, number, **kwargs):
         bought.append(number)
-        return Result(ok=True, data={"id": "order-1", "status": "pending"})
+        return Result(ok=True, data={"id": "order-1", "status": "success"})
 
     monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", fake_buy)
     async with client_for(app) as client:
@@ -229,7 +260,7 @@ async def test_the_exact_amount_buys_the_number_and_records_the_step(monkeypatch
             },
         )
 
-    assert response.status_code == 200 and "Ordered +13175550142" in response.text
+    assert response.status_code == 200 and "Telnyx confirmed +13175550142" in response.text
     assert bought == ["+13175550142"]
     steps = {row["key"]: row for row in checklist(await app.state.setup_store.load(tenant.id))}
     assert steps["number_bought"]["done"] is True
@@ -467,7 +498,7 @@ async def test_a_failed_checklist_write_does_not_undo_a_bought_number(monkeypatc
     )
 
     async def fake_buy(key, number, **kwargs):
-        return Result(ok=True, data={"id": "order-1", "status": "pending"})
+        return Result(ok=True, data={"id": "order-1", "status": "success"})
 
     async def broken_record(*args, **kwargs):
         raise RuntimeError("database is down")
@@ -486,7 +517,7 @@ async def test_a_failed_checklist_write_does_not_undo_a_bought_number(monkeypatc
             },
         )
     assert response.status_code == 200
-    assert "Ordered +13175550142" in response.text
+    assert "Telnyx confirmed +13175550142" in response.text
     assert "checklist entry (number_bought) could not be saved" in response.text
 
 
@@ -517,7 +548,7 @@ async def test_two_overlapping_buys_order_the_number_once(monkeypatch):
     async def slow_buy(key, number, **kwargs):
         calls.append(number)
         await asyncio.sleep(0.05)
-        return Result(ok=True, data={"id": "order-1", "status": "pending"})
+        return Result(ok=True, data={"id": "order-1", "status": "success"})
 
     monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", slow_buy)
     async with client_for(app) as client:
@@ -534,11 +565,11 @@ async def test_two_overlapping_buys_order_the_number_once(monkeypatch):
         )
     assert calls == ["+13175589999"]
     bodies = [first.text, second.text]
-    assert sum("Ordered +13175589999" in body for body in bodies) == 1
+    assert sum("Telnyx confirmed +13175589999" in body for body in bodies) == 1
     # The second one is refused, either as in-flight or because the quote was
     # spent by the first. Both mean the same thing: it did not buy.
-    refused = next(body for body in bodies if "Ordered +13175589999" not in body)
-    assert "already in progress" in refused or "no longer current" in refused
+    refused = next(body for body in bodies if "Telnyx confirmed +13175589999" not in body)
+    assert "already recorded" in refused or "no longer current" in refused
 
 
 async def test_a_number_the_shop_already_owns_is_not_bought_again(monkeypatch):
@@ -581,3 +612,66 @@ async def test_a_number_the_shop_already_owns_is_not_bought_again(monkeypatch):
         )
     assert calls == []
     assert "already on this shop" in response.text
+
+
+
+@pytest.mark.parametrize("state", ("pending", "timeout"))
+async def test_number_order_hold_survives_restart_and_refreshed_quote(monkeypatch, state):
+    app, tenant = build()
+    number = "+13175550142"
+    monkeypatch.setattr(admin_onboarding.provisioning, "search_numbers", lambda *a, **k: _done(
+        Result(ok=True, data={"phone_numbers": [{"phone_number": number,
+            "cost_information": {"upfront_cost": "1.00", "currency": "USD"}}]})))
+    called = []
+
+    async def buy(key, number, *, reference):
+        assert app.state.setup_store.orders[number][1] == reference
+        called.append(reference)
+        if state == "timeout":
+            raise TimeoutError
+        return Result(ok=True, data={"status": "pending", "id": "order-pending"})
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", buy)
+    path = f"/admin/shops/{tenant.id}"
+    form = {**form_for(app), "number": number, "quoted": "1.00 USD",
+            "confirm_amount": "1.00 USD"}
+    async with client_for(app) as client:
+        await client.get(path, params={"area_code": "317"})
+        page = await client.post(path + "/buy", data=form)
+    assert "Do not retry" in page.text
+    assert not (await app.state.setup_store.load(tenant.id)).step("number_bought").done
+    assert called[0] in page.text
+    expected = "Ownership is not confirmed" if state == "pending" else "outcome is unknown"
+    assert expected in page.text
+
+    restarted, _ = build()
+    restarted.state.setup_store = app.state.setup_store
+    admin_onboarding._QUOTES.clear()
+    _HITS.clear()
+    async with client_for(restarted) as client:
+        page = await client.get(path, params={"area_code": "317"})
+        assert called[0] in page.text
+        duplicate = await client.post(path + "/buy", data=form)
+    assert "already recorded" in duplicate.text
+    assert len(called) == 1
+
+
+async def test_number_purchase_controls_and_post_fail_closed_without_durable_store(monkeypatch):
+    app, tenant = build()
+    app.state.setup_store = InMemorySetupStore()
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("number search or order attempted without durable state")
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "search_numbers", forbidden)
+    monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", forbidden)
+    async with client_for(app) as client:
+        path = f"/admin/shops/{tenant.id}"
+        page = await client.get(path, params={"area_code": "317"})
+        refused = await client.post(path + "/buy", data={
+            **form_for(app), "number": "+13175550142",
+            "quoted": "1.00 USD", "confirm_amount": "1.00 USD",
+        })
+    assert "Search numbers" not in page.text
+    assert "Purchasing is unavailable" in page.text
+    assert "Number purchasing is unavailable" in refused.text

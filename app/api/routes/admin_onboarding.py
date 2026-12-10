@@ -11,13 +11,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
-from app.admin.setup import checklist
+from app.admin.setup import PostgresSetupStore, ShopSetup, checklist
 from app.admin.ui import admin_shell, banner, provider_banner
 from app.api.routes.admin_context import (
     SECURITY_HEADERS,
@@ -41,9 +42,6 @@ QUOTE_TTL_SECONDS = 600
 # (tenant, number) -> (quoted amount, when). A quote older than the TTL cannot
 # authorise a purchase; the page must search again so the price is current.
 _QUOTES: dict[tuple[str, str], tuple[str, float]] = {}
-# A purchase already talking to the carrier. Checked and filled without an
-# await between, so two overlapping submissions cannot both get through.
-_INFLIGHT: set[tuple[str, str]] = set()
 
 
 def _page(body: str, *, title: str = "Shop setup") -> str:
@@ -55,6 +53,13 @@ def _setup_store(request: Request) -> Any:
     if store is None:
         raise HTTPException(status_code=503, detail="Shop setup store is not configured")
     return store
+
+
+
+def _purchase_store(request: Request) -> PostgresSetupStore | None:
+    store = getattr(request.app.state, "setup_store", None)
+    key = getattr(request.app.state.settings, "telnyx_api_key", None)
+    return store if isinstance(store, PostgresSetupStore) and key is not None else None
 
 
 def _api_key(request: Request) -> str:
@@ -376,13 +381,45 @@ async def _shop_page(
 ) -> HTMLResponse:
     _token, csrf = _session(request)
     tenant = await _tenant(request, tenant_id)
-    setup = await _setup_store(request).load(tenant.id)
-    rows = checklist(setup)
+    store = _purchase_store(request)
+    try:
+        setup = await _setup_store(request).load(tenant.id)
+        rows = checklist(setup)
+    except Exception:
+        rows = checklist(ShopSetup(tenant_id=tenant.id))
+        message = message or "The setup checklist could not be loaded."
+    orders_html = ""
+    if store is not None:
+        try:
+            orders = await store.recent_number_orders(tenant.id)
+        except Exception:
+            store = None
+            orders_html = '<p class="muted">Saved order status could not be loaded.</p>'
+        else:
+            labels = {
+                "unconfirmed": "Outcome unknown", "pending": "Pending with Telnyx",
+                "confirmed": "Confirmed by Telnyx", "failed": "Telnyx reports failure",
+            }
+            if orders:
+                items = "".join(
+                    f'<li>{_e(number)}: {_e(labels.get(status, "Outcome unknown"))}. '
+                    f'Reference <code>{_e(ref)}</code>'
+                    + (f' (Telnyx order <code>{_e(provider)}</code>)' if provider else "")
+                    + "</li>"
+                    for number, ref, status, provider in orders
+                )
+                orders_html = (
+                    f'<h3>Recent order attempts</h3><ul>{items}</ul>'
+                    '<p class="muted">Check Telnyx Number Orders by reference before trying '
+                    'again. This page does not automatically clear or resubmit an order.</p>'
+                )
     numbers = ""
     if choices is not None:
         if not choices:
             numbers = '<p class="muted">No numbers came back for that search.</p>'
         for choice in choices:
+            if choice["upfront"] == "not quoted":
+                continue
             numbers += (
                 f'<li class="card"><strong>{_e(choice["number"])}</strong> '
                 f'<span class="pill">{_e(choice["place"])}</span>'
@@ -392,10 +429,8 @@ async def _shop_page(
                 f"<input type='hidden' name='csrf' value='{_e(csrf)}'>"
                 f"<input type='hidden' name='number' value='{_e(choice['number'])}'>"
                 f"<input type='hidden' name='quoted' value='{_e(choice['upfront'])}'>"
-                "<label for='amt-"
-                + "{_e(choice['number'])}'>Type "
-                + f"{_e(choice['upfront'])}"
-                + " to approve this charge</label>"
+                f"<label for='amt-{_e(choice['number'])}'>Type {_e(choice['upfront'])} "
+                "to approve this charge</label>"
                 f"<input id='amt-{_e(choice['number'])}' type='text' "
                 "name='confirm_amount' maxlength='40' "
                 f"placeholder='{_e(choice['upfront'])}' autocomplete='off'>"
@@ -421,6 +456,17 @@ async def _shop_page(
     # Each message already says what happened and what to do. Appending a fixed
     # "nothing was bought" line made refusals read as a stutter.
     message_banner = banner(message, kind="err") if message else ""
+    buy = (
+        f'<form method="get" action="/admin/shops/{_e(tenant.id)}">'
+        '<p><label class="muted" for="area-code">Area code</label>'
+        '<input id="area-code" type="text" name="area_code" maxlength="3" value="">'
+        '<button type="submit">Search numbers</button></p></form>'
+        '<p class="muted">Searching is free and does not reserve a number. '
+        f'Orders require confirming the quoted amount.</p>{numbers}'
+        if store is not None
+        else '<p class="muted">Purchasing is unavailable. It requires a working order '
+        'store and a carrier key.</p>'
+    )
     body = f"""<h1>{_e(tenant.business.name)}</h1>
 <p class="muted">Shop <code>{_e(tenant.id)}</code>. Everything below is a real carrier
 call; nothing is charged until you type the amount and confirm.</p>
@@ -430,13 +476,7 @@ call; nothing is charged until you type the amount and confirm.</p>
 <div class="card"><h2>Setup checklist</h2>{_steps_html(rows)}
 <p class="muted">Forwarding is the one step that stays with the shop: their phone
 system has to point at the new number, and no API can do that for them.</p></div>
-<div class="card"><h2>Buy a number</h2>
-<form method="get" action="/admin/shops/{_e(tenant.id)}">
-<p><label class="muted">Area code</label>
-<input type="text" name="area_code" maxlength="3" value="">
-<button type="submit">Search numbers</button></p></form>
-<p class="muted">Searching is free and does not reserve anything. A number is bought
-only after you type the exact amount.</p>{numbers}</div>
+<div class="card"><h2>Buy a number</h2>{buy}{orders_html}</div>
 <div class="card"><h2>Wire this shop</h2>
 <form method="post" action="/admin/shops/{_e(tenant.id)}/wire">
 <input type="hidden" name="csrf" value="{_e(csrf)}">
@@ -474,7 +514,7 @@ async def shop_setup_page(
 ) -> HTMLResponse:
     _session(request)
     choices = None
-    if area_code:
+    if area_code and _purchase_store(request) is not None:
         if not area_code.isdigit() or len(area_code) != 3:
             return await _shop_page(
                 request, tenant_id, message="An area code is three digits."
@@ -484,7 +524,7 @@ async def shop_setup_page(
         )
         if not result.ok:
             return await _shop_page(request, tenant_id, result=result)
-        choices = provisioning.number_choices(result)
+        choices = [c for c in provisioning.number_choices(result) if c["upfront"] != "not quoted"]
         now = time.monotonic()
         for choice in choices:
             _QUOTES[(tenant_id, choice["number"])] = (choice["upfront"], now)
@@ -502,6 +542,10 @@ async def buy_number(request: Request, tenant_id: str) -> Response:
         return await _shop_page(
             request, tenant.id, message="That is not a full international number."
         )
+    store = _purchase_store(request)
+    if store is None:
+        return await _shop_page(request, tenant.id, message="Number purchasing is unavailable.")
+    api_key = _api_key(request)
     quoted, at = _QUOTES.get((tenant.id, number), ("", 0.0))
     if not quoted or time.monotonic() - at > QUOTE_TTL_SECONDS:
         return await _shop_page(
@@ -526,38 +570,55 @@ async def buy_number(request: Request, tenant_id: str) -> Response:
             tenant.id,
             message=f"{number} is already on this shop. Nothing was bought.",
         )
-    if (tenant.id, number) in _INFLIGHT:
-        return await _shop_page(
-            request,
-            tenant.id,
-            message=(
-                f"The order for {number} is already in progress. Wait for it to come "
-                "back before trying again."
-            ),
-        )
-    # Claim the purchase before the carrier call, and spend the quote with it, so
-    # a double-click cannot order twice. A failed order gets its quote back.
-    _INFLIGHT.add((tenant.id, number))
     _QUOTES.pop((tenant.id, number), None)
+    reference = f"servicering-{uuid.uuid4().hex}"
     try:
-        result = await provisioning.buy_number(_api_key(request), number)
-    except BaseException:
-        # The carrier call raised instead of answering: give the quote back so
-        # the operator can retry, then let the error surface.
-        _QUOTES[(tenant.id, number)] = (quoted, at)
-        raise
-    finally:
-        _INFLIGHT.discard((tenant.id, number))
-    if not result.ok:
-        _QUOTES[(tenant.id, number)] = (quoted, at)
-    if result.ok:
-        note = await _record_step(
+        claimed = await store.claim_number_order(tenant.id, number, reference)
+    except Exception:
+        logger.exception("Could not reserve a durable number order")
+        return await _shop_page(
+            request, tenant.id, message="No order was sent. The order store did not answer."
+        )
+    if not claimed:
+        return await _shop_page(
+            request, tenant.id,
+            message="An order attempt for this number is already recorded. No new order was sent. "
+            "Check Telnyx Number Orders before taking further action.",
+        )
+    try:
+        result = await provisioning.buy_number(api_key, number, reference=reference)
+    except Exception:
+        logger.exception("Carrier number order result was not received")
+        result = provisioning.Result(ok=False)
+    data = result.data
+    provider_id = str(data.get("id") or "")
+    status = str(data.get("status") or "").lower() if result.ok and provider_id else ""
+    state = {"pending": "pending", "success": "confirmed", "failure": "failed"}.get(
+        status, "unconfirmed"
+    )
+    note = ""
+    try:
+        await store.set_number_order_status(number, reference, state, provider_id)
+    except Exception:
+        logger.exception("Carrier number order outcome could not be saved")
+        note = "The latest outcome could not be saved. The order remains held."
+    if state == "confirmed":
+        checklist_note = await _record_step(
             request, tenant.id, "number_bought", "done", detail=f"{number} ({quoted})"
         )
         return await _shop_page(
-            request, tenant.id, result=result, success=f"Ordered {number}.", note=note
+            request, tenant.id, result=result, success=f"Telnyx confirmed {number}.",
+            note=" ".join(filter(None, (note, checklist_note))),
         )
-    return await _shop_page(request, tenant.id, result=result)
+    explanation = {
+        "pending": "Telnyx accepted the order but it is pending. Ownership is not confirmed.",
+        "failed": "Telnyx reports that the order failed.",
+        "unconfirmed": "The order outcome is unknown. A charge may already have gone through.",
+    }[state]
+    return await _shop_page(
+        request, tenant.id, result=result if result.error else None, note=note,
+        message=f"{explanation} Do not retry. Check Telnyx Number Orders by reference {reference}.",
+    )
 
 
 @router.post("/admin/shops/{tenant_id}/wire", include_in_schema=False)

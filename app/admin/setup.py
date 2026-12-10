@@ -23,6 +23,14 @@ CREATE TABLE IF NOT EXISTS shop_setup (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant, step)
 );
+CREATE TABLE IF NOT EXISTS shop_number_orders (
+    phone_number TEXT PRIMARY KEY,
+    tenant TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'unconfirmed',
+    provider_id TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 # Ordered as an owner works through them.
@@ -172,3 +180,33 @@ class PostgresSetupStore:
             for row in rows
         }
         return ShopSetup(tenant_id=tenant_id, steps=steps)
+
+
+    async def claim_number_order(self, tenant: str, number: str, reference: str) -> bool:
+        """Commit the claim before contacting Telnyx. A restart never frees it."""
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "INSERT INTO shop_number_orders (phone_number, tenant, reference) "
+                "VALUES (%s,%s,%s) ON CONFLICT (phone_number) DO NOTHING RETURNING reference",
+                (number, tenant, reference),
+            )
+            return await cursor.fetchone() is not None
+
+    async def set_number_order_status(
+        self, number: str, reference: str, status: str, provider_id: str
+    ) -> None:
+        async with await self._connection() as conn:
+            await conn.execute(
+                "UPDATE shop_number_orders SET status=%s, provider_id=%s "
+                "WHERE phone_number=%s AND reference=%s",
+                (status, provider_id, number, reference),
+            )
+
+    async def recent_number_orders(self, tenant: str) -> list[tuple[str, str, str, str]]:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT phone_number, reference, status, provider_id FROM shop_number_orders "
+                "WHERE tenant=%s ORDER BY created_at DESC LIMIT 10",
+                (tenant,),
+            )
+            return await cursor.fetchall()
