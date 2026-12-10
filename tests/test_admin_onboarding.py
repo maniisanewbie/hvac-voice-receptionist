@@ -226,7 +226,52 @@ async def test_a_stale_quote_cannot_authorise_a_purchase(monkeypatch):
                 "confirm_amount": TERMS,
             },
         )
-    assert "no longer current" in page.text
+    assert "No quote for that number is held here" in page.text
+    assert bought == []
+
+
+async def test_a_quote_lost_to_a_restart_buys_nothing_and_says_so(monkeypatch):
+    """A quote lives in this process only: after a restart it is simply gone."""
+    app, tenant = build()
+    bought: list[str] = []
+
+    async def fake_search(key, **kwargs):
+        return Result(
+            ok=True,
+            data={
+                "phone_numbers": [
+                    {
+                        "phone_number": "+13175550142",
+                        "cost_information": dict(COSTS),
+                    }
+                ]
+            },
+        )
+
+    async def fake_buy(key, number, **kwargs):
+        bought.append(number)
+        return Result(ok=True, data={"id": "order-1"})
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "search_numbers", fake_search)
+    monkeypatch.setattr(admin_onboarding.provisioning, "buy_number", fake_buy)
+    async with client_for(app) as client:
+        page = await client.get(f"/admin/shops/{tenant.id}?area_code=317")
+        assert TERMS in page.text
+        # The restart: the page the operator still has open names a price this
+        # process no longer holds. Nothing may be ordered from it.
+        admin_onboarding._QUOTES.clear()
+        after = await client.post(
+            f"/admin/shops/{tenant.id}/buy",
+            data={
+                **form_for(app),
+                "number": "+13175550142",
+                "quoted": TERMS,
+                "confirm_amount": TERMS,
+            },
+        )
+
+    assert "Nothing was bought" in after.text
+    assert "a restart clears them" in after.text
     assert bought == []
 
 
@@ -577,7 +622,7 @@ async def test_two_overlapping_buys_order_the_number_once(monkeypatch):
     # The second one is refused, either as in-flight or because the quote was
     # spent by the first. Both mean the same thing: it did not buy.
     refused = next(body for body in bodies if "Telnyx confirmed +13175589999" not in body)
-    assert "already recorded" in refused or "no longer current" in refused
+    assert "already recorded" in refused or "No quote for that number is held here" in refused
 
 
 async def test_a_number_the_shop_already_owns_is_not_bought_again(monkeypatch):
@@ -720,7 +765,7 @@ async def test_incomplete_quote_never_enables_buy(monkeypatch, omitted):
         })
     assert "carrier did not provide both prices and currency" in page.text
     assert "Buy this number" not in page.text
-    assert "no longer current" in post.text
+    assert "No quote for that number is held here" in post.text
     assert not app.state.setup_store.orders
 
 

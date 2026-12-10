@@ -15,7 +15,7 @@ from app.api.routes.admin_context import _client, _csrf, _csrf_ok, _form
 from app.api.routes.dashboard import _read_models, _render
 from app.owner_auth import OwnerSessions, verify_password
 from app.reporting.report import CallReport
-from app.unified_sms.customer_texts import day_text, window_text
+from app.unified_sms.customer_texts import day_text, outcome_text, window_text
 
 
 def _words(value: str | None) -> str:
@@ -105,18 +105,32 @@ def unified_agent(request):
 
 OPEN_JOB_STATUSES = ("pending_staff_review", "confirmed")
 JOB_ACTIONS = {"accept": "confirmed", "decline": "declined", "cancel": "cancelled"}
-JOB_RESULTS = {
-    "accepted": "Texted the customer.",
-    "dry_run": "Test mode: the customer was not texted.",
-    "held_quiet_hours": "Customer text held until 8am shop time.",
-    "reply_switch_off": "Customer texts are switched off; nobody was texted.",
-    "held_daily_cap": "Daily customer text cap reached; nobody was texted.",
-    "opted_out": "The customer opted out; nobody was texted.",
+# A job decision that changed nothing needs no separate customer-text note.
+JOB_NOTHING_CHANGED = {
     "already_closed": "That job was already closed. Nothing changed.",
     "no_match": "No job matched that code. Nothing changed.",
-    "shop_disabled": "SMS is off for this shop; nobody was texted.",
-    "sms_off": "Texting is switched off for the whole service; nobody was texted.",
 }
+JOB_DECISION_WORDS = {
+    "accept": "accepted",
+    "decline": "declined",
+    "cancel": "cancelled",
+}
+
+
+def _job_banner(done: str, result: str, action: str) -> str:
+    """Say the saved job decision first, then what is known about the customer text."""
+    if not done or not result:
+        return ""
+    if result in JOB_NOTHING_CHANGED:
+        sentence = JOB_NOTHING_CHANGED[result]
+    else:
+        word = JOB_DECISION_WORDS.get(action)
+        sentence = f"Job {word}. " if word else "Job updated. "
+        sentence += outcome_text(result)
+    return (
+        f"<p class='card'><strong>REQ {escape(done[:12])}</strong>: "
+        f"{escape(sentence)}</p>"
+    )
 
 
 def _job_texts(job, events):
@@ -376,12 +390,7 @@ async def staff_requests(
     token = _csrf(provided_token(request, tenant))
     done = request.query_params.get("done") or ""
     result = request.query_params.get("result") or ""
-    banner = ""
-    if done and result in JOB_RESULTS:
-        banner = (
-            f"<p class='card'><strong>REQ {escape(done[:12])}</strong>: "
-            f"{escape(JOB_RESULTS[result])}</p>"
-        )
+    banner = _job_banner(done, result, request.query_params.get("action") or "")
     jobs_html = await _jobs_section(request, tenant, token)
     cards = []
     for item in data:
@@ -465,7 +474,10 @@ async def change_job(request: Request, tenant_id: str, ref: str, action: str) ->
     _updated, outcome, _contact = await agent.change_status(
         tenant, JOB_ACTIONS[action], ref, datetime.now(UTC)
     )
-    target = f"/client/{tenant.id}/requests?done={quote(ref)}&result={quote(outcome)}"
+    target = (
+        f"/client/{tenant.id}/requests?done={quote(ref)}"
+        f"&result={quote(outcome)}&action={quote(action)}"
+    )
     return RedirectResponse(target, status_code=303, headers=HEADERS)
 
 

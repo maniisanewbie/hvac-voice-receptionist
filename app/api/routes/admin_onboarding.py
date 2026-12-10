@@ -603,8 +603,9 @@ async def buy_number(request: Request, tenant_id: str) -> Response:
         return await _shop_page(
             request,
             tenant.id,
-            message="That price is no longer current. Search again and confirm the "
-            "upfront and monthly prices shown.",
+            message="Nothing was bought. No quote for that number is held here any "
+            "more: quotes expire after ten minutes, and a restart clears them. "
+            "Search again and confirm the upfront and monthly prices shown.",
         )
     if form.get("quoted", "").strip() != quoted:
         return await _shop_page(

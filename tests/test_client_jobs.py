@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
@@ -291,3 +292,73 @@ async def test_admin_job_page_cannot_reach_another_shops_job(monkeypatch):
     )
     assert response.status_code in {403, 404}
     assert (await store.request_by_ref(tenant.id, request.ref)).status == "pending_staff_review"
+
+
+@pytest.mark.parametrize(
+    ("result", "wording"),
+    [
+        ("accepted", "Delivery is not confirmed"),
+        ("failed", "The carrier rejected the customer text"),
+        ("unknown", "Check the message log before retrying"),
+        ("held_quiet_hours", "It was not scheduled to retry"),
+        ("reply_switch_off", "Customer texts are switched off"),
+        ("dry_run", "Test mode, not sent"),
+        ("something_the_page_has_never_seen", "Check the message log before retrying"),
+    ],
+)
+async def test_the_job_banner_separates_the_decision_from_the_text(
+    monkeypatch, result, wording
+):
+    tenant, store, agent, app = build(monkeypatch)
+    await intake(agent, tenant)
+    request = await request_for(store, tenant)
+    client = await logged_in(app, tenant)
+
+    page = await client.get(
+        f"/client/{tenant.id}/requests?done={request.ref}&result={result}&action=accept"
+    )
+
+    assert "Job accepted." in page.text
+    assert wording in page.text
+    # Quiet hours never schedules a retry, so the page must not promise one.
+    assert "held until 8am" not in page.text
+
+
+async def test_the_job_banner_claims_no_decision_when_nothing_changed(monkeypatch):
+    tenant, store, agent, app = build(monkeypatch)
+    await intake(agent, tenant)
+    request = await request_for(store, tenant)
+    client = await logged_in(app, tenant)
+
+    page = await client.get(
+        f"/client/{tenant.id}/requests?done={request.ref}&result=no_match&action=accept"
+    )
+
+    assert "No job matched that code" in page.text
+    assert "Job accepted." not in page.text
+
+
+async def test_a_restart_signs_the_portal_out_and_signing_in_again_works(monkeypatch):
+    """Portal sessions live in process memory, so a restart is a fresh sign-in."""
+    tenant, _store, _agent, app = build(monkeypatch)
+    client = await logged_in(app, tenant)
+
+    restarted = FastAPI()
+    restarted.include_router(router)
+    restarted.state.settings = app.state.settings
+    restarted.state.tenants = app.state.tenants
+    async with AsyncClient(
+        transport=ASGITransport(app=restarted),
+        base_url="https://testserver",
+        cookies=client.cookies,
+    ) as after:
+        stale = await after.get(f"/client/{tenant.id}", follow_redirects=False)
+        assert stale.status_code == 403
+        fresh = await after.post(
+            f"/client/{tenant.id}/login",
+            data={"password": PASSWORD},
+            follow_redirects=False,
+        )
+        # The restarted instance issues its own session from the normal form.
+        assert fresh.status_code == 303
+        assert after.cookies.get(cookie_name(tenant))

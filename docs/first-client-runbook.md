@@ -232,6 +232,47 @@ budget before launch. No live admission behavior was changed as part of this wor
   world. Every step above can be individually correct and still fail end to
   end, which is exactly what this catches.
 
+## What a restart does
+
+A restart is safe in the ways that cost money or double-book, and lossy in the
+ways that only cost a second attempt. Know which is which before the first real
+call.
+
+- **A live call on a clean stop.** Shutdown signals each active call, hangs up at
+  the carrier, closes the sideband and writes the call report with
+  `end_reason=shutdown`. The caller hears the line end, not silence, and the call
+  appears in the shop's list.
+- **A live call on a hard kill.** A crash, an OOM kill or a platform kill past
+  the grace period skips that teardown: the caller is left on a silent line until
+  the carrier times out, and no report is written, so the call is missing from
+  the shop's list. The saved call state for that call id stays in Postgres but
+  nothing reads it back. Check the carrier's own call log for the window.
+- **A booking in flight.** The intent is written to Postgres as `unknown` before
+  the calendar call, so a restart in the middle leaves `unknown`, and the shop
+  checks the calendar before retrying. Never re-run a booking on the assumption
+  that it failed.
+- **Number purchases.** The claim is committed before the carrier call and is
+  never freed by a restart, so nothing is ordered twice. The shop page lists
+  recent order attempts with their references and statuses; `unconfirmed` means
+  the outcome is genuinely unknown, and it is reconciled in Telnyx by reference.
+- **Price quotes.** Held in process memory for ten minutes. After a restart the
+  buy form says nothing was bought and asks for a fresh search. That is the
+  intended failure: a quote this process cannot vouch for must not authorise a
+  charge.
+- **Portal sign-ins, login throttles and admin rate limits.** Also in process
+  memory, so a restart signs every client out and clears the throttles. Clients
+  sign in again from the normal login page.
+- **Cached carrier number list.** Dropped and re-read from Telnyx on the next
+  page view.
+- **Durable across a restart:** checklist steps (with Postgres configured), call
+  state and booking intent, emergency alerts, the report outbox with its
+  per-sink claims, job statuses and every customer text event.
+
+One replica is part of this design. With two replicas the in-memory pieces are
+per replica: a portal session or a price quote created on one is missing on the
+other, and a logout only revokes on the replica that served it. Do not scale past
+one replica until sessions and quotes move to durable storage.
+
 ## What is still manual
 
 - Buying numbers, creating profiles and filing verification are portal work
