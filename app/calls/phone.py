@@ -823,6 +823,7 @@ class PhoneCallService:
         )
         progress_task = asyncio.create_task(self._watch_stalled_progress(running, progress))
         fixture_task = asyncio.create_task(self._watch_greeting_fixture(running))
+        greeting_sent_task = asyncio.create_task(self._watch_greeting_sent(running))
         stalled_task = asyncio.create_task(stalled.wait())
         try:
             max_seconds = running.max_call_seconds or self._settings.phone_max_call_seconds
@@ -861,6 +862,7 @@ class PhoneCallService:
                 no_start_task,
                 progress_task,
                 fixture_task,
+                greeting_sent_task,
                 stalled_task,
             ):
                 task.cancel()
@@ -872,6 +874,7 @@ class PhoneCallService:
                     no_start_task,
                     progress_task,
                     fixture_task,
+                    greeting_sent_task,
                     stalled_task,
                     return_exceptions=True,
                 )
@@ -1024,6 +1027,27 @@ class PhoneCallService:
                 running.session_id,
             )
             running.greeting_delivered.set()
+
+    async def _watch_greeting_sent(self, running: _RunningCall) -> None:
+        """Say so when no greeting went out at all.
+
+        The greeting nudge gates on `session.started`. If the server never sends
+        that event on a sideband, nothing greets the caller and, until this
+        watcher, nothing said so either. It does not change what the caller
+        hears: it makes the silence visible in the log on the first call.
+        """
+        limit = self._settings.phone_stalled_log_seconds or 15.0
+        try:
+            await asyncio.wait_for(running.greeting_delivered.wait(), limit)
+        except TimeoutError:
+            if running.greeting_sent or running.fixture_sent.is_set():
+                return
+            logger.warning(
+                "No greeting went out in the first %.0fs of call %s: session.started "
+                "never arrived, so the caller heard no greeting from us",
+                limit,
+                running.session_id,
+            )
 
     async def _watch_stalled_progress(self, running: _RunningCall, progress: asyncio.Event) -> None:
         """Warn once when a started session shows no voice progress.

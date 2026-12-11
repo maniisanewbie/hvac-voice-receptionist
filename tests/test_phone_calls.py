@@ -1875,3 +1875,29 @@ async def test_a_transfer_that_raises_still_releases_the_line(caplog) -> None:
     messages = [r.getMessage() for r in caplog.records]
     assert any("Fallback transfer failed" in m for m in messages), messages
     assert service.active_calls() == 0
+
+
+async def test_a_call_that_never_greets_says_so_in_the_log(caplog) -> None:
+    """If session.started never arrives, the silence must not pass unreported."""
+    caplog.set_level("INFO")
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_stalled_log_seconds=0.2,
+        phone_max_call_seconds=2.0,
+        phone_min_viable_call_seconds=0.0,
+    )
+    body = incoming_payload("live_no_greeting")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_no_greeting"]
+    # A server event arrives, so the session is alive, but never `started`.
+    await voice.queue.put(TranscriptEvent(role="user", text="Hello?"))
+    await asyncio.sleep(0.5)
+
+    warnings = [r.getMessage() for r in caplog.records if "No greeting went out" in r.getMessage()]
+    assert warnings, [r.getMessage() for r in caplog.records]
+    assert voice.greetings == []  # nothing was said, which is the point
+
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_no_greeting")
