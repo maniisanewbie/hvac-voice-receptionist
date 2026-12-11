@@ -207,6 +207,12 @@ Check the mode before the first real call: a deployment running `PROMPT_MODE=dem
 tells every caller this is a demo line and asks them to role-play a customer. The
 admin Today page says "Demo mode" when it is on, and startup logs a warning.
 
+A shop can have its own greeting wording in its tenant record. It is used only
+if it still says the caller is speaking with a virtual assistant; a greeting that
+leaves that out is not used, the standard one plays instead, and the miss is
+logged with the shop id. That line is what keeps the assistant from answering as
+a person, so it is not optional.
+
 If a shop has a pre-recorded greeting clip configured, the clip is what plays
 instead, and its wording is fixed at recording time. Re-recording it is a
 separate, billable step.

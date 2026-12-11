@@ -757,3 +757,44 @@ def test_voice_trial_preserves_explicit_environment_and_tenant_choice(builder) -
     assert builder(settings, make_tenant(settings))["audio"]["output"]["voice"] == "marin"
     tenant = make_tenant(settings, voice="cedar")
     assert builder(settings, tenant)["audio"]["output"]["voice"] == "cedar"
+
+
+def test_a_shop_greeting_is_used_when_it_says_it_is_a_virtual_assistant() -> None:
+    from app.tenants.models import Tenant
+    from app.voice.openai_live import greeting_instruction
+
+    tenant = Tenant(
+        id="shop",
+        business=BusinessProfile(name="Polar Bear Heating", assistant_name="Sam"),
+        greeting=(
+            "Thanks for calling Polar Bear Heating, this is Sam, the virtual "
+            "assistant. What's going on?"
+        ),
+    )
+    assert greeting_instruction(tenant, Settings()) == tenant.greeting
+
+
+def test_a_shop_greeting_that_drops_the_disclosure_is_not_used(caplog) -> None:
+    """A greeting that sounds like a person would have the assistant answer as one."""
+    from app.tenants.models import Tenant
+    from app.voice.openai_live import greeting_instruction
+
+    caplog.set_level("WARNING")
+    tenant = Tenant(
+        id="shop",
+        business=BusinessProfile(name="Polar Bear Heating", assistant_name="Sam"),
+        greeting="Thanks for calling Polar Bear Heating! How can I help?",
+    )
+    used = greeting_instruction(tenant, Settings())
+    assert used != tenant.greeting
+    assert "virtual assistant" in used  # the standard greeting carries it
+    assert any("does not say the caller is speaking with a virtual assistant" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_no_shop_greeting_uses_the_standard_one() -> None:
+    from app.tenants.models import Tenant
+    from app.voice.openai_live import greeting_instruction
+
+    tenant = Tenant(id="shop", business=BusinessProfile(name="Polar Bear Heating"))
+    assert greeting_instruction(tenant, Settings()) == build_greeting(tenant.business)

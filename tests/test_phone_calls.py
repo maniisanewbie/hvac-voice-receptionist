@@ -1799,3 +1799,21 @@ async def test_a_failed_fallback_hang_up_is_retried_once_at_teardown(caplog) -> 
     messages = [r.getMessage() for r in caplog.records]
     assert any("Fallback hang-up failed" in m for m in messages), messages
     assert service.active_calls() == 0
+
+
+async def test_a_shop_greeting_without_the_disclosure_never_reaches_the_caller() -> None:
+    tenant = make_tenant("default", greeting="Thanks for calling! How can I help?")
+    service, provider = make_service([tenant], default_tenant_id="default")
+    body = incoming_payload("live_greeting_disclosure")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_greeting_disclosure"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert len(voice.greetings) == 1
+    said, _ = voice.greetings[0]
+    assert "virtual assistant" in said
+    assert "How can I help?" not in said
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_greeting_disclosure")

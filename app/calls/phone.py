@@ -49,7 +49,7 @@ from app.tenants.registry import TenantRegistry
 from app.unified_sms.voice_context import apply_shared_memory
 from app.voice.notice import notice_seconds, resolve_recording_notice
 from app.voice.openai_live import (
-    build_greeting,
+    greeting_instruction,
     resolve_greeting_fixture,
     trial_ended_session,
 )
@@ -957,8 +957,7 @@ class PhoneCallService:
         if not running.greeting_sent:
             try:
                 await voice.send_greeting(
-                    running.tenant.greeting
-                    or build_greeting(deps.business, self._settings.prompt_mode),
+                    greeting_instruction(running.tenant, self._settings),
                     event_id=f"greeting_{running.session_id}",
                 )
             except Exception:
