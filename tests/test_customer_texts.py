@@ -429,3 +429,83 @@ async def test_owner_job_reply_separates_saved_decision_and_text(
     assert first == ("Alex accepted." if command == "accept" else "Alex declined.")
     assert wording in delivery
     assert len(calls) == (0 if outcome in {"dry_run", "sms_off"} else 1)
+
+
+# -- read as the customer reads it -----------------------------------------
+
+
+def _request(**values):
+    from app.unified_sms.store import StaffRequest
+
+    base = datetime.now(SHOP_TZ).replace(hour=9, minute=0, second=0, microsecond=0)
+    data = dict(
+        tenant_id="shop-a",
+        request_id="req-00000001",
+        ref="52a0b1c2",
+        phone=CUSTOMER_NUMBER,
+        description="no heat",
+        urgency="routine",
+        status="pending_staff_review",
+        source="voice",
+        created_at=base,
+        booked_for=base + timedelta(days=1),
+        booked_until=base + timedelta(days=1, hours=2),
+    )
+    data.update(values)
+    return StaffRequest(**data)
+
+
+def _contact(**facts):
+    from app.unified_sms.store import Contact
+
+    return Contact(
+        tenant_id="shop-a",
+        phone=CUSTOMER_NUMBER,
+        role="customer",
+        facts=facts,
+        opted_out=False,
+    )
+
+
+def test_a_time_the_caller_asked_for_is_named_as_asked_for_not_as_booked():
+    tenant = shop()
+    text = customer_texts.request_received(
+        tenant, _contact(name="Dana", issue="no heat"), _request()
+    )
+
+    assert "you asked for" in text
+    assert "9-11am" in text
+    assert "book" not in text.lower()
+    assert customer_texts.segments(text) == 1
+
+
+def test_a_blank_saved_issue_falls_through_to_the_call_description():
+    tenant = shop()
+    text = customer_texts.request_received(
+        tenant,
+        _contact(issue="   "),
+        _request(booked_for=None, booked_until=None),
+    )
+
+    assert "Request received: no heat." in text
+    assert "request: request" not in text.lower()
+
+
+def test_the_call_description_stands_in_when_no_issue_was_saved():
+    tenant = shop()
+    text = customer_texts.request_received(
+        tenant, _contact(), _request(booked_for=None, booked_until=None)
+    )
+
+    assert "Request received: no heat." in text
+
+
+def test_a_booking_with_no_time_does_not_say_it_will_text_twice():
+    tenant = shop()
+    text = customer_texts.confirmed(
+        tenant, _contact(), _request(booked_for=None, booked_until=None)
+    )
+
+    assert text.count("text") == 1
+    assert "We will text your arrival window" in text
+    assert customer_texts.segments(text) == 1

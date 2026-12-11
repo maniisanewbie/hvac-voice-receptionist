@@ -141,21 +141,34 @@ def request_received(
     """
     name = _first_name(contact)
     greeting = f"Hi {name}, " if name else ""
-    issue = (what or (contact.facts.get("issue") if contact else "") or "request").strip()
+    issue = next(
+        (
+            value.strip()
+            for value in (
+                what,
+                contact.facts.get("issue") if contact else "",
+                getattr(request, "description", ""),
+            )
+            if value and value.strip()
+        ),
+        "",
+    )
     issue = re.sub(r"^(?:my|our|the)\s+", "", issue, flags=re.IGNORECASE).rstrip(".!?")
     window = window_text(request.booked_for, tenant, request.booked_until)
-    day = day_text(request.booked_for, tenant) if window else ""
+    # A time the caller asked for is named as asked for: listing it beside the
+    # request reads as an appointment the shop has not made yet.
+    asked = f"you asked for {day_text(request.booked_for, tenant)}, {window}" if window else ""
     street = _street(contact.facts.get("service_address") if contact else "")
     for issue_width, street_width in ((40, 30), (28, 22), (18, 0), (12, 0)):
-        parts = [gsm_safe(issue, issue_width)]
-        if window:
-            parts.append(f"{day}, {window}")
+        parts = [gsm_safe(issue, issue_width)] if issue else []
+        if asked:
+            parts.append(asked)
         if street and street_width:
             parts.append(gsm_safe(street, street_width))
+        detail = ": " + ", ".join(parts) if parts else ""
         body = (
-            f"{greeting}{_shop(tenant)}. Request received: "
-            + ", ".join(parts)
-            + ". A tech will text before arriving. Reply to change."
+            f"{greeting}{_shop(tenant)}. Request received{detail}. "
+            "A tech will text before arriving. Reply to change."
         )
         text = gsm_safe(body)
         if fits_one_segment(text):
@@ -169,11 +182,15 @@ def confirmed(tenant: Tenant, contact: Contact | None, request: StaffRequest) ->
     street = _street(contact.facts.get("service_address") if contact else "")
     if window:
         when = f"you're booked for {day_text(request.booked_for, tenant)}, {window}"
+        arrival = "The tech will text before arriving. "
     else:
+        # Without a window the next text carries the arrival window, so the
+        # "tech will text" line would say the same thing twice.
         when = "you're booked. We will text your arrival window"
+        arrival = ""
     where = f" at {street}" if street else ""
     body = (
-        f"{_shop(tenant)}: {when}{where}. The tech will text before arriving. "
+        f"{_shop(tenant)}: {when}{where}. {arrival}"
         f"To change it, reply here or call {_call_number(tenant)}."
     )
     return _fit(body, tenant, contact, request)
