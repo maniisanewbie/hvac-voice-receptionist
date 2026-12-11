@@ -15,6 +15,12 @@ ENV UV_COMPILE_BYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 
+# The commit this image was built from. The build workflow passes it; a local
+# build leaves it "unknown", which the app reports as no build rather than a
+# guessed one.
+ARG BUILD_COMMIT=unknown
+ENV BUILD_COMMIT=$BUILD_COMMIT
+
 WORKDIR /app
 
 # Resolve dependencies before copying the app so this layer caches on the

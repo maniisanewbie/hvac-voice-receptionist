@@ -13,5 +13,5 @@ jobs:
         run: echo "${{ secrets.ACR_PASSWORD }}" | docker login serviceringacr.azurecr.io -u "${{ secrets.ACR_USERNAME }}" --password-stdin
       - name: Build and push
         run: |
-          docker build -t serviceringacr.azurecr.io/servicering-hvac:latest -t "serviceringacr.azurecr.io/servicering-hvac:${GITHUB_SHA::7}" .
+          docker build --build-arg BUILD_COMMIT="${GITHUB_SHA::7}" -t serviceringacr.azurecr.io/servicering-hvac:latest -t "serviceringacr.azurecr.io/servicering-hvac:${GITHUB_SHA::7}" .
           docker push serviceringacr.azurecr.io/servicering-hvac --all-tags

@@ -597,3 +597,21 @@ def test_today_says_nothing_about_demo_mode_for_a_real_line(tmp_path: Path) -> N
 
     assert "Demo mode." not in page.text
     assert "role-play" not in page.text
+
+
+def test_today_names_the_commit_the_image_was_built_from(tmp_path: Path) -> None:
+    """So nobody has to open the cloud console to find out what is deployed."""
+    settings = _settings(tmp_path).model_copy(update={"build_commit": "9015f60"})
+    with _client(settings) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert "Built from commit <code>9015f60</code>" in page.text
+
+
+def test_today_says_when_no_build_commit_was_baked_in(tmp_path: Path) -> None:
+    settings = _settings(tmp_path).model_copy(update={"build_commit": ""})
+    with _client(settings) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert "no build commit was baked in" in page.text
+    assert "Built from commit" not in page.text

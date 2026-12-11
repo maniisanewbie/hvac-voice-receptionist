@@ -70,7 +70,10 @@ fix the reported failure and rerun. A `401 invalid_api_key` requires replacing
 `REALTIME_VOICE_API_KEY` (or the selected tenant's key) with a valid key from the
 same OpenAI project as the SIP destination and webhook.
 
-`GET /health` is a liveness check. `GET /ready` returns 200 with
+`GET /health` is a liveness check that also reports `build`: the short commit the
+image was built from, baked in by the build (`BUILD_COMMIT`). It is `null` on a source
+checkout and on any image built without it, so a missing value means "not recorded",
+never a guessed commit. `GET /ready` returns 200 with
 `status=configured` only when the phone service is running and every enabled
 tenant has the required keys and webhook secret; otherwise 503. It exposes no
 tenant details and checks configuration only, not carrier routing or API access.

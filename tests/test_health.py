@@ -13,7 +13,25 @@ async def test_health() -> None:
         response = await client.get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    body = response.json()
+    assert body["status"] == "ok"
+    # A source checkout has no baked-in commit, and that reads as null rather
+    # than a guessed build.
+    assert body.get("build") in (None, "")
+
+
+async def test_health_reports_the_build_the_image_was_made_from() -> None:
+    """One request tells an operator which commit a live container is running."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    with TestClient(app) as client:
+        app.state.settings = SimpleNamespace(build_commit="9015f60")
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "build": "9015f60"}
 
 
 def test_ready_missing_config_is_503_without_secrets() -> None:

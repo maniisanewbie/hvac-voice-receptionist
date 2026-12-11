@@ -338,11 +338,27 @@ def _today_by_shop(tenants: list[Any], calls: list[Any], now: datetime) -> str:
     )
 
 
-def _deploy_marker_line(deploy_marker: str) -> str:
-    """One line an operator can act on: the value when set, plain words when not."""
-    if deploy_marker in ("", "?"):
-        return "Deploy marker not set on this build: this page cannot say which build it is."
-    return f"Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>."
+def _deploy_marker_line(deploy_marker: str, build_commit: str = "") -> str:
+    """One line an operator can act on: the value when set, plain words when not.
+
+    The build commit answers "which build is this" when the deploy marker does
+    not, so the wording never claims the page cannot say and then says it.
+    """
+    marker_set = deploy_marker not in ("", "?")
+    if build_commit:
+        built = f"Built from commit <code>{e(build_commit)}</code>."
+        if marker_set:
+            return f"Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>. {built}"
+        return f"{built} Deploy marker not set on this build."
+    if marker_set:
+        return (
+            f"Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>. "
+            "Build commit not baked into this image."
+        )
+    return (
+        "Deploy marker not set on this build, and no build commit was baked in: "
+        "this page cannot say which build it is."
+    )
 
 
 def _prompt_mode_line(prompt_mode: str) -> str:
@@ -412,6 +428,7 @@ def render_today(
     recent_source: str = "",
     recording_on: bool = False,
     prompt_mode: str = "product",
+    build_commit: str = "",
 ) -> str:
     """The morning screen: one page, six blocks, read in about twenty seconds."""
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -508,7 +525,7 @@ recent list.</p>
 {money_block}
 <h2>Lights</h2>
 {_lights(db_state, webhook_missing, last_call, now)}
-<p class="muted">{_deploy_marker_line(deploy_marker)}
+<p class="muted">{_deploy_marker_line(deploy_marker, build_commit)}
 {prompt_mode_line}
 Detail behind the lights: <a href="/admin/health">Health</a>.
 The full call log: <a href="/admin/calls">Calls</a>.</p>

@@ -15,7 +15,9 @@
 - SMS reply path ships OFF: `SMS_CHAT_AUTO_REPLY` unset (defaults off) and
   `SMS_CHAT_DRY_RUN` unset (defaults on, so nothing is texted).
 - Keep recording off. See the [recording retention gate](first-client-runbook.md#release-gate-keep-call-recording-off).
-- Health: `GET /health` returns 200; check it after every deploy.
+- Health: `GET /health` returns 200; check it after every deploy. The same response
+  carries `build`, the short commit the image was built from, so it answers "what is
+  running" without opening the cloud console.
 - Chat transcript dry run, no network, $0: `python -m app.sms_chat.dryrun --demo`
 
 Onboarding a real shop (buy the number through acceptance): see
