@@ -234,3 +234,28 @@ def test_dashboard_is_get_only(tmp_path: Path) -> None:
             response = method("/owner", headers=AUTH_COOKIE)
             assert response.status_code == 405
 
+
+
+def test_the_calls_list_says_when_it_stops_before_the_oldest_call(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    reports = [
+        _call_report(caller_number=f"+1555123456{index}") for index in range(55)
+    ]
+    _write_calls(settings.call_log_path, *reports)
+    with _client(settings) as client:
+        response = client.get("/owner", headers=AUTH_COOKIE)
+
+    assert response.status_code == 200
+    assert "Recent calls (55)" in response.text
+    assert "Showing the newest 50 of 55. Older calls are not listed on this page." in (
+        response.text
+    )
+
+
+def test_a_short_calls_list_does_not_carry_the_note(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _write_calls(settings.call_log_path, _call_report())
+    with _client(settings) as client:
+        response = client.get("/owner", headers=AUTH_COOKIE)
+
+    assert "Older calls are not listed on this page." not in response.text

@@ -186,6 +186,14 @@ def _render_tenant_sections(
         tenant_calls = call_groups.get(tenant_id, [])
         tenant_pending = pending_groups.get(tenant_id, [])
         shown = tenant_calls[-MAX_CALLS_SHOWN:][::-1]
+        # The heading counts every call; the list stops at MAX_CALLS_SHOWN. Saying
+        # so keeps an older call from reading as a call that never happened.
+        truncated_note = (
+            f"<p class='muted'>Showing the newest {len(shown)} of {len(tenant_calls)}. "
+            "Older calls are not listed on this page.</p>"
+            if len(tenant_calls) > len(shown)
+            else ""
+        )
         call_items = "".join(_render_call(call) for call in shown)
         call_block = (
             f"<ul class='list'>{call_items}</ul>"
@@ -201,7 +209,7 @@ def _render_tenant_sections(
         sections.append(
             f"{heading}"
             f"<h4>Waiting for you to confirm ({len(tenant_pending)})</h4>{pending_block}"
-            f"<h4>Recent calls ({len(tenant_calls)})</h4>{call_block}"
+            f"<h4>Recent calls ({len(tenant_calls)})</h4>{truncated_note}{call_block}"
         )
     return "".join(sections)
 
