@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from app.agent.intake import AppointmentRequest, AppointmentSlot, CallIntake
 from app.core.config import Settings
@@ -100,14 +101,20 @@ async def owner_events(store, tenant):
 
 
 # -- questions answered from records ---------------------------------------
+def _tomorrow_nine_shop_time() -> datetime:
+    """9am tomorrow in the shop's timezone, as UTC: the fixture must not guess in UTC."""
+    zone = ZoneInfo(shop().business.timezone)
+    tomorrow = datetime.now(zone).date() + timedelta(days=1)
+    local = datetime.combine(tomorrow, time(9, 0), tzinfo=zone)
+    return local.astimezone(UTC)
+
+
 
 
 async def test_owner_asks_what_is_booked_tomorrow_and_gets_the_booking():
     _, agent, _ = make_agent()
     tenant = shop()
-    tomorrow_nine = (datetime.now(UTC) + timedelta(days=1)).replace(
-        hour=14, minute=0, second=0, microsecond=0
-    )
+    tomorrow_nine = _tomorrow_nine_shop_time()
     await agent.record_call(tenant.id, call_report("call-booked", booked_at=tomorrow_nine))
 
     reply = await sms(agent, tenant, OWNER_NUMBER, "what is booked tomorrow")
@@ -318,3 +325,16 @@ async def test_a_customer_text_cannot_use_owner_actions():
 
     assert reply.role == "customer"
     assert "Nothing sent" not in (reply.reply or "")
+
+
+async def test_an_empty_tomorrow_answer_names_tomorrow_not_today():
+    _, agent, _ = make_agent()
+    tenant = shop()
+
+    reply = await sms(agent, tenant, OWNER_NUMBER, "what is booked tomorrow")
+
+    zone = ZoneInfo(tenant.business.timezone)
+    tomorrow = datetime.now(zone).date() + timedelta(days=1)
+    assert reply.reply.splitlines()[0] == (
+        f"Nothing booked for {tomorrow.strftime('%a %b')} {tomorrow.day} yet."
+    )

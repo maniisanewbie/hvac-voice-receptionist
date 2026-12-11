@@ -403,14 +403,18 @@ def answer_from_records(tenant: Tenant, question: str, context: OwnerContext) ->
     )
 
 
+def _asked_day(tenant: Tenant, context: OwnerContext, label: str) -> datetime | None:
+    """The day the owner asked about, so an empty answer still names that day."""
+    if context.now_day is None:
+        return None
+    start_today, start_tomorrow, _ = local_windows(tenant, context.now_day)
+    return start_tomorrow if label == "tomorrow" else start_today
+
+
 def _booked_answer(
     tenant: Tenant, context: OwnerContext, rows: list[StaffRequest], label: str
 ) -> str:
-    day = None
-    if rows:
-        day = rows[0].booked_for
-    elif context.now_day is not None:
-        day = context.now_day
+    day = rows[0].booked_for if rows else _asked_day(tenant, context, label)
     lines = [_header(tenant, day, len(rows))]
     if rows:
         for request in rows[:3]:
