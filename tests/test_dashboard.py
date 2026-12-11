@@ -259,3 +259,22 @@ def test_a_short_calls_list_does_not_carry_the_note(tmp_path: Path) -> None:
         response = client.get("/owner", headers=AUTH_COOKIE)
 
     assert "Older calls are not listed on this page." not in response.text
+
+
+def test_an_empty_page_says_what_it_cannot_show(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    with _client(settings) as client:
+        response = client.get("/owner", headers=AUTH_COOKIE)
+
+    assert response.status_code == 200
+    assert "No calls or pending requests recorded yet." in response.text
+    assert "the carrier's own call log is the record that the phone rang" in response.text
+
+
+def test_a_page_with_calls_does_not_repeat_the_empty_note(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _write_calls(settings.call_log_path, _call_report())
+    with _client(settings) as client:
+        response = client.get("/owner", headers=AUTH_COOKIE)
+
+    assert "carrier's own call log" not in response.text

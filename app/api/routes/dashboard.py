@@ -170,6 +170,15 @@ def _render_call(call: CallReport) -> str:
     )
 
 
+# A quiet page is not proof the phone was quiet: a call cut off before it could be
+# saved leaves nothing here. The carrier's call log is the only record of a ring.
+_SAVED_ONLY = (
+    "<p class='muted'>Calls appear here once they end and their report is saved. "
+    "A call cut off before that, or one the carrier routed elsewhere, does not "
+    "appear: the carrier's own call log is the record that the phone rang.</p>"
+)
+
+
 def _render_tenant_sections(
     calls: list[CallReport],
     pending: list[PendingAppointmentRequest],
@@ -180,7 +189,10 @@ def _render_tenant_sections(
     pending_groups = _by_tenant(pending)
     tenant_ids = sorted({*call_groups, *pending_groups})
     if not tenant_ids:
-        return "<p class='empty'>No calls or pending requests recorded yet.</p>"
+        return (
+            "<p class='empty'>No calls or pending requests recorded yet.</p>"
+            f"{_SAVED_ONLY}"
+        )
     sections = []
     for tenant_id in tenant_ids:
         tenant_calls = call_groups.get(tenant_id, [])
@@ -198,7 +210,7 @@ def _render_tenant_sections(
         call_block = (
             f"<ul class='list'>{call_items}</ul>"
             if call_items
-            else "<p class='empty'>No calls recorded yet.</p>"
+            else f"<p class='empty'>No calls recorded yet.</p>{_SAVED_ONLY}"
         )
         pending_block = (
             _render_pending(tenant_pending)
