@@ -412,6 +412,10 @@ def held_greeting_shops(tenants: list) -> list[str]:
 
     held: list[str] = []
     for tenant in tenants:
+        if getattr(tenant, "greeting_fixture_file", None):
+            # A recorded clip is what plays for this shop, so its greeting text
+            # is not used either way and there is nothing to warn about.
+            continue
         greeting = (getattr(tenant, "greeting", "") or "").strip()
         if greeting and not greeting_discloses(greeting):
             business = getattr(tenant, "business", None)

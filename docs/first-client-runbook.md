@@ -223,7 +223,9 @@ a person, so it is not optional.
 
 If a shop has a pre-recorded greeting clip configured, the clip is what plays
 instead, and its wording is fixed at recording time. Re-recording it is a
-separate, billable step.
+separate, billable step. The app cannot check a clip's words, so the
+virtual-assistant disclosure in that clip is the operator's responsibility; the
+check above covers the spoken greeting only.
 
 ## Phase B - texting, after the number is verified
 

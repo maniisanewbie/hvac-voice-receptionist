@@ -656,3 +656,23 @@ def test_today_says_nothing_about_held_greetings_when_there_are_none(tmp_path: P
 
     assert page.status_code == 200
     assert "Greeting held back" not in page.text
+
+
+def test_today_does_not_warn_about_a_greeting_a_recorded_clip_replaces(tmp_path: Path) -> None:
+    """A shop with its own clip never uses the greeting text, so there is nothing held back."""
+    with _client(_settings(tmp_path)) as client:
+        app.state.tenants = InMemoryTenantRegistry(
+            [
+                Tenant(
+                    id="clipped",
+                    business={"name": "Clipped Heating"},
+                    phone_numbers=("+13175580003",),
+                    greeting="Thanks for calling! How can I help?",
+                    greeting_fixture_file="assets/examples/greeting-acme-en.pcm",
+                )
+            ]
+        )
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert page.status_code == 200
+    assert "Greeting held back" not in page.text
