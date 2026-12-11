@@ -341,6 +341,36 @@ lock is per process, so two replicas could book the same slot for two callers.
 Do not scale past one replica until sessions and quotes move to durable storage
 and booking has a cross-replica guard.
 
+## One call, two carriers
+
+A call is one thing to the caller and two systems to us. OpenAI direct SIP carries
+the call: it decides whether to accept, holds the sideband the assistant speaks
+over, and is the only source of the end signal that writes the report. Telnyx
+carries the leg and its events are acknowledged, not acted on beyond the two
+below. The app stores no mapping between a Telnyx leg id and the OpenAI session,
+so it cannot treat a Telnyx event as the end of a call.
+
+- **`call.answered`** starts the loopback clip (test calls only) and call
+  recording, when each is configured. Both commands carry a `command_id` derived
+  from the action and the leg id, which Telnyx ignores on a repeat, so a
+  redelivered webhook cannot start a second recording or a second playback.
+- **`call.hangup`** changes nothing in the app. The caller hanging up reaches us
+  as an OpenAI end event; that event is what writes the report. If it is lost, the
+  call is ended by `PHONE_MAX_CALL_SECONDS` (or the shop's `max_call_seconds`),
+  which hangs up the leg and reports `max_duration`. A call that looks stuck
+  therefore ends at the cap rather than never: check the carrier's call log for
+  the leg and the calls page for a `max_duration` report before treating it as a
+  fault.
+- **Who hangs up the leg.** Teardown hangs up the leg on every end reason except
+  a caller-ended call, a transfer already requested, and the not-owner, accept
+  failure, attach failure and sideband-lost paths, which transfer or hang up
+  themselves. A transfer in flight is left alone so the caller is not cut off
+  mid-refer.
+- **Recording attach is a separate question.** A recording comes back keyed by
+  Telnyx ids and is matched to a call by the selector in the recording gate above.
+  That match cannot prove the recording belongs to the call when the same caller
+  redials, which is why playback stays behind that gate.
+
 ## What is still manual
 
 - Buying numbers, creating profiles and filing verification are portal work
