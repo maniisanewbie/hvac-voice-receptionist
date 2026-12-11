@@ -577,3 +577,23 @@ def test_today_shows_the_deploy_marker_when_it_is_set(tmp_path: Path, monkeypatc
 
     assert "DEPLOY_BUMP=abc123" in page.text
     assert "not set on this build" not in page.text
+
+
+def test_today_says_when_callers_are_being_told_it_is_a_demo(tmp_path: Path) -> None:
+    """Demo mode changes what a caller hears, so it is on the first screen."""
+    settings = _settings(tmp_path).model_copy(update={"prompt_mode": "demo"})
+    with _client(settings) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert "Demo mode." in page.text
+    assert "asked to role-play a customer" in page.text
+    assert "PROMPT_MODE=product" in page.text
+
+
+def test_today_says_nothing_about_demo_mode_for_a_real_line(tmp_path: Path) -> None:
+    settings = _settings(tmp_path).model_copy(update={"prompt_mode": "product"})
+    with _client(settings) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert "Demo mode." not in page.text
+    assert "role-play" not in page.text

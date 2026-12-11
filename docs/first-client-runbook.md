@@ -188,6 +188,10 @@ the one-question-at-a-time rule is in the `Opening turns:` paragraph of
 `build_live_instructions` in the same file. Changing either changes what every
 caller hears.
 
+Check the mode before the first real call: a deployment running `PROMPT_MODE=demo`
+tells every caller this is a demo line and asks them to role-play a customer. The
+admin Today page says "Demo mode" when it is on, and startup logs a warning.
+
 If a shop has a pre-recorded greeting clip configured, the clip is what plays
 instead, and its wording is fixed at recording time. Re-recording it is a
 separate, billable step.

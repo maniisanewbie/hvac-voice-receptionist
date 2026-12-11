@@ -180,3 +180,43 @@ def test_single_tenant_mode_still_serves_browser_channel(monkeypatch) -> None:
         with client.websocket_connect("/ws/voice") as ws:
             assert ws.receive_json()["type"] == "error"
 
+
+
+async def test_startup_says_out_loud_when_demo_mode_is_on(monkeypatch, tmp_path, caplog) -> None:
+    """A demo-mode deployment must not be quiet about it: it changes what callers hear."""
+    main = import_module("app.main")
+    _stub_phone_stack(monkeypatch, main)
+    settings = Settings(
+        realtime_voice_api_key="test",
+        tenants_file=_tenants_file(tmp_path),
+        tenants_reload_interval_seconds=0.0,
+        prompt_mode="demo",
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    caplog.set_level("WARNING")
+    app = main.create_app()
+    async with main.lifespan(app):
+        pass
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("PROMPT_MODE=demo" in line for line in warnings), warnings
+
+
+async def test_startup_is_quiet_about_prompt_mode_on_a_real_line(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    main = import_module("app.main")
+    _stub_phone_stack(monkeypatch, main)
+    settings = Settings(
+        realtime_voice_api_key="test",
+        tenants_file=_tenants_file(tmp_path),
+        tenants_reload_interval_seconds=0.0,
+        prompt_mode="product",
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    caplog.set_level("WARNING")
+    app = main.create_app()
+    async with main.lifespan(app):
+        pass
+
+    assert not any("PROMPT_MODE=demo" in r.getMessage() for r in caplog.records)

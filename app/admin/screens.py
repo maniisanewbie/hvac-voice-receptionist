@@ -345,6 +345,21 @@ def _deploy_marker_line(deploy_marker: str) -> str:
     return f"Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>."
 
 
+def _prompt_mode_line(prompt_mode: str) -> str:
+    """Say it plainly when every caller is being told this is a demo line.
+
+    Demo mode is not a test flag with no effect: it changes what the caller
+    hears, so it belongs on the screen an operator opens first.
+    """
+    if prompt_mode != "demo":
+        return ""
+    return (
+        "<strong>Demo mode.</strong> Every caller is told this is the demo line and "
+        "asked to role-play a customer. Set <code>PROMPT_MODE=product</code> for a "
+        "shop's real line."
+    )
+
+
 def _lights(
     db_state: str,
     webhook_missing: list[str],
@@ -396,6 +411,7 @@ def render_today(
     period_source: str = "source unavailable",
     recent_source: str = "",
     recording_on: bool = False,
+    prompt_mode: str = "product",
 ) -> str:
     """The morning screen: one page, six blocks, read in about twenty seconds."""
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -474,6 +490,7 @@ def render_today(
         )
     if any(item.shop == "All shops" and item.kind == "trial_usage_unavailable" for item in items):
         trial_note += '<p class="muted">Too many active trials to check on this page.</p>'
+    prompt_mode_line = _prompt_mode_line(prompt_mode)
     body = f"""
 <h1>Today</h1>
 <p class="muted">{e(now.strftime("%A %d %B, %H:%M"))} UTC. Read-only, as of page load.</p>
@@ -492,6 +509,7 @@ recent list.</p>
 <h2>Lights</h2>
 {_lights(db_state, webhook_missing, last_call, now)}
 <p class="muted">{_deploy_marker_line(deploy_marker)}
+{prompt_mode_line}
 Detail behind the lights: <a href="/admin/health">Health</a>.
 The full call log: <a href="/admin/calls">Calls</a>.</p>
 <h2>Memory changes in the last 24 hours</h2>

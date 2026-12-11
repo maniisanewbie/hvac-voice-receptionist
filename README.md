@@ -377,3 +377,8 @@ One codebase, two system-prompt sets, chosen by `PROMPT_MODE` (default `product`
 - `demo`: same agent, same safety, truthfulness and tool rules, plus a demo layer. It says once that this is a demo line and no technician will be sent, runs a normal intake for whatever scenario the caller plays, and explains the product only with the listed true facts. It greets live instead of playing the recorded product greeting.
 
 Set it per deployment (an env var, no code change). An unknown value fails at startup. Tests: `tests/test_prompt_modes.py`.
+
+Demo mode is not silent: it changes what a caller hears, so a deployment running it
+logs a warning at startup and shows "Demo mode" on the admin Today page. A shop's real
+line must run `PROMPT_MODE=product`; leaving it on `demo` means every caller is told
+this is a demo line and asked to role-play a customer.

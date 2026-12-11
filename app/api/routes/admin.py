@@ -438,6 +438,7 @@ async def admin_today(request: Request) -> HTMLResponse:
             period_source=period_source,
             recent_source=panel.call_source,
             recording_on=settings.recording_enabled,
+            prompt_mode=settings.prompt_mode,
         ),
         headers={"Cache-Control": "no-store"},
     )
