@@ -615,14 +615,27 @@ class PhoneCallService:
             )
             self._track(prefetch_availability(deps))
             self._track(restore_call_state(deps))
-            if self._unified_store is not None:
-                await self._preload_shared_memory(tenant, caller, deps)
+            # The contact-memory read feeds the first model turn; the sideband
+            # connect is a network round trip that does not depend on it. Start
+            # the read now and join it with the connect so the caller waits for
+            # the slower of the two instead of both in turn. Nothing reaches the
+            # caller before both finish, so the greeting still sees the memory.
+            memory_task = (
+                self._track(self._preload_shared_memory(tenant, caller, deps))
+                if self._unified_store is not None
+                else None
+            )
 
             try:
                 voice = self._provider.attach(tenant, session_id)
                 with self._timing.measure("attach"):
-                    await voice.start()
+                    if memory_task is None:
+                        await voice.start()
+                    else:
+                        await asyncio.gather(voice.start(), memory_task)
             except Exception as exc:
+                if memory_task is not None and not memory_task.done():
+                    memory_task.cancel()
                 logger.error("Sideband attach failed for %s: %s", session_id, type(exc).__name__)
                 if end_reason == "accept_unknown":
                     await self._reject(tenant, session_id, SIP_TEMPORARILY_UNAVAILABLE)

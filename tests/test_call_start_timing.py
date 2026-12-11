@@ -8,6 +8,7 @@ import asyncio
 
 from app.voice.session import SessionEvent
 from tests.test_phone_calls import (
+    FakeVoice,
     incoming_payload,
     make_service,
     make_tenant,
@@ -30,6 +31,22 @@ PHASES = {
 
 class EmptyStore:
     async def contact(self, tenant_id: str, phone: str):
+        return None
+
+    async def timeline(self, tenant_id: str, phone: str, limit: int = 0):
+        return []
+
+
+class BlockingStore:
+    """A contact store that only answers once the sideband has connected."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.calls = 0
+
+    async def contact(self, tenant_id: str, phone: str):
+        self.calls += 1
+        await self.started.wait()
         return None
 
     async def timeline(self, tenant_id: str, phone: str, limit: int = 0):
@@ -84,3 +101,31 @@ async def test_timing_lines_carry_no_caller_or_shop_content(caplog) -> None:
         assert "+15555550123" not in line
         assert "default HVAC" not in line
         assert line.startswith("call_timing phase=")
+
+
+async def test_contact_memory_does_not_hold_the_sideband_connect() -> None:
+    """The store read and the connect overlap; neither waits out the other.
+
+    The store answers only once `voice.start()` has finished. If the read were
+    awaited before the connect, the connect would never run, the store would
+    never answer, and no greeting would ever be sent.
+    """
+    store = BlockingStore()
+    original_start = FakeVoice.start
+
+    async def start_then_release(self) -> None:
+        await original_start(self)
+        store.started.set()
+
+    FakeVoice.start = start_then_release
+    try:
+        service, voice = await asyncio.wait_for(
+            _run_call("live_overlap", store=store), timeout=5.0
+        )
+    finally:
+        FakeVoice.start = original_start
+
+    assert voice.greetings, "the greeting still went out after the overlapped read"
+    preloads = [s for s in service._timing.samples if s["phase"] == "memory_preload"]
+    assert len(preloads) == 1, "the read ran once, before the greeting"
+    assert store.started.is_set(), "the connect ran while the read was pending"
