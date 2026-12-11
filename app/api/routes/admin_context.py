@@ -497,17 +497,20 @@ def _consent_section(tenant: Tenant, rows: list[Any], csrf: str) -> str:
     )
     return (
         '<h2>Consent ledger</h2>'
-        '<p class="muted">Clear saved memory removes this number\'s saved facts, its text '
-        "thread, its consent row and this shop's change-log rows for that number. It does "
-        "not delete the person: saved call reports, job requests, the shared contact list "
-        "and anything the carrier holds are untouched, so it is not a full erasure.</p>"
+        '<p class="muted">Clear saved memory removes this number\'s saved facts, its stored '
+        "text thread (the conversational memory, not the separate outbound SMS log), its "
+        "consent row and this shop's change-log rows for that number. It does not delete "
+        "the person. Saved call reports, job requests, the outbound SMS log with each "
+        "text's delivery status, the shared contact list and anything the carrier holds are "
+        "untouched, so it is not a full erasure.</p>"
         '<div class="card"><table>'
         "<tr><th>Number</th><th>State</th><th>Opt-in source</th><th>Wording shown</th>"
         f"<th>Opted in</th><th>Events</th><th>Clear</th></tr>{body}</table>"
         '<p class="muted">Kept five years, as the record-keeping rule requires. Clearing '
         "saved memory removes the facts, the thread, the consent row and the change-log rows "
         "for that number together, and says so when the store cannot confirm one of them. "
-        "The client is not deleted.</p></div>"
+        "The client is not deleted, and the separate outbound SMS log keeps the texts the "
+        "shop sent.</p></div>"
     )
 
 
@@ -957,7 +960,12 @@ def _purge_summary(phone: str, removed: dict[str, int]) -> str:
         f"Cleared saved client memory for {phone}: {removed['facts']} facts, "
         f"{removed['messages']} messages and {removed['log']} change-log rows removed."
     ]
-    if removed.get("consent"):
+    if not removed.get("consent_checked", 1):
+        parts.append(
+            "Consent was not checked: no consent store is configured here, so this says "
+            "nothing about whether a consent row exists."
+        )
+    elif removed.get("consent"):
         parts.append("Its consent row was removed.")
     elif removed.get("consent_present"):
         parts.append(
@@ -971,9 +979,10 @@ def _purge_summary(phone: str, removed: dict[str, int]) -> str:
             "saved. Run it again and check the thread before telling anyone it is gone."
         )
     parts.append(
-        "The client's other records are untouched: saved call reports, job requests, the "
-        "shared contact list and anything the carrier holds are not deleted, so this is "
-        "not a full erasure."
+        "The cleared thread is the stored conversational memory, not the separate outbound "
+        "SMS log. The client's other records are untouched: saved call reports, job "
+        "requests, the outbound SMS log and each text's delivery status, the shared contact "
+        "list and anything the carrier holds are not deleted, so this is not a full erasure."
     )
     return " ".join(parts)
 

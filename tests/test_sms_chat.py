@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -813,7 +813,8 @@ def test_the_purge_control_says_it_clears_memory_not_the_client():
     assert "Clear saved memory" in page.text
     assert "Delete client" not in page.text
     assert "not a full erasure" in page.text
-    assert "saved call reports, job requests" in page.text
+    assert "Saved call reports, job requests" in page.text
+    assert "not the separate outbound SMS log" in page.text
 
 
 def test_the_purge_result_names_what_it_cleared_and_what_it_left():
@@ -828,8 +829,45 @@ def test_the_purge_result_names_what_it_cleared_and_what_it_left():
     message = _message(response)
     assert message.startswith(f"Cleared saved client memory for {OWNER}")
     assert "Its consent row was removed." in message
+    assert "the stored conversational memory, not the separate outbound SMS log" in message
+    assert "the outbound SMS log and each text's delivery status" in message
     assert "not a full erasure" in message
     assert "Delete" not in message.replace("DELETE", "")
+
+
+def test_clearing_memory_keeps_the_outbound_text_the_shop_sent():
+    client, _service, store, _consent, tenant = _client_with_consent()
+    asyncio.run(
+        store.claim_outbound(
+            tenant.id, "customer:purge-check:1", OWNER, "we can come Thursday at nine", 1
+        )
+    )
+    post(
+        client,
+        "/admin/context/purge",
+        {"tenant_id": tenant.id, "phone": OWNER, "csrf": _csrf(TOKEN), "confirm": "DELETE"},
+    )
+
+    since = datetime.now(UTC) - timedelta(days=1)
+    assert asyncio.run(store.customer_texts_since(tenant.id, since)) == 1
+    assert asyncio.run(store.timeline(tenant.id, OWNER)) == []
+
+
+def test_without_a_consent_store_the_result_says_consent_was_not_checked():
+    client, _service, store, _consent, tenant = _client_with_consent()
+    app = client.app
+    app.state.sms_chat_consent = None
+    app.state.sms_chat_admin = MemoryAdminService(store, InMemoryMemoryAdminStore(), None)
+    asyncio.run(store.update_facts(tenant.id, OWNER, {"name": "Dana"}))
+    response = post(
+        client,
+        "/admin/context/purge",
+        {"tenant_id": tenant.id, "phone": OWNER, "csrf": _csrf(TOKEN), "confirm": "DELETE"},
+    )
+    message = _message(response)
+    assert "Consent was not checked" in message
+    assert "no consent row was saved" not in message.casefold()
+    assert "consent row was removed" not in message
 
 
 def test_no_consent_row_is_reported_as_none_not_as_removed():

@@ -798,9 +798,13 @@ class MemoryAdminService:
     ) -> dict[str, int]:
         """Clear the saved memory for one sender, and say exactly what that covers.
 
-        This is not a full erasure: call reports, job requests, the shared
+        The thread it clears is the stored conversational memory for that
+        number, not the separate outbound SMS log: the send log keeps the
+        body and delivery status of every text the shop sent. This is not a
+        full erasure: call reports, job requests, that send log, the shared
         contact list and anything the carrier holds are outside it. The counts
-        it returns are only what this store could confirm.
+        it returns are only what this store could confirm, and consent_checked
+        says whether a consent store was consulted at all.
         """
         contact = await self.memory.contact(tenant_id, phone)
         removed = {
@@ -808,6 +812,7 @@ class MemoryAdminService:
             "messages": 0,
             "consent": 0,
             "consent_present": 0,
+            "consent_checked": 0,
             "log": 0,
             "thread_clear": 1,
         }
@@ -836,6 +841,7 @@ class MemoryAdminService:
             stopped_early = True
         removed["thread_clear"] = 0 if stopped_early else 1
         if self.consent is not None:
+            removed["consent_checked"] = 1
             before = await self.consent.get(tenant_id, phone)
             removed["consent_present"] = 1 if before is not None else 0
             await self.consent.purge(tenant_id, phone)
