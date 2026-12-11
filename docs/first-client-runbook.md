@@ -341,6 +341,32 @@ lock is per process, so two replicas could book the same slot for two callers.
 Do not scale past one replica until sessions and quotes move to durable storage
 and booking has a cross-replica guard.
 
+## What the calls page does not show
+
+The calls page is a record of what the app saved about the calls it handled. It
+is not a record of the phone line, and it is not proof that anyone was told
+anything. Before treating an empty or quiet page as "nothing happened", know the
+five edges.
+
+- **A call with no saved report is not on the page.** A hard kill mid-call, a
+  crash in reporting, or a call the carrier routed somewhere else leaves nothing
+  to show. The carrier's own call log is the only record that the phone rang. That
+  is the first place to look when a caller says they rang and the page is empty.
+- **The page shows the newest 50 calls** (the admin calls table shows up to 200).
+  An older call is not lost, it is out of the window; search the shop's records or
+  the carrier log rather than concluding it never happened.
+- **Only what the app sent is recorded.** An alert a person sent by phone, or a
+  text sent from the carrier's portal, does not appear against the call. A call row
+  with no alert means the app sent none; it does not mean nobody was told.
+- **"accepted" is the carrier taking the message, not the phone showing it.** The
+  owner alert records the result of the send, and no delivery receipt is applied
+  to it, so nothing on the page proves it reached a handset. The customer-text and
+  chat paths do apply the carrier's receipts where it sends them, so their status
+  can move past accepted; the owner alert cannot.
+- **The queue folds rows after seven days.** A folded row was never resolved, it
+  only stopped being a task. Anything still wrong after a week belongs in a
+  decision, not in the queue.
+
 ## One call, two carriers
 
 A call is one thing to the caller and two systems to us. OpenAI direct SIP carries
