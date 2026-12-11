@@ -1768,3 +1768,34 @@ async def test_a_failed_hang_up_still_closes_and_reports(caplog) -> None:
     assert any(m.startswith("Call live_hangup_fail ended") for m in messages), messages
     assert any(m.startswith("Phone call ended") for m in messages), messages
     assert service.active_calls() == 0
+
+
+async def test_a_failed_fallback_hang_up_is_retried_once_at_teardown(caplog) -> None:
+    """A line left off the hook bills. One failed hang-up must not be the end of it."""
+    caplog.set_level("INFO")
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    attempts: list[int] = []
+
+    async def hang_up_first_time_raises(self) -> None:
+        self.hang_ups += 1
+        attempts.append(self.hang_ups)
+        if self.hang_ups == 1:
+            raise OSError("carrier refused")
+
+    original = FakeControl.hang_up
+    FakeControl.hang_up = hang_up_first_time_raises
+    try:
+        service._provider.attach = lambda tenant, session_id: (_ for _ in ()).throw(
+            OSError("sideband unavailable")
+        )
+        body = incoming_payload("live_retry_hangup")
+        await service.receive_webhook(body, sign(body))
+        await wait_call(service, "live_retry_hangup")
+    finally:
+        FakeControl.hang_up = original
+
+    control = provider.controls["live_retry_hangup"]
+    assert control.hang_ups == 2, "the hang-up was retried once after it failed"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("Fallback hang-up failed" in m for m in messages), messages
+    assert service.active_calls() == 0

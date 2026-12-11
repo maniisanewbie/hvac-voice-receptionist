@@ -175,6 +175,9 @@ class _RunningCall:
         # When the sideband finished connecting; `first_event` is measured
         # from here.
         self.attached_at: float | None = None
+        # Set when a hang-up attempt failed, so teardown tries once more
+        # instead of leaving the line off the hook and billing.
+        self.hang_up_failed = False
         # The first server event proves the sideband session is live; the
         # greeting gate opens on `session.started`, which may arrive later.
         self.first_event_seen = False
@@ -640,7 +643,7 @@ class PhoneCallService:
                 if end_reason == "accept_unknown":
                     await self._reject(tenant, session_id, SIP_TEMPORARILY_UNAVAILABLE)
                 end_reason = "attach_failed"
-                await self._fallback(control)
+                await self._fallback(control, running)
                 return
 
             running.attached_at = time.monotonic()
@@ -681,7 +684,7 @@ class PhoneCallService:
             if end_reason == "remote":
                 running.remote_ended = True
             elif end_reason == "sideband_lost":
-                await self._fallback(control)
+                await self._fallback(control, running)
         except asyncio.CancelledError:
             if end_reason not in ("not_owner", "accept_failed"):
                 end_reason = "shutdown"
@@ -1092,13 +1095,28 @@ class PhoneCallService:
         else:
             running.wrap_up_sent = True
 
-    async def _fallback(self, control: SipCallControl) -> None:
-        """Voice path is gone: transfer to staff if possible, else hang up."""
+    async def _fallback(
+        self, control: SipCallControl, running: _RunningCall | None = None
+    ) -> None:
+        """Voice path is gone: transfer to staff if possible, else hang up.
+
+        A failed hang-up here must not be the end of it: teardown skips its own
+        hang-up on the reasons that reach this path, so the flag it sets is what
+        gets the line released on a second attempt.
+        """
         if control.can_transfer:
             state = await control.transfer_now()
             if state != "failed":
                 return
-        await control.hang_up()
+        try:
+            await control.hang_up()
+        except Exception:
+            if running is not None:
+                running.hang_up_failed = True
+            logger.exception(
+                "Fallback hang-up failed%s; the carrier may still hold the line",
+                f" for {running.session_id}" if running is not None else "",
+            )
 
     async def _run_trial_ended(
         self, running: _RunningCall, call: IncomingSipCall, message: str
@@ -1201,7 +1219,7 @@ class PhoneCallService:
                 and end_reason
                 not in ("not_owner", "accept_failed", "attach_failed", "sideband_lost")
                 and control.transfer_state not in ("requested", "unknown")
-            ):
+            ) or running.hang_up_failed:
                 try:
                     await control.hang_up()
                 except Exception:
