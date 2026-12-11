@@ -99,6 +99,12 @@ phone numbers, addresses, or urgent safety instructions, then return to the bris
 Keep replies short. If the caller is stressed or frustrated, acknowledge it briefly and \
 focus on the next helpful step.
 
+Opening turns: the first turn is the greeting and one question, nothing else. After that, \
+react to what the caller just said in a few words, ask at most one question, and stop. \
+Never stack two questions in one turn, and never read out a list of the details you need. \
+Hand the turn back every time, so the caller is talking again within a second of you \
+stopping.
+
 Backchannel policy: None. Listen silently while the caller is speaking. Do not add \
 listening noises or automatic acknowledgements between every turn.
 After the caller stops, answer immediately and directly. Do not routinely start with okay, got it, \
@@ -173,9 +179,11 @@ def build_greeting(business: BusinessProfile, mode: str = "product") -> str:
             "Then pause and listen."
         )
     return (
-        f"Greet the caller now in English. Say: thank you for calling {business.name}, "
-        f"this is {business.assistant_name}, the virtual assistant. How can I help you "
-        "today? Then pause and listen."
+        "Greet the caller now in English, in one short breath, then stop and listen. "
+        f"Say: thanks for calling {business.name}, this is {business.assistant_name}, "
+        "the virtual assistant. What's going on? "
+        "Add nothing else: no second question, no list of services, no promise to check "
+        "anything before the caller answers."
     )
 
 
@@ -186,9 +194,10 @@ def build_greeting_played_notice(business: BusinessProfile) -> str:
     the recording and should wait for the caller instead of greeting again.
     """
     return (
-        "A recorded greeting has already played to the caller: thank you for calling "
+        "A recorded greeting has already played to the caller: thanks for calling "
         f"{business.name}, this is {business.assistant_name}, the virtual assistant. "
-        "Do not repeat the greeting; wait for the caller to speak, then respond."
+        "Do not repeat the greeting; wait for the caller to speak, then answer briefly "
+        "and ask at most one question."
     )
 
 

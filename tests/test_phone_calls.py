@@ -282,7 +282,7 @@ async def test_greeting_nudge_sent_once_after_session_started() -> None:
     assert len(voice.greetings) == 1
     text, event_id = voice.greetings[0]
     assert event_id == "greeting_live_greet"
-    assert "thank you for calling default HVAC" in text
+    assert "thanks for calling default HVAC" in text
 
     await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
     await wait_call(service, "live_greet")

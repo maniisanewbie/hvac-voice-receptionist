@@ -170,6 +170,28 @@ budget before launch. No live admission behavior was changed as part of this wor
   logs. The number is either missing from the shop record (A3) or the carrier
   is sending a number nobody claimed.
 
+## What the caller hears first
+
+The first words are short on purpose: the caller should be talking again within
+a second of the greeting ending, not listening to an introduction.
+
+1. The recording notice, when call recording is switched on. A fixed legal
+   line, unchanged by anything here.
+2. The greeting, in the assistant's voice:
+   "Thanks for calling <shop>, this is <assistant>, the virtual assistant.
+   What's going on?"
+3. The caller's answer. The assistant replies in a few words, asks at most one
+   question, and stops again.
+
+The greeting wording lives in `build_greeting` in `app/voice/openai_live.py`;
+the one-question-at-a-time rule is in the `Opening turns:` paragraph of
+`build_live_instructions` in the same file. Changing either changes what every
+caller hears.
+
+If a shop has a pre-recorded greeting clip configured, the clip is what plays
+instead, and its wording is fixed at recording time. Re-recording it is a
+separate, billable step.
+
 ## Phase B - texting, after the number is verified
 
 ### B1. Shared texting number: buy and verify

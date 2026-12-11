@@ -207,6 +207,29 @@ def test_live_persona_and_greeting_use_business_profile() -> None:
     assert "Polar Bear Heating" in greeting and "Sam" in greeting
 
 
+def test_the_opening_is_one_question_and_then_stop() -> None:
+    """The caller should be talking within a second of the greeting ending."""
+    business = BusinessProfile(name="Polar Bear Heating", assistant_name="Sam")
+    greeting = build_greeting(business)
+
+    # One question, so the turn goes straight back to the caller.
+    assert greeting.count("?") == 1
+    assert "the virtual assistant" in greeting  # never claim to be a person
+    assert "then stop and listen" in greeting
+    assert "Add nothing else" in greeting
+    # The old scripted close is gone: it added words before the caller spoke.
+    assert "How can I help you today" not in greeting
+
+
+def test_the_opening_rule_reaches_the_model_instructions() -> None:
+    business = BusinessProfile(name="Polar Bear Heating", assistant_name="Sam")
+    instructions = build_live_instructions(business)
+
+    assert "Opening turns:" in instructions
+    assert "ask at most one question" in instructions
+    assert "Never stack two questions in one turn" in instructions
+
+
 def test_truncate_for_speech_cuts_at_sentence_end() -> None:
     text = "First sentence. Second sentence. " + "x" * 50
     assert truncate_for_speech(text, limit=40) == "First sentence. Second sentence."
