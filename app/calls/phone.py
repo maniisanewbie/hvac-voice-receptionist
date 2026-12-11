@@ -32,6 +32,7 @@ from app.agent.tools.receptionist import prefetch_availability
 from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
 from app.calls.summary import log_call_summary
 from app.calls.trial import TrialUsageUnavailable, decide_trial_call, tenant_trial_usage_seconds
+from app.core.timing import TimingRecorder
 from app.reporting.report import report_call, reporter_for
 from app.scheduling.calendar import calendar_for
 from app.telephony.call import CallContext, SipCallControl
@@ -162,10 +163,21 @@ EndReason = Literal[
 
 
 class _RunningCall:
-    def __init__(self, tenant: Tenant, session_id: str) -> None:
+    def __init__(
+        self, tenant: Tenant, session_id: str, *, received_at: float | None = None
+    ) -> None:
         self.tenant = tenant
         self.session_id = session_id
         self.stop = asyncio.Event()
+        # When the answer webhook was handled. Start-of-call timings are
+        # measured from here, not from the routing decisions that follow it.
+        self.received_at = received_at if received_at is not None else time.monotonic()
+        # When the sideband finished connecting; `first_event` is measured
+        # from here.
+        self.attached_at: float | None = None
+        # The first server event proves the sideband session is live; the
+        # greeting gate opens on `session.started`, which may arrive later.
+        self.first_event_seen = False
         self.remote_ended = False
         self.control: SipCallControl | None = None
         self.started_at = time.monotonic()
@@ -230,6 +242,8 @@ class PhoneCallService:
         self._active: dict[str, _RunningCall] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._teardowns: set[asyncio.Task[None]] = set()
+        # Start-of-call timings, aggregated offline by app.latency_report.
+        self._timing = TimingRecorder()
 
     @property
     def closing(self) -> bool:
@@ -308,6 +322,7 @@ class PhoneCallService:
         self, call: IncomingSipCall, *, tenant: Tenant | None = None
     ) -> bool:
         """Dedupe, route, and admit one incoming call; spawn `_run_call`."""
+        received_at = time.monotonic()
         self._prune_seen()
         if call.session_id in self._seen:
             logger.info("Duplicate incoming-call webhook for session %s", call.session_id)
@@ -451,7 +466,7 @@ class PhoneCallService:
                 min_viable_seconds=self._settings.phone_min_viable_call_seconds,
             )
             if not decision.allowed:
-                running = _RunningCall(resolved, call.session_id)
+                running = _RunningCall(resolved, call.session_id, received_at=received_at)
                 self._active[call.session_id] = running
                 logger.info(
                     "Trial admission denied for call %s (%s)",
@@ -490,7 +505,7 @@ class PhoneCallService:
             self._track(self._reject(resolved, call.session_id, SIP_BUSY_HERE))
             return True
 
-        running = _RunningCall(resolved, call.session_id)
+        running = _RunningCall(resolved, call.session_id, received_at=received_at)
         running.max_call_seconds = trial_cap
         self._active[call.session_id] = running
         logger.info("Routing call %s to tenant %s (%s)", call.session_id, resolved.id, route)
@@ -532,7 +547,8 @@ class PhoneCallService:
             running.control = control
             end_reason = "accept_unknown"
             try:
-                await self._provider.accept(tenant, session_id)
+                with self._timing.measure("accept"):
+                    await self._provider.accept(tenant, session_id)
             except Exception as exc:
                 if (
                     isinstance(exc, APIStatusError)
@@ -573,6 +589,7 @@ class PhoneCallService:
             else:
                 end_reason = "attach_failed"
 
+            self._timing.record("answer_to_accept", running.received_at)
             if running.stop.is_set():
                 end_reason = "shutdown"
                 return
@@ -599,22 +616,12 @@ class PhoneCallService:
             self._track(prefetch_availability(deps))
             self._track(restore_call_state(deps))
             if self._unified_store is not None:
-                try:
-                    async with asyncio.timeout(self._settings.call_state_timeout_seconds):
-                        deps.unified_memory = await apply_shared_memory(
-                            self._unified_store,
-                            tenant.id,
-                            caller,
-                            deps.intake,
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "Unified contact memory preload failed (%s)", type(exc).__name__
-                    )
+                await self._preload_shared_memory(tenant, caller, deps)
 
             try:
                 voice = self._provider.attach(tenant, session_id)
-                await voice.start()
+                with self._timing.measure("attach"):
+                    await voice.start()
             except Exception as exc:
                 logger.error("Sideband attach failed for %s: %s", session_id, type(exc).__name__)
                 if end_reason == "accept_unknown":
@@ -623,6 +630,8 @@ class PhoneCallService:
                 await self._fallback(control)
                 return
 
+            running.attached_at = time.monotonic()
+            self._timing.record("answer_to_attach", running.received_at)
             logger.info("Phone conversation ready: tenant=%s session=%s", tenant.id, session_id)
             end_reason, billed_seconds = await self._run_bridge(running, voice, deps)
             for attempt in range(SIDEBAND_REATTACH_ATTEMPTS):
@@ -671,6 +680,27 @@ class PhoneCallService:
         finally:
             await self._teardown(running, deps, voice, end_reason, billed_seconds)
 
+    async def _preload_shared_memory(
+        self, tenant: Tenant, caller: str | None, deps: AgentDependencies
+    ) -> None:
+        """Fill `deps` from the caller's shared SMS/voice memory, bounded.
+
+        A failed or slow read must not hold the call: the conversation starts
+        without the memory instead, exactly as it did when this read was
+        awaited inline.
+        """
+        try:
+            async with asyncio.timeout(self._settings.call_state_timeout_seconds):
+                with self._timing.measure("memory_preload"):
+                    deps.unified_memory = await apply_shared_memory(
+                        self._unified_store,
+                        tenant.id,
+                        caller,
+                        deps.intake,
+                    )
+        except Exception as exc:
+            logger.warning("Unified contact memory preload failed (%s)", type(exc).__name__)
+
     async def _run_bridge(
         self,
         running: _RunningCall,
@@ -685,6 +715,11 @@ class PhoneCallService:
 
         async def emit(event: VoiceEvent) -> None:
             nonlocal billed, remote_ended, idle_ended
+            if not running.first_event_seen:
+                running.first_event_seen = True
+                if running.attached_at is not None:
+                    self._timing.record("first_event", running.attached_at)
+                self._timing.record("answer_to_first_event", running.received_at)
             if isinstance(event, (TranscriptEvent, DelegationRequestEvent, UsageEvent)):
                 # Caller/agent speech, tool work, or usage: proof the session
                 # is alive. Lifecycle/error events alone are not.
@@ -882,6 +917,7 @@ class PhoneCallService:
         self, running: _RunningCall, voice, deps, fixture_b64: str | None
     ) -> None:
         """Play the greeting, falling back to the spoken nudge, exactly once."""
+        greeting_started = time.monotonic()
         if fixture_b64 is not None:
             try:
                 await voice.send_greeting_fixture(
@@ -915,6 +951,11 @@ class PhoneCallService:
                 running.greeting_sent = True
                 logger.info("Greeting nudge sent for %s", running.session_id)
             running.greeting_delivered.set()
+        self._timing.record(
+            "greeting_send", greeting_started, "ok" if running.greeting_sent else "error"
+        )
+        if running.greeting_sent:
+            self._timing.record("answer_to_greeting", running.received_at)
 
     async def _await_notice(self, running: _RunningCall) -> None:
         """Wait for the notice clip to finish, bounded, before the greeting.
