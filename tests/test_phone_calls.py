@@ -1817,3 +1817,31 @@ async def test_a_shop_greeting_without_the_disclosure_never_reaches_the_caller()
     assert "How can I help?" not in said
     await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
     await wait_call(service, "live_greeting_disclosure")
+
+
+async def test_the_notice_plays_even_when_no_greeting_clip_is_configured(tmp_path) -> None:
+    """Recording without the notice is a caller recorded in silence."""
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x03\x04" * 4800)  # 0.2 s of PCM16
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        recording_enabled=True,
+        recording_notice_file=str(notice),
+        # No greeting fixture: the model greeting follows the notice.
+    )
+    body = incoming_payload("live_notice_only")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_notice_only"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert [event for _clip, event in voice.fixture_plays] == ["notice_live_notice_only"]
+    assert voice.greetings == []  # the greeting waits for the notice to finish
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await asyncio.sleep(0.2)
+    assert len(voice.greetings) == 1
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_notice_only")

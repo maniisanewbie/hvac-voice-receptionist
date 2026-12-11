@@ -761,7 +761,10 @@ class PhoneCallService:
                         else None
                     )
                     notice_playing = False
-                    if notice_b64 is not None and fixture_b64 is not None:
+                    # The notice is required inside the recording whether or not
+                    # the shop also has a pre-recorded greeting: recording on
+                    # with no notice is a caller recorded in silence.
+                    if notice_b64 is not None:
                         try:
                             await voice.send_greeting_fixture(
                                 notice_b64,

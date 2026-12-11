@@ -23,6 +23,7 @@ from app.core.config import DEFAULT_BUSINESS_NAME, Settings
 from app.core.sms_switch import sms_sending_allowed
 from app.tenants.models import Tenant, openai_api_key_for, openai_webhook_secret_for
 from app.tenants.registry import TenantConfigError, load_tenant_registry
+from app.voice.notice import resolve_recording_notice
 
 AUTH_CHECK_TIMEOUT_SECONDS = 15.0
 # The dashboard and the durable stores use Python 3.12 (pyproject, Dockerfile
@@ -231,11 +232,20 @@ def check_environment(settings: Settings) -> EnvContractReport:
     # The three settings that change what a caller experiences, said plainly.
     # They are notes, not problems: each is a decision someone makes on purpose,
     # and this report's job is to make the current answer impossible to miss.
-    notes.append(
-        "call recording is ON: calls are recorded and the notice plays before the greeting"
-        if settings.recording_enabled
-        else "call recording is off"
-    )
+    if settings.recording_enabled:
+        if resolve_recording_notice(settings) is None:
+            problems.append(
+                "RECORDING_ENABLED is on but no readable RECORDING_NOTICE_FILE is "
+                "configured: callers would be recorded with no notice. Add the clip "
+                "or switch recording off."
+            )
+        else:
+            notes.append(
+                "call recording is ON: calls are recorded and the notice plays before "
+                "the greeting"
+            )
+    else:
+        notes.append("call recording is off")
     notes.append(
         "outbound texting is ON: a message can reach a real phone"
         if sms_sending_allowed(settings)

@@ -407,11 +407,14 @@ def test_env_check_says_what_a_caller_would_get() -> None:
     assert report.ok
 
 
-def test_env_check_warns_plainly_when_the_risky_settings_are_on() -> None:
+def test_env_check_warns_plainly_when_the_risky_settings_are_on(tmp_path) -> None:
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x03\x04" * 4800)
     settings = Settings(
         realtime_voice_api_key="k",
         openai_webhook_secret="s",
         recording_enabled=True,
+        recording_notice_file=str(notice),
         sms_outbound_enabled=True,
         prompt_mode="demo",
     )
@@ -421,3 +424,16 @@ def test_env_check_warns_plainly_when_the_risky_settings_are_on() -> None:
     assert "outbound texting is ON" in notes
     assert "PROMPT_MODE=demo" in notes
     assert "role-play a customer" in notes
+
+
+def test_env_check_refuses_recording_with_no_notice_clip() -> None:
+    """Recording without the notice is a caller recorded in silence."""
+    settings = Settings(
+        realtime_voice_api_key="k",
+        openai_webhook_secret="s",
+        recording_enabled=True,
+    )
+    report = check_environment(settings)
+    assert not report.ok
+    assert any("RECORDING_NOTICE_FILE" in problem for problem in report.problems)
+    assert "call recording is ON" not in " | ".join(report.notes)

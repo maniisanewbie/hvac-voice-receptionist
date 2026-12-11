@@ -60,6 +60,13 @@ configuration serving the shop:
   deletion attempts. Confirm removal at the carrier, not only that the link
   stopped working.
 
+If recording is ever switched on, the notice clip must be configured too. The
+notice plays as its own clip before the greeting, whether or not the shop also has
+a pre-recorded greeting, because a notice that only played alongside a recorded
+greeting would leave every other caller recorded in silence. `python -m
+app.preflight --env` refuses to report READY when `RECORDING_ENABLED` is on
+without a readable `RECORDING_NOTICE_FILE`, and startup logs the same error.
+
 Recording-to-call identity is unproven as well. A recording is found afterwards
 by the two numbers and a padded time window, and that window is a search filter,
 not a duration and not an identity. The lookup now attaches a recording only when
