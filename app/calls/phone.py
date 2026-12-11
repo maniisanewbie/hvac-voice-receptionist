@@ -1145,6 +1145,26 @@ class PhoneCallService:
             )
             voice = self._provider.attach(tenant, session_id)
             await voice.start()
+            # A trial-ended call is still a recorded call when recording is on,
+            # so the notice has to be inside it before the sentence.
+            notice_b64 = (
+                resolve_recording_notice(self._settings)
+                if self._settings.recording_enabled
+                else None
+            )
+            if notice_b64 is not None:
+                try:
+                    await voice.send_greeting_fixture(
+                        notice_b64, event_id=f"notice_{session_id}"
+                    )
+                except Exception:
+                    logger.warning(
+                        "Recording notice play failed for trial-ended call %s", session_id
+                    )
+                else:
+                    await self._let_clip_play(
+                        running, notice_seconds(self._settings, notice_b64)
+                    )
             await voice.send_greeting(message, event_id=f"trial-ended-{session_id}")
             await self._let_message_play(running, message)
         except TimeoutError:
@@ -1165,7 +1185,11 @@ class PhoneCallService:
 
     async def _let_message_play(self, running: _RunningCall, message: str) -> None:
         """Wait out the spoken sentence, bounded, so the caller is not cut off."""
-        deadline = time.monotonic() + trial_message_seconds(message)
+        await self._let_clip_play(running, trial_message_seconds(message))
+
+    async def _let_clip_play(self, running: _RunningCall, seconds: float) -> None:
+        """Wait out a clip already playing, bounded, so the caller is not cut off."""
+        deadline = time.monotonic() + max(0.0, seconds)
         while time.monotonic() < deadline:
             if running.stop.is_set():
                 return

@@ -109,6 +109,35 @@ async def test_a_trial_ended_call_hangs_up_even_when_the_greeting_fails(monkeypa
     await service.aclose()
 
 
+async def test_a_trial_ended_call_plays_the_notice_before_the_sentence(
+    monkeypatch, tmp_path
+) -> None:
+    """A recorded call needs the notice inside it, even the last call of a trial."""
+    monkeypatch.setattr(phone_module, "trial_message_seconds", lambda message: 0.0)
+    monkeypatch.setattr(phone_module, "notice_seconds", lambda settings, audio: 0.0)
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x03\x04" * 4800)  # 0.2 s of PCM16
+    tenant = make_tenant("a", phone_numbers=("+15555550001",), trial=ended_trial())
+    service, provider = make_service(
+        [tenant],
+        recording_enabled=True,
+        recording_notice_file=str(notice),
+    )
+    body = incoming_payload("live_trial_notice", to_uri="<tel:+15555550001>")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+    for _ in range(60):
+        await asyncio.sleep(0.02)
+        control = provider.controls.get("live_trial_notice")
+        if control is not None and control.hang_ups:
+            break
+
+    voice = provider.voices["live_trial_notice"]
+    assert [event for _clip, event in voice.fixture_plays] == ["notice_live_trial_notice"]
+    assert [text for text, _ in voice.greetings] == [tenant.trial.ended_message]
+    assert provider.controls["live_trial_notice"].hang_ups == 1
+    await service.aclose()
+
+
 def test_the_message_wait_is_bounded_and_never_zero() -> None:
     assert phone_module.trial_message_seconds("Call the shop.") >= 1.0
     long_message = "word " * 400

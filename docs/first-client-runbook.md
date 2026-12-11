@@ -63,7 +63,8 @@ configuration serving the shop:
 If recording is ever switched on, the notice clip must be configured too. The
 notice plays as its own clip before the greeting, whether or not the shop also has
 a pre-recorded greeting, because a notice that only played alongside a recorded
-greeting would leave every other caller recorded in silence. `python -m
+greeting would leave every other caller recorded in silence. The same notice plays
+before the trial-ended sentence, since that call is recorded too. `python -m
 app.preflight --env` refuses to report READY when `RECORDING_ENABLED` is on
 without a readable `RECORDING_NOTICE_FILE`, and startup logs the same error.
 
