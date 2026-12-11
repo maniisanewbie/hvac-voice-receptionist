@@ -128,9 +128,11 @@ budget before launch. No live admission behavior was changed as part of this wor
 ### A2. Assign the voice connection
 
 - **Who:** us. Telnyx, the number's voice settings, connection `openai-sip`.
-- **Cost:** $0 to assign. Calls are billed per minute by Telnyx and by OpenAI;
-  the measured all-in figure on the toll-free trial was about $0.067 per
-  minute including the model.
+- **Cost:** $0 to assign. Calls are billed per minute by Telnyx and by OpenAI.
+  On a local number a 20-second test call is about two cents; the arithmetic is
+  in A5. The toll-free trial line measured about $0.067 per minute all-in, which
+  is a dearer inbound rate than a local number and is kept here as its own
+  number, not as the figure to budget on.
 - **If skipped:** the number rings into nothing and the app never sees the
   call. This is the most common way a new number looks "broken". Our own
   877-690-0871 is in exactly that state today: active, connection "-", so it
@@ -162,7 +164,20 @@ budget before launch. No live admission behavior was changed as part of this wor
 ### A5. Call test
 
 - **Who:** us, with the Owner's phone.
-- **Cost:** about $0.07 for the minute.
+- **Cost:** about two cents for a 20-second call on a local number, worked out
+  rather than measured:
+  - OpenAI voice, GPT-Live: 20 s = 0.3333 min x $0.05/min = **$0.0167**. The rate
+    is OpenAI's published active rate for the model, read from their pricing
+    page, not a line from our billing page. GPT-Live bills per second.
+  - Telnyx inbound leg: **$0.0032**. Telnyx bills in 60/60 increments, so a
+    20-second call is charged as a full minute; $0.0032/min is their published
+    US inbound floor. Our account's exact per-number rate has not been read, so
+    this leg is the estimate.
+  - Total: **$0.0199**, about 2 cents, 84% of it OpenAI. For the full one-minute
+    test this step describes, about **5.3 cents**; each further minute adds about
+    the same (OpenAI $0.05 + Telnyx $0.0032).
+  - Not included: the number's monthly fee (roughly $1/month, charged whether or
+    not anyone calls) and call recording (~$0.002/min, off today).
 - **What to check:** a mobile calls the shop number and talks for a minute.
   The greeting and business details are the shop's own, the call log shows the
   call, and the report lands for that shop.
