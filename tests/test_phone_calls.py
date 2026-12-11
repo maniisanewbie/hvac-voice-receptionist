@@ -1735,3 +1735,36 @@ async def test_a_missing_notice_clip_still_greets(tmp_path) -> None:
     await voice.queue.put(SessionEvent(kind="fixture_played"))
     await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
     await wait_call(service, "live_notice_missing")
+
+
+async def test_a_failed_hang_up_still_closes_and_reports(caplog) -> None:
+    """The worst moment to lose the report is when the line may still be up."""
+    caplog.set_level("INFO")
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=0.3,
+        phone_min_viable_call_seconds=0.0,
+    )
+
+    async def hang_up_raises(self) -> None:
+        self.hang_ups += 1
+        raise OSError("carrier refused")
+
+    original = FakeControl.hang_up
+    FakeControl.hang_up = hang_up_raises
+    try:
+        body = incoming_payload("live_hangup_fail")
+        await service.receive_webhook(body, sign(body))
+        await wait_call(service, "live_hangup_fail")
+    finally:
+        FakeControl.hang_up = original
+
+    voice = provider.voices["live_hangup_fail"]
+    assert provider.controls["live_hangup_fail"].hang_ups == 1  # it was attempted
+    assert voice.closed, "the sideband is still closed after a failed hang-up"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("Hang-up failed" in m for m in messages), messages
+    assert any(m.startswith("Call live_hangup_fail ended") for m in messages), messages
+    assert any(m.startswith("Phone call ended") for m in messages), messages
+    assert service.active_calls() == 0

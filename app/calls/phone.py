@@ -1202,7 +1202,16 @@ class PhoneCallService:
                 not in ("not_owner", "accept_failed", "attach_failed", "sideband_lost")
                 and control.transfer_state not in ("requested", "unknown")
             ):
-                await control.hang_up()
+                try:
+                    await control.hang_up()
+                except Exception:
+                    # The line may still be up and billing. Say so loudly, and
+                    # carry on: the sideband still has to close and the report
+                    # still has to be written, or the owner sees nothing at all.
+                    logger.exception(
+                        "Hang-up failed for %s; the carrier may still hold the line",
+                        running.session_id,
+                    )
         if voice is not None:
             try:
                 await voice.close()
