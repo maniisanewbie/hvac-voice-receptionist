@@ -304,14 +304,23 @@ call.
   recent order attempts with their references and statuses; `unconfirmed` means
   the outcome is genuinely unknown, and it is reconciled in Telnyx by reference.
 - **The checklist row after a purchase.** Writing the step is a second write
-  after the carrier has already answered, so a restart in between leaves a
-  confirmed order with the step still reading not done. The page reads the
-  checklist together with the order rows: a confirmed order shows the step as
-  done, labelled as coming from the carrier order record with its reference. The
-  step is not rewritten by that page view, so the record keeps saying where the
-  state came from. A number with any recorded order attempt also comes back from
-  a search without a buy form, so the only path to a second order for it is a
-  person ignoring the reference.
+  after the carrier has already answered. A restart between the two leaves a
+  confirmed order with the step still reading not done, and so does any other
+  failed step write: the helper that saves the step swallows every failure and
+  only reports it. The page reads the checklist together with the order rows: a
+  confirmed order shows the step as done, labelled as coming from the carrier
+  order record with its reference, and the page says the step write did not
+  land. The step is not rewritten by that page view, so the record keeps saying
+  where the state came from. A number with a recorded order attempt also comes
+  back from a search without a buy form, so the only path to a second order for
+  it is a person ignoring the reference.
+- **The order rows behind that page are the latest ten.** The reconciliation and
+  the suppressed buy form both read the shop's ten most recent order attempts. An
+  attempt older than those is not on the page: the number can still show a buy
+  form, and the checklist can still read not done. The durable claim still
+  refuses the order, so nothing is bought twice, but the page reads as though a
+  second order were possible. Check Telnyx Number Orders for a shop with a long
+  order history before concluding a number was never attempted.
 - **Price quotes.** Held in process memory for ten minutes. After a restart the
   buy form says nothing was bought and asks for a fresh search. That is the
   intended failure: a quote this process cannot vouch for must not authorise a

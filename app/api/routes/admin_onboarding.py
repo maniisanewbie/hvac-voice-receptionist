@@ -463,10 +463,9 @@ def _reconciled_rows(
             }
         )
     note = (
-        f"The checklist step for the number purchase had not been written, but Telnyx "
-        f"confirms order {reference} for {number}. That is what a restart between the "
-        "carrier's answer and the checklist write leaves behind. The step is shown as done "
-        "from the order record; search again only if the order is wrong."
+        f"The checklist step for the number purchase was never written, but Telnyx "
+        f"confirms order {reference} for {number}. The step is shown as done from the order "
+        "record; search again only if the order is wrong."
     )
     return reconciled, note
 

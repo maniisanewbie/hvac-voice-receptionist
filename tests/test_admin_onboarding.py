@@ -807,7 +807,7 @@ async def test_purchase_rechecks_exact_number_and_every_term(monkeypatch, field,
 
 
 async def test_a_confirmed_order_the_checklist_lost_still_reads_as_bought():
-    """A restart between the carrier's answer and the checklist write leaves the step undone."""
+    """The step write can be lost; the order row still shows the number as bought."""
     app, tenant = build()
     app.state.setup_store.orders["+13175550142"] = (
         tenant.id,
@@ -820,7 +820,7 @@ async def test_a_confirmed_order_the_checklist_lost_still_reads_as_bought():
 
     assert page.status_code == 200
     assert "from the carrier order record, reference servicering-abc123" in page.text
-    assert "restart between the carrier" in page.text and "the checklist write leaves" in page.text
+    assert "checklist step for the number purchase was never written" in page.text
     assert "Number bought</strong> &middot; not done" not in page.text
 
 
