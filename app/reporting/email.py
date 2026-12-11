@@ -13,12 +13,16 @@ configuring a recipient alone never sends traffic.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import smtplib
 import ssl
+from datetime import UTC, datetime
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Any
 
+from app.reporting.emergency import alert_outcome_text, recorded_alert_status
 from app.reporting.report import CallReport
 
 logger = logging.getLogger(__name__)
@@ -59,6 +63,13 @@ def build_message(
         f"Urgency: {_field(intake.urgency)}"
         + (f" — {intake.urgency_reason}" if intake.urgency_reason else ""),
     ]
+    alert = recorded_alert_status(intake)
+    if (
+        alert not in {"not_requested", "not_recorded"}
+        or intake.urgency == "emergency"
+        or intake.safety_hazard
+    ):
+        lines.append(f"Owner alert: {alert_outcome_text(alert)}")
     if intake.appointment is not None:
         lines.append(f"Preferred window: {intake.appointment.preferred_window}")
         if report.appointment_calendar_ref:
@@ -139,6 +150,34 @@ def split_recipients(raw: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def deliverable_recipients(to: list[str], settings: Any) -> list[str]:
+    """Drop carrier email-to-SMS gateway addresses while texting is switched off.
+
+    An email to 3175550100@txt.att.net lands on a phone as a text, so it has to
+    obey the same switch as every other text. Ordinary addresses are untouched.
+    """
+    from app.core.sms_switch import (
+        is_blocked_recipient,
+        is_carrier_gateway,
+        sms_sending_allowed,
+    )
+
+    # A re-registered gateway domain is a stranger's inbox, so it is dropped in
+    # both switch states, not only while texting is off.
+    allowed = [address for address in to if not is_blocked_recipient(address)]
+    if len(allowed) != len(to):
+        logger.warning("Dropped %d blocked recipient(s)", len(to) - len(allowed))
+    if sms_sending_allowed(settings):
+        return allowed
+    kept = [address for address in allowed if not is_carrier_gateway(address)]
+    if len(kept) != len(to):
+        logger.warning(
+            "Held %d carrier gateway recipient(s): texting is switched off",
+            len(to) - len(kept),
+        )
+    return kept
+
+
 def email_reporter_from_settings(settings: Any) -> EmailCallReporter | None:
     """Platform-level email reporter from env settings; None when unconfigured.
 
@@ -148,7 +187,7 @@ def email_reporter_from_settings(settings: Any) -> EmailCallReporter | None:
     """
     if settings.report_email_to is None:
         return None
-    to = split_recipients(settings.report_email_to)
+    to = deliverable_recipients(split_recipients(settings.report_email_to), settings)
     if not to:
         return None
     username = settings.smtp_username or ""
@@ -170,3 +209,125 @@ def email_reporter_from_settings(settings: Any) -> EmailCallReporter | None:
         port=settings.smtp_port,
         dry_run=dry_run,
     )
+
+# -- owner alerts by email ------------------------------------------------
+# The alert channel beside the text message: same facts, one shop address,
+# dry run by default, and the attempt logged so the admin sees the result.
+
+ACCEPTED = "accepted"
+DRY_RUN = "dry_run"
+DISABLED = "disabled"
+FAILED = "failed"
+PARTIAL = "partial"
+
+
+def alert_email(report: CallReport, link: str | None) -> tuple[str, str]:
+    """Subject and plain-text body: the same facts the alert text carries."""
+    intake = report.intake
+    flag = {"emergency": "EMERGENCY", "urgent": "URGENT"}.get(intake.urgency or "", "")
+    if not flag and report.caller_is_new:
+        flag = "New caller"
+    subject_bits = [part for part in (flag, report.business_name) if part]
+    subject = " - ".join(subject_bits) + ": " + (intake.issue_summary or "a call")
+    lines = [
+        f"{flag + ': ' if flag else ''}{report.business_name} needs a person.",
+        "",
+        f"Customer: {intake.caller_name or 'name not given'}",
+        f"Callback: {intake.callback_phone or report.caller_number or 'not given'}",
+        f"Address: {intake.service_address or 'not given'}",
+        f"Issue: {intake.issue_summary or 'not given'}",
+    ]
+    if intake.urgency:
+        lines.append(f"Urgency: {intake.urgency}")
+    if intake.safety_hazard:
+        lines.append(f"Safety: {intake.safety_hazard}")
+    if intake.message_for_staff:
+        lines.append(f"Message for the shop: {intake.message_for_staff}")
+    if report.summary:
+        lines += ["", report.summary]
+    if link:
+        lines += ["", f"Recording of the call: {link}", "This link works for one day."]
+    lines += ["", f"Call ended {report.ended_at.strftime('%a %d %b, %I:%M %p UTC')}."]
+    return subject, "\n".join(lines)
+
+
+def _sink_write(path: str, row: dict) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+async def send_owner_email(
+    settings, tenant, key: str, subject: str, body: str
+) -> str:
+    """One attempt per recipient, no retries. Returns a status the admin can read.
+
+    Each recipient is tried on its own, so one dead mailbox cannot hide the
+    other. The sink row carries a result for every address, which is how a
+    bounce becomes visible in the admin instead of disappearing.
+    """
+    route = getattr(tenant, "owner_email", None)
+    if route is None or not route.enabled or not route.alerts:
+        return DISABLED
+    recipients = route.recipients() if hasattr(route, "recipients") else [route.address]
+    recipients = deliverable_recipients(list(recipients), settings)
+    if not recipients:
+        return DISABLED
+    if not getattr(settings, "owner_email_enabled", False):
+        return DISABLED
+    row = {
+        "at": datetime.now(UTC).isoformat(),
+        "tenant": tenant.id,
+        "key": key,
+        "subject": subject,
+        "body": body,
+    }
+    sink = getattr(settings, "owner_email_sink_path", None)
+    dry_run = getattr(settings, "owner_email_dry_run", True) or not getattr(
+        settings, "smtp_host", None
+    )
+    results: list[dict[str, str]] = []
+    for address in recipients:
+        if dry_run:
+            results.append({"to": address, "status": DRY_RUN})
+            continue
+        message = EmailMessage()
+        message["From"] = settings.smtp_from or address
+        message["To"] = address
+        message["Subject"] = subject
+        message.set_content(body)
+        try:
+            await asyncio.to_thread(_deliver, settings, message)
+        except Exception as exc:
+            logger.warning("Owner email to one address failed (%s)", type(exc).__name__)
+            results.append({"to": address, "status": FAILED, "error": str(exc)[:200]})
+            continue
+        results.append({"to": address, "status": ACCEPTED})
+    overall = _overall([item["status"] for item in results])
+    if sink:
+        await asyncio.to_thread(
+            _sink_write, str(sink), {**row, "status": overall, "results": results}
+        )
+    return overall
+
+
+def _deliver(settings, message: EmailMessage) -> None:
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=20) as smtp:
+        if getattr(settings, "smtp_starttls", True):
+            smtp.starttls()
+        if getattr(settings, "smtp_username", None):
+            smtp.login(settings.smtp_username, settings.smtp_password or "")
+        smtp.send_message(message)
+
+
+def _overall(statuses: list[str]) -> str:
+    """One word for the call record: did the alert reach anyone?"""
+    accepted = statuses.count(ACCEPTED)
+    if accepted == len(statuses):
+        return ACCEPTED
+    if DRY_RUN in statuses:
+        return DRY_RUN
+    if accepted:
+        return PARTIAL
+    return FAILED

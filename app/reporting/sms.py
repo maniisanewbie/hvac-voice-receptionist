@@ -3,12 +3,22 @@
 import asyncio
 import hashlib
 import logging
+from datetime import timedelta
 from weakref import WeakValueDictionary
 
 from httpx import AsyncClient
 
+from app.core.sms_switch import sms_sending_allowed
 from app.owner_sms_store import OwnerSmsStore, binding_for
-from app.reporting.sms_text import SUMMARY_SMS_LIMIT, sms_text, summary_sms
+from app.reporting.email import alert_email, send_owner_email
+from app.reporting.recordings import get_index, index_for
+from app.reporting.sms_text import (
+    SUMMARY_SMS_LIMIT,
+    alert_sms,
+    sms_text,
+    summary_sms,
+    wants_recording_link,
+)
 
 logger = logging.getLogger(__name__)
 SMS_URL = "https://api.telnyx.com/v2/messages"
@@ -29,6 +39,8 @@ def introduction(tenant):
 
 async def send_owner_sms(settings, tenant, key, text):
     """First attempted text introduces the contact, without choosing its saved name."""
+    if not sms_sending_allowed(settings):
+        return "disabled"
     if (
         not settings.owner_sms_enabled
         or settings.owner_sms_dry_run
@@ -57,6 +69,8 @@ async def send_owner_sms(settings, tenant, key, text):
 
 
 async def _send_owner_sms(settings, tenant, key, text):
+    if not sms_sending_allowed(settings):
+        return "disabled"
     route = tenant.owner_sms
     if not settings.owner_sms_enabled or not tenant.enabled or not route.enabled:
         return "disabled"
@@ -132,13 +146,53 @@ class SmsCallReporter:
         self._sender = tenant.owner_sms.number
         self._dry_run = settings.owner_sms_dry_run
 
+    async def _recording_link(self, report) -> str | None:
+        """A one-segment link to the call recording, when this call earns one.
+
+        Nothing is created or sent while recording is switched off, so the
+        owner never receives a link to audio that does not exist.
+        """
+        if not self.settings.recording_enabled or not wants_recording_link(report):
+            return None
+        base = (self.settings.public_base_url or "").rstrip("/")
+        index = get_index() or index_for(self.settings)
+        if not base or index is None:
+            logger.info("Recording link skipped: no public base URL or store configured")
+            return None
+        ended = report.ended_at
+        started = ended - timedelta(seconds=(report.billed_seconds or 0) + 5)
+        try:
+            async with asyncio.timeout(self.settings.call_state_timeout_seconds):
+                link = await index.ensure_link(
+                    self.tenant.id,
+                    report.call_id,
+                    from_number=report.caller_number,
+                    to_number=report.called_number,
+                    started_at=started,
+                    ended_at=ended + timedelta(seconds=30),
+                    ttl_seconds=self.settings.recording_link_ttl_seconds,
+                )
+        except Exception as exc:
+            logger.warning("Recording link unavailable (%s)", type(exc).__name__)
+            return None
+        return f"{base}/r/{link.code}"
+
     async def report(self, report):
         if report.tenant_id != self.tenant.id:
             return "held_tenant"
         if not self.tenant.owner_sms.summaries:
             return "disabled"
+        link = await self._recording_link(report)
+        text = alert_sms(report, link) if link else summary_sms(report)
         status = await send_owner_sms(
-            self.settings, self.tenant, "summary:" + report.call_id, summary_sms(report)
+            self.settings, self.tenant, "summary:" + report.call_id, text
+        )
+        report.delivery_status["sms"] = status
+        # The same alert goes by email when the shop turned that channel on. Each
+        # attempt is recorded on the call, so the admin sees both results side by side.
+        subject, body = alert_email(report, link)
+        report.delivery_status["email"] = await send_owner_email(
+            self.settings, self.tenant, "summary:" + report.call_id, subject, body
         )
         if status == "accepted":
             try:

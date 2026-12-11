@@ -8,17 +8,15 @@ agent. Tenants without the block are unaffected. Caps are never extended.
 from __future__ import annotations
 
 import asyncio
-import logging
+import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from app.core.config import Settings
 from app.tenants.models import TrialConfig
 
-logger = logging.getLogger(__name__)
-
 TRIAL_LOOKUP_TIMEOUT_SECONDS = 3.0
-TRIAL_LOOKUP_REPORT_LIMIT = 500
+TRIAL_LOOKUP_REPORT_LIMIT = 1000
 
 
 @dataclass(frozen=True)
@@ -69,47 +67,47 @@ def decide_trial_call(
 
 
 def _aware(value: datetime) -> datetime:
-    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
-def _sum_billed(calls, tenant_id: str, since: datetime) -> float:
-    since = _aware(since)
-    return sum(
-        call.billed_seconds or 0.0
-        for call in calls
-        if call.tenant_id == tenant_id and _aware(call.ended_at) >= since
-    )
+class TrialUsageUnavailable(RuntimeError):
+    """Saved records cannot support a reliable trial usage read."""
 
 
 async def tenant_trial_usage_seconds(
-    settings: Settings, tenant_id: str, since: datetime
+    settings: Settings, tenant_id: str, since: datetime, *, until: datetime | None = None
 ) -> float:
-    """Billed seconds for the tenant since `since`; Postgres first, JSONL fallback.
-
-    Raises when neither source answers; the caller applies its fail-safe.
-    """
+    """Saved phone and browser usage for one tenant. No reset-prone fallback."""
+    from app.reporting.outbox import ReportOutbox
     from app.reporting.report import CallReport
 
-    if settings.call_state_database_url is not None:
-        from app.reporting.outbox import ReportOutbox
-
-        try:
-            async with asyncio.timeout(TRIAL_LOOKUP_TIMEOUT_SECONDS):
-                stored = await ReportOutbox(
-                    settings.call_state_database_url.get_secret_value()
-                ).recent_reports(TRIAL_LOOKUP_REPORT_LIMIT)
-            return _sum_billed(
-                [CallReport.model_validate(item) for item in stored], tenant_id, since
+    dsn = settings.call_state_database_url
+    if dsn is None:
+        raise TrialUsageUnavailable("No durable report store; a local file can reset on deploy.")
+    retention_days = settings.report_retention_days
+    end = until or datetime.now(UTC)
+    if (end - _aware(since)).total_seconds() >= retention_days * 86400:
+        raise TrialUsageUnavailable("The trial starts outside the report retention window.")
+    try:
+        async with asyncio.timeout(TRIAL_LOOKUP_TIMEOUT_SECONDS):
+            stored = await ReportOutbox(dsn.get_secret_value()).reports_in_period(
+                _aware(since), end, tenant_id=tenant_id, limit=TRIAL_LOOKUP_REPORT_LIMIT + 1
             )
-        except Exception as exc:
-            logger.warning(
-                "Trial usage Postgres lookup failed for %s (%s); trying JSONL",
-                tenant_id,
-                type(exc).__name__,
-            )
-    from app.api.routes.dashboard import _read_models
-
-    calls, _ = await asyncio.to_thread(
-        _read_models, settings.call_log_path, CallReport.model_validate_json
-    )
-    return _sum_billed(calls, tenant_id, since)
+            if len(stored) > TRIAL_LOOKUP_REPORT_LIMIT:
+                raise TrialUsageUnavailable("The trial exceeds the safe reporting limit.")
+            reports = [CallReport.model_validate(item) for item in stored]
+    except TrialUsageUnavailable:
+        raise
+    except Exception as exc:
+        raise TrialUsageUnavailable("The durable trial report read did not complete.") from exc
+    total = 0.0
+    for call in reports:
+        if call.tenant_id != tenant_id:
+            raise TrialUsageUnavailable("A saved report has inconsistent shop attribution.")
+        duration = call.billed_seconds
+        if duration is None or not math.isfinite(duration) or duration < 0:
+            raise TrialUsageUnavailable(f"At least one saved {call.channel} duration is unknown.")
+        total += duration
+    if not math.isfinite(total):
+        raise TrialUsageUnavailable("The saved durations do not produce a finite total.")
+    return total

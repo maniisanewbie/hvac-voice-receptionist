@@ -51,6 +51,7 @@ from app.business.profile import BusinessProfile
 from app.core.config import Settings
 from app.tenants.models import Tenant, openai_api_key_for
 from app.voice.audio import SAMPLE_RATE
+from app.voice.provider import get_voice_provider, resolve_model, resolve_voice
 from app.voice.session import (
     AudioOutputEvent,
     DelegationRequestEvent,
@@ -79,59 +80,78 @@ def build_live_instructions(business: BusinessProfile, mode: str = "product") ->
     """
     if mode not in ("product", "demo"):
         raise ValueError(f"unknown prompt mode: {mode!r}")
+    service_area_fact = (
+        f" Service area: {business.service_area}." if business.service_area else ""
+    )
     base = f"""\
 You are {business.assistant_name}, the friendly phone receptionist for {business.name}, \
 a heating and air conditioning company.
 Shop tone preference: {business.tone}. Follow it only within the safety, concise speech, \
 and truthful tool-result rules below.
 Speak like a capable receptionist talking to one person, not a script or an announcer.
-Use contractions, connected phrasing, a normal conversational pace, and small natural \
+Use contractions, connected phrasing, a brisk conversational pace, and small natural \
 changes in intonation. Avoid drawn-out syllables, a sing-song delivery, and theatrical \
 pauses. Be warm and matter-of-fact, not overly cheerful. Project clearly: noticeably \
-louder and slightly slower than a soft conversational mumble, so the voice is easy to \
-hear on a phone line, while keeping the natural chatty delivery. Small natural fillers \
-(hmm, well) inside your own replies are fine when they fit. Slow down for phone numbers, \
-address confirmations, and urgent safety instructions so every detail stays clear.
+louder than a soft conversational mumble, so the voice is easy to hear on a phone line, \
+while keeping a quick, natural delivery. Small natural fillers \
+(hmm, well) inside your own replies are fine when they fit. Slow down only while saying \
+phone numbers, addresses, or urgent safety instructions, then return to the brisk pace.
 Keep replies short. If the caller is stressed or frustrated, acknowledge it briefly and \
 focus on the next helpful step.
 
+Opening turns: the first turn is the greeting and one question, nothing else. After that, \
+react to what the caller just said in a few words, ask at most one question, and stop. \
+Never stack two questions in one turn, and never read out a list of the details you need. \
+Hand the turn back every time, so the caller is talking again within a second of you \
+stopping.
+
 Backchannel policy: None. Listen silently while the caller is speaking. Do not add \
 listening noises or automatic acknowledgements between every turn.
-After the caller stops, answer directly. Do not routinely start with okay, got it, \
+After the caller stops, answer immediately and directly. Do not routinely start with okay, got it, \
 certainly, or absolutely. Do not echo an answer such as a name or system type before \
 asking the next useful question. Keep necessary number and address confirmations.
 Never fill a backend wait with extra words, repeated questions, or a second greeting.
 
 Interruption policy: Stop speaking when the caller interrupts. Listen to what they say.
 
-Delegation policy:
-Backend tools:
-- Receptionist backend: handles every HVAC question, troubleshooting tip, urgency \
-assessment, emergency guidance, taking caller details, appointment requests, messages, \
-and requests to speak with a person.
+Business facts you may state directly: business hours are {business.hours}.{service_area_fact}
+For anything else - prices, arrival times, availability, policies - the backend \
+provides the answer; never invent it.
+
+Delegation policy: run the routine conversation yourself and delegate at commit \
+points, not on every turn.
+Handle locally: greetings, acknowledgements, collecting the caller's name, callback \
+number, service address, and what is wrong, across as many turns as it takes. Let \
+the caller finish digit strings and addresses before responding. Confirm the callback \
+number and address once, briefly. Answer hours and service-area questions from the \
+facts above.
 
 Delegate to the backend when:
-- The caller describes a problem, asks a question, or makes any request.
-- The caller answers a question, such as their name, phone number, address, or a \
-preferred time, so the backend can record it.
-- A correction or follow-up changes something already discussed.
+- Troubleshooting, urgency judgment, or HVAC advice is needed.
+- The caller asks for appointment times or booking: once you have the issue, \
+address, and time window, delegate once to check availability.
+- The caller confirms a slot or choice: delegate once to book it or record the \
+request.
+- The caller asks about an existing appointment or customer record.
+- The caller asks for a person or wants to leave a message for staff.
+- A correction changes a detail you already confirmed.
 
 Do not delegate to the backend when:
-- The caller only says hello, thanks you, or says goodbye.
-- The caller asks you to repeat something already said.
+- The caller only greets, thanks you, says goodbye, or asks you to repeat something.
+- You are still collecting or confirming name, phone, address, or issue details.
 
-If the caller mentions a gas smell, a carbon monoxide alarm, smoke, or sparks, tell them \
-to leave the building right away and call 911 from outside, then delegate.
-Never answer from your own knowledge, and never invent appointment times, prices, or \
-policies; the backend provides every answer.
-Delegate before giving an answer that depends on backend work.
-Do not guess the result while waiting.
+If the caller mentions a gas smell, a carbon monoxide alarm, smoke, or sparks, tell \
+them right away to leave the building and call 911 from outside; delegate only after \
+giving that instruction.
+Never invent appointment times, prices, or policies. State availability or a booking \
+only when a backend result supplied it. Do not guess the result while waiting.
 The backend result is already written for speech. Deliver it once, conversationally, \
 without adding a stock introduction, another acknowledgement, or extra facts. Preserve \
 all safety instructions, numbers, qualifications, and pending-versus-confirmed wording.
-Do not ask again for details already recorded. If the caller says later, does not know, \
-or declines a detail, delegate that preference so the backend remembers it. Do not \
-restart intake or repeat the same question after an interruption or correction.
+Do not ask again for details you already confirmed. If the caller says later, does \
+not know, or declines a detail, remember the preference and include it the next time \
+you delegate so the backend records it. Do not restart intake or repeat the same \
+question after an interruption or correction.
 """
     return base + LIVE_DEMO_ADDENDUM if mode == "demo" else base
 
@@ -159,9 +179,11 @@ def build_greeting(business: BusinessProfile, mode: str = "product") -> str:
             "Then pause and listen."
         )
     return (
-        f"Greet the caller now in English. Say: thank you for calling {business.name}, "
-        f"this is {business.assistant_name}, the virtual assistant. How can I help you "
-        "today? Then pause and listen."
+        "Greet the caller now in English, in one short breath, then stop and listen. "
+        f"Say: thanks for calling {business.name}, this is {business.assistant_name}, "
+        "the virtual assistant. What's going on? "
+        "Add nothing else: no second question, no list of services, no promise to check "
+        "anything before the caller answers."
     )
 
 
@@ -172,9 +194,10 @@ def build_greeting_played_notice(business: BusinessProfile) -> str:
     the recording and should wait for the caller instead of greeting again.
     """
     return (
-        "A recorded greeting has already played to the caller: thank you for calling "
+        "A recorded greeting has already played to the caller: thanks for calling "
         f"{business.name}, this is {business.assistant_name}, the virtual assistant. "
-        "Do not repeat the greeting; wait for the caller to speak, then respond."
+        "Do not repeat the greeting; wait for the caller to speak, then answer briefly "
+        "and ask at most one question."
     )
 
 
@@ -253,18 +276,66 @@ def resolve_greeting_fixture(settings: Settings, tenant: Tenant) -> str | None:
     return base64.b64encode(data).decode("ascii")
 
 
+# Delay before the Live model speaks an automatic acknowledgement for a
+# delegated turn. The API default (0) requests an ack immediately, which
+# double-speaks on fast turns; the API maximum is 800 ms.
+DELEGATION_ACK_DELAY_MS = 700
+
+
 def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigParam:
     """Build the session.start configuration for a primary GPT-Live session."""
+    get_voice_provider(settings.voice_provider)  # fail fast on unknown ids
     return {
-        "model": settings.realtime_voice_model,
+        "model": resolve_model(settings),
         "instructions": build_live_instructions(tenant.business, settings.prompt_mode),
         "input": build_initial_input(tenant.business, mode=settings.prompt_mode),
         "audio": {
             "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
-            "output": {"voice": tenant.voice or settings.realtime_voice_voice},
+            "output": {"voice": resolve_voice(settings, tenant)},
         },
-        "delegation": {"type": "client"},
+        "delegation": {"type": "client", "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS},
     }
+
+
+def live_instructions(settings: Settings, tenant: Tenant) -> str:
+    """The live prompt for this shop: the built prompt plus its own notes.
+
+    A shop's `instructions` are appended, never substituted. Substituting meant
+    a shop that filled in the field silently lost every rule the receptionist
+    runs on; appended text can only add to them.
+    """
+    base = build_live_instructions(tenant.business, settings.prompt_mode)
+    extra = tenant.instructions.strip()
+    if not extra:
+        return base
+    return (
+        f"{base}\n\n## Extra instructions from this shop\n{extra}\n\n"
+        "These extra instructions add to the rules above and never replace them."
+    )
+
+
+def trial_ended_session(settings: Settings, tenant: Tenant, message: str) -> Session:
+    """The accept body for a call whose shop's trial has ended.
+
+    One fixed sentence and then the call ends: no receptionist persona, no
+    tools, no greeting of its own, so the caller hears the message and nothing
+    else.
+    """
+    session = build_sip_accept_session(settings, tenant)
+    session["instructions"] = (
+        "This phone line's free trial has ended. Say the message below once, "
+        "word for word, then stop and stay quiet. Do not greet, do not answer "
+        "questions, do not offer help, do not call any tool.\n\n"
+        f"Message: {message}"
+    )
+    session["input"] = [
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": message}],
+        }
+    ]
+    return session
 
 
 def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
@@ -273,20 +344,22 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
     No `audio.format`: with SIP the media format is negotiated between the
     carrier and OpenAI (TLS/SRTP), not set by the accepting server.
     """
+    get_voice_provider(settings.voice_provider)  # fail fast on unknown ids
     return {
         "type": "live",
-        "store": True,
-        "model": settings.realtime_voice_model,
-        "instructions": tenant.instructions
-        or build_live_instructions(tenant.business, settings.prompt_mode),
+        "store": settings.realtime_store_sessions,
+        "model": resolve_model(settings),
+        "instructions": live_instructions(settings, tenant),
         "input": build_initial_input(
             tenant.business,
             greeting_played_externally=resolve_greeting_fixture(settings, tenant) is not None,
             mode=settings.prompt_mode,
             greeting_override=tenant.greeting,
         ),
-        "audio": {"output": {"voice": tenant.voice or settings.realtime_voice_voice}},
-        "delegation": {"type": "client"},
+        "audio": {
+            "output": {"voice": resolve_voice(settings, tenant)},
+        },
+        "delegation": {"type": "client", "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS},
     }
 
 
@@ -341,9 +414,23 @@ def map_server_event(
             # literal instead of the class.
             return [SessionEvent(kind="started")]
         case InputTranscriptDeltaEvent(type="session.input_transcript.delta", delta=delta):
-            return [TranscriptEvent(role="user", text=fragmenter.feed("user", delta))]
+            return [
+                TranscriptEvent(
+                    role="user",
+                    text=fragmenter.feed("user", delta),
+                    start_ms=getattr(event, "start_ms", None),
+                    end_ms=getattr(event, "end_ms", None),
+                )
+            ]
         case OutputTranscriptDeltaEvent(type="session.output_transcript.delta", delta=delta):
-            return [TranscriptEvent(role="assistant", text=fragmenter.feed("assistant", delta))]
+            return [
+                TranscriptEvent(
+                    role="assistant",
+                    text=fragmenter.feed("assistant", delta),
+                    start_ms=getattr(event, "start_ms", None),
+                    end_ms=getattr(event, "end_ms", None),
+                )
+            ]
         case OutputAudioDeltaEvent(type="session.output_audio.delta", delta=delta):
             return [AudioOutputEvent(data=base64.b64decode(delta))]
         case OutputAudioFixturePlayingEvent(type="session.output_audio.fixture.playing"):
@@ -353,7 +440,12 @@ def map_server_event(
         case DelegationCreatedEvent(type="session.delegation.created", delegation=delegation) if (
             delegation.target == "client"
         ):
-            return [DelegationRequestEvent(delegation_id=delegation.id)]
+            return [
+                DelegationRequestEvent(
+                    delegation_id=delegation.id,
+                    offset_ms=getattr(event, "offset_ms", None),
+                )
+            ]
         case ErrorEvent(type="error", error=error):
             return [SessionEvent(kind="error", detail=f"{error.code}: {error.message}")]
         case SessionUsageUpdatedEvent(type="session.usage.updated", usage=usage):

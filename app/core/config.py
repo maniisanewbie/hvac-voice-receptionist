@@ -2,7 +2,14 @@ from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AfterValidator, Field, SecretStr, ValidationInfo, field_validator
+from pydantic import (
+    AfterValidator,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.alert_routes import EmergencyRouting
@@ -66,6 +73,14 @@ class Settings(BaseSettings):
     realtime_voice_model: str = "gpt-live-1"
     realtime_voice_voice: str = "gleam"
     realtime_voice_idle_timeout_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
+    # OpenAI-side session storage on SIP accepts. When true, OpenAI keeps the
+    # call recording and conversation for 30 days (downloadable, forkable);
+    # when false no call content is retained. Default off per the user's
+    # choice (Dec 7), matching Telnyx call recording being switched off.
+    realtime_store_sessions: bool = False
+    # Voice provider registry id (app.voice.provider). Only "openai" exists
+    # today; the registry is the single choke point for adding another.
+    voice_provider: str = "openai"
     openai_webhook_secret: SecretStr | None = None
 
     tenants_file: Path | None = None
@@ -88,7 +103,33 @@ class Settings(BaseSettings):
     # API, anchoring the clip's timing to the answer webhook instead of an
     # operator racing the greeting. Unset keeps the sink a pure ack.
     telnyx_api_key: SecretStr | None = None
+    telnyx_call_webhook_public_key: str | None = None
     telnyx_loopback_playback_url: str | None = None
+    # The openai-sip voice connection a shop's number is attached to, so calls
+    # reach the agent. Set once per account; the admin page wires numbers to it.
+    telnyx_voice_connection_id: str | None = None
+
+    # Inbound call recording (Telnyx Call Control). Off by default: Telnyx
+    # bills recording storage, so it is enabled deliberately. When on and a
+    # telnyx_api_key is configured, the /webhooks/telnyx sink starts
+    # recording on each answered leg; recordings land in Telnyx storage and
+    # surface on call.recording.saved webhooks.
+    recording_enabled: bool = False
+    recording_channels: Literal["single", "dual"] = "dual"
+    recording_format: Literal["wav", "mp3"] = "mp3"
+    # Recordings are deleted this many days after the call, by a daily job.
+    recording_retention_days: int = Field(default=30, ge=1, le=365)
+    # The owner's link is a short code in a text; it stops working after this.
+    recording_link_ttl_seconds: int = Field(default=86400, ge=300, le=2592000)
+    # Spoken once at the start of the call, inside the recording, before the
+    # approved greeting. Raw mono PCM16 little-endian at 24 kHz, like the
+    # greeting clip. Empty or missing means recording must not be switched on.
+    recording_notice_file: str = ""
+    recording_notice_seconds: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    # Public origin the owner's phone can reach, e.g.
+    # https://servicering-hvac3.<region>.azurecontainerapps.io. No trailing
+    # slash. Empty means no recording link is texted.
+    public_base_url: str | None = None
 
     # Browser voice channel safeguards. Unset/zero keeps local development
     # open; set them before exposing a keyed deployment publicly. The token
@@ -111,8 +152,22 @@ class Settings(BaseSettings):
     business_emergency_alerts: EmergencyRouting = Field(default_factory=EmergencyRouting)
     business_dashboard_password_hash: SecretStr | None = None
     business_owner_sms: OwnerSmsRoute = Field(default_factory=OwnerSmsRoute)
+    # One switch for every outbound text. Off unless the deployment says
+    # otherwise, and anything that is not a clear yes reads as off.
+    sms_outbound_enabled: bool = False
     owner_sms_enabled: bool = False
     owner_sms_dry_run: bool = True
+    # Owner alerts can also go by email. Off until a shop is given an address, and
+    # dry run by default so a test run never mails a real person.
+    owner_email_enabled: bool = False
+    owner_email_dry_run: bool = True
+    owner_email_sink_path: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_starttls: bool = True
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_from: str | None = None
     owner_sms_api_key: SecretStr | None = None
     owner_sms_public_key: str | None = None
     owner_sms_llm_enabled: bool = False
@@ -132,6 +187,31 @@ class Settings(BaseSettings):
     unified_sms_viewer_token: SecretStr | None = None
     unified_sms_test_customer_number: str | None = None
     unified_sms_retention_days: int = Field(default=28, ge=1, le=365)
+    # Caller data does not accumulate: per-call intake state and finished call
+    # reports are deleted once they are older than these windows.
+    call_state_retention_days: int = Field(default=90, ge=1, le=3650)
+    report_retention_days: int = Field(default=180, ge=1, le=3650)
+    # Owner conversation: a model may word the answer, but every fact comes
+    # from the shop's stored records. Off by default, like every paid path.
+    owner_chat_enabled: bool = False
+    owner_chat_model: str = Field(default="", max_length=128)
+    sms_chat_enabled: bool = False
+    sms_chat_model: str = Field(default="", max_length=128)
+    sms_chat_auto_reply: bool = False
+    sms_chat_dry_run: bool = True
+    sms_chat_timeout_seconds: float = Field(default=8, ge=0.1, le=15)
+    sms_chat_max_reply_chars: int = Field(default=306, ge=80, le=900)
+    sms_chat_context_max_chars: int = Field(default=4000, ge=500, le=8000)
+    # One number carries every shop's texts, so a text is matched to a shop by
+    # who sent it. Calls keep one number per shop, because the dialled number is
+    # the shop's identifier there.
+    sms_shared_number: str | None = None
+    sms_shared_profile_id: str | None = None
+    # Sweep for stored texts that never got an answer (crash between store and reply).
+    sms_sweep_enabled: bool = False
+    sms_sweep_interval_seconds: float = Field(default=300, ge=30, le=86400)
+    sms_sweep_grace_seconds: float = Field(default=120, ge=0, le=3600)
+    sms_sweep_lookback_hours: float = Field(default=24, ge=1, le=168)
     # Separate SMS key and two off/dry-run gates. Never reuse the voice key.
     emergency_sms_enabled: bool = False
     emergency_sms_dry_run: bool = True
@@ -212,6 +292,41 @@ class Settings(BaseSettings):
     @classmethod
     def _valid_timezone(cls, value: str) -> str:
         return validate_timezone(value)
+
+    @model_validator(mode="after")
+    def _no_gateway_recipient_while_texting_is_off(self):
+        """A configured gateway address is a text waiting to happen.
+
+        Refusing it at startup means the guard does not rest on a list of
+        carrier domains staying complete: with texting off, nothing addressed
+        to a phone number is allowed in the config at all.
+        """
+        from app.core.sms_switch import gateway_recipients, parse_switch
+
+        if parse_switch(self.sms_outbound_enabled) or not self.report_email_to:
+            return self
+        found = gateway_recipients(self.report_email_to.split(","))
+        if found:
+            raise ValueError(
+                "REPORT_EMAIL_TO contains an email-to-SMS gateway address "
+                f"({found[0]}) while SMS_OUTBOUND_ENABLED is off. Remove it, or set "
+                "SMS_OUTBOUND_ENABLED=true to allow texts."
+            )
+        return self
+
+    @field_validator("sms_outbound_enabled", mode="before")
+    @classmethod
+    def _sms_switch_fails_closed(cls, value: object) -> object:
+        """Only a clear yes switches texting on; anything else leaves it off.
+
+        A plain bool field would raise on a value like "yes please", which
+        stops the app from starting over a typo. This reads it as no instead.
+        """
+        from app.core.sms_switch import parse_switch
+
+        if isinstance(value, bool):
+            return value
+        return parse_switch(value)
 
 
 def get_settings() -> Settings:

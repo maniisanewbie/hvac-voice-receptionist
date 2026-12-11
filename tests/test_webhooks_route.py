@@ -2,6 +2,7 @@ from fastapi.testclient import TestClient
 
 from app.calls.phone import WebhookResult
 from app.main import app
+from tests.telnyx_signing import PUBLIC_KEY, call_event, headers
 
 
 class StubService:
@@ -93,10 +94,13 @@ def test_telnyx_webhook_acknowledges_without_logging_payload(caplog) -> None:
     import logging
 
     with TestClient(app) as client:
+        app.state.settings = app.state.settings.model_copy(
+            update={"telnyx_call_webhook_public_key": PUBLIC_KEY}
+        )
         with caplog.at_level(logging.INFO):
-            response = client.post(
-                "/webhooks/telnyx",
-                json={
+            response = call_event(
+                client,
+                {
                     "data": {
                         "event_type": "call.initiated",
                         "payload": {"to": "+13175587752", "from": "+13175587752"},
@@ -112,6 +116,64 @@ def test_telnyx_webhook_acknowledges_without_logging_payload(caplog) -> None:
 
 def test_telnyx_webhook_tolerates_malformed_body() -> None:
     with TestClient(app) as client:
-        response = client.post("/webhooks/telnyx", content=b"not json")
+        app.state.settings = app.state.settings.model_copy(
+            update={"telnyx_call_webhook_public_key": PUBLIC_KEY}
+        )
+        response = client.post(
+            "/webhooks/telnyx", content=b"not json", headers=headers(b"not json")
+        )
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_unsigned_telnyx_request_is_refused():
+    with TestClient(app) as client:
+        app.state.settings = app.state.settings.model_copy(
+            update={"telnyx_call_webhook_public_key": PUBLIC_KEY}
+        )
+        assert client.post("/webhooks/telnyx", content=b"{}").status_code == 403
+
+
+def test_a_telnyx_hangup_is_not_treated_as_the_end_of_the_call():
+    """The OpenAI end event writes the report; a leg hangup only gets acknowledged."""
+    started: list[str] = []
+
+    async def fake_record(*args, **kwargs):
+        started.append("record")
+        return True
+
+    async def fake_play(*args, **kwargs):
+        started.append("play")
+        return True
+
+    import app.api.routes.webhooks as webhooks_module
+
+    original_record = webhooks_module.start_call_recording
+    original_play = webhooks_module.start_loopback_playback
+    webhooks_module.start_call_recording = fake_record
+    webhooks_module.start_loopback_playback = fake_play
+    try:
+        with TestClient(app) as client:
+            app.state.settings = app.state.settings.model_copy(
+                update={
+                    "telnyx_call_webhook_public_key": PUBLIC_KEY,
+                    "telnyx_api_key": "telnyx-key",
+                    "recording_enabled": True,
+                    "telnyx_loopback_playback_url": "https://media.example.test/clip.mp3",
+                }
+            )
+            response = call_event(
+                client,
+                {
+                    "data": {
+                        "event_type": "call.hangup",
+                        "payload": {"call_control_id": "v3:leg-1"},
+                    }
+                },
+            )
+    finally:
+        webhooks_module.start_call_recording = original_record
+        webhooks_module.start_loopback_playback = original_play
+
+    assert response.status_code == 200 and response.json() == {"status": "ok"}
+    assert started == []

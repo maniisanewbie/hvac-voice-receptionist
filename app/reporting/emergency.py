@@ -10,12 +10,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import re
+from typing import Any
 
 from httpx import AsyncClient
 
 from app.agent.state import PostgresCallStateStore, state_key
 from app.core.phone import normalize_e164
+from app.core.sms_switch import sms_sending_allowed
+from app.reporting.sms_text import call_reference, sms_text
 
 logger = logging.getLogger(__name__)
 SMS_URL = "https://api.telnyx.com/v2/messages"
@@ -59,55 +61,160 @@ class EmergencyAlertStore(PostgresCallStateStore):
             )
 
 
+def alert_outcome_text(status: str) -> str:
+    """What is known about the owner alert, in words that claim no delivery.
+
+    Every recorded status gets its own sentence: an alert that was switched off,
+    held for configuration or storage, rejected, still in flight or never
+    requested must not read like one that went out.
+    """
+    return {
+        "accepted": (
+            "The carrier accepted the owner alert. That is not proof it was delivered."
+        ),
+        "failed": "The carrier rejected the owner alert. It was not sent.",
+        "unknown": (
+            "The owner alert outcome is unknown. Check the carrier's message log "
+            "before assuming it arrived."
+        ),
+        "sending": (
+            "An owner alert was being sent when the record stopped. The outcome "
+            "was not recorded; check the carrier's message log."
+        ),
+        "disabled": "Owner alerts are switched off, so nobody was texted.",
+        "dry_run": "Test mode: the owner alert was not sent.",
+        "held_configuration": (
+            "The owner alert was not sent: no recipient or sending credential is configured."
+        ),
+        "held_storage": (
+            "The owner alert was not sent: safe alert tracking is unavailable, so the "
+            "attempt was held."
+        ),
+        "not_requested": "No owner alert was requested for this call.",
+        "not_recorded": (
+            "This report has no saved owner-alert outcome, so whether the owner was "
+            "alerted is not recorded."
+        ),
+    }.get(status, "The owner alert outcome is not recognised. Check the carrier's message log.")
+
+
+def recorded_alert_status(intake: Any) -> str:
+    """The saved alert outcome, or 'not_recorded' when the report predates the field.
+
+    An older saved report has no alert outcome in it at all. That is not the same
+    as "no alert was requested", and must not read as if it were.
+    """
+    status = getattr(intake, "emergency_alert_status", None) or ""
+    if not status:
+        return "not_recorded"
+    if status == "not_requested" and not getattr(intake, "alert_outcome_recorded", False):
+        # Written before this build tracked outcomes: the value is a serialized
+        # default, not a decision.
+        return "not_recorded"
+    return status
+
+
+def with_recorded_alert(intake: Any) -> Any:
+    """Fill in the one alert outcome a finished call can honestly state.
+
+    A call with no emergency never asked for an alert, so the record can say so.
+    A hazard or emergency call with nothing recorded stays unknown: an attempt
+    that failed before writing its outcome must not be reported as unrequested.
+    """
+    if intake.emergency_alert_status is None and not (
+        intake.urgency == "emergency" or intake.safety_hazard
+    ):
+        return intake.model_copy(
+            update={
+                "emergency_alert_status": "not_requested",
+                "alert_outcome_recorded": True,
+            }
+        )
+    return intake
+
+
+def alert_short_text(status: str) -> str:
+    """A two-or-three word form for a table cell, never a delivery claim."""
+    return {
+        "accepted": "accepted, delivery unconfirmed",
+        "failed": "rejected",
+        "unknown": "unknown",
+        "sending": "in flight, unrecorded",
+        "disabled": "switched off",
+        "dry_run": "test mode",
+        "held_configuration": "held, not configured",
+        "held_storage": "held, no storage",
+        "not_requested": "not requested",
+        "not_recorded": "not recorded",
+    }.get(status, "unrecognised")
+
+
+def alert_confirmed_sent(status: str) -> bool:
+    """True only when the carrier accepted the alert, which still is not delivery."""
+    return status == "accepted"
+
+
 def message_body(deps) -> str:
     intake = deps.intake
     reason = (intake.safety_hazard or intake.urgency_reason or "Emergency reported").replace(
         "_", " "
     )
     callback = intake.callback_phone or deps.call.caller_number or "unknown"
-    value = (
-        f"URGENT {deps.business.name[:35]}. {reason[:55]}. "
-        f"Callback {callback[:22]} (unverified). Call {deps.call.call_id[:18]}"
-    )
-    # Single GSM-7 segment. Avoid the extension-table characters that count twice.
-    return re.sub(r"[^a-zA-Z0-9 .,:+()/?!-]", " ", value)[:160]
+    name = sms_text(deps.business.name, 35)
+    reference = call_reference(deps.call.call_id)
+    head = f"URGENT {name}. "
+    tail = f" Callback {sms_text(callback, 22)} (unverified). Ref {reference}."
+    # Leave room for punctuation, and keep the truncation marker when shortened.
+    budget = 159 - len(head) - len(tail)
+    reason = sms_text(reason, max(budget, len(reason) * 5))
+    if len(reason) > budget:
+        prefix = reason[: budget - 3]
+        if not reason[budget - 3].isspace() and " " in prefix:
+            prefix = prefix.rsplit(" ", 1)[0]
+        reason = prefix.rstrip(" .,:;") + "..."
+    elif not reason.endswith((".", "!", "?")):
+        reason += "."
+    return head + reason + tail
 
 
 async def notify_emergency(deps) -> str:
     settings = deps.settings
     routing = deps.emergency_routing
+    def record(status: str) -> str:
+        """Write the outcome and mark it as deliberately recorded."""
+        deps.intake.emergency_alert_status = status
+        deps.intake.alert_outcome_recorded = True
+        return status
+
+    if not sms_sending_allowed(settings):
+        # The master switch is off: nobody is texted, and the report says so
+        # rather than looking as if the alert simply never fired.
+        return record("disabled")
     if not settings.emergency_sms_enabled or not routing.enabled:
-        deps.intake.emergency_alert_status = "disabled"
-        return "disabled"
+        return record("disabled")
     recipient = routing.recipient(deps.intake.custom_answers)
     if settings.emergency_sms_dry_run:
-        deps.intake.emergency_alert_status = "dry_run"
-        return "dry_run"
+        return record("dry_run")
     if (
         not recipient
         or not settings.emergency_sms_api_key
         or not settings.emergency_sms_from
         or normalize_e164(settings.emergency_sms_from) != settings.emergency_sms_from
     ):
-        deps.intake.emergency_alert_status = "held_configuration"
-        return "held_configuration"
+        return record("held_configuration")
     if settings.call_state_database_url is None:
-        deps.intake.emergency_alert_status = "held_storage"
-        return "held_storage"
+        return record("held_storage")
     store = EmergencyAlertStore(settings.call_state_database_url.get_secret_value())
     tenant = deps.call.tenant_id or ""
     identity = state_key(deps.call)
     try:
         async with asyncio.timeout(settings.call_state_timeout_seconds):
             if not await store.claim(tenant, identity, recipient):
-                status = await store.status(tenant, identity)
-                deps.intake.emergency_alert_status = status
-                return status
+                return record(await store.status(tenant, identity))
     except Exception as exc:
         logger.warning("Emergency alert budget unavailable (%s)", type(exc).__name__)
-        deps.intake.emergency_alert_status = "held_storage"
-        return "held_storage"
-    deps.intake.emergency_alert_status = "sending"
+        return record("held_storage")
+    record("sending")
     status, provider_id = "unknown", None
     payload = {
         "from": settings.emergency_sms_from,
@@ -143,5 +250,4 @@ async def notify_emergency(deps) -> str:
             await store.finish(tenant, identity, status, provider_id)
     except Exception as exc:
         logger.warning("Emergency SMS outcome save failed (%s)", type(exc).__name__)
-    deps.intake.emergency_alert_status = status
-    return status
+    return record(status)

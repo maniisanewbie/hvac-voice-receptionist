@@ -23,6 +23,7 @@ from app.core.config import Settings
 from app.tenants.models import Tenant
 from app.voice.audio import SAMPLE_RATE
 from app.voice.openai_live import (
+    DELEGATION_ACK_DELAY_MS,
     OpenAILiveSidebandSession,
     OpenAILiveVoiceSession,
     TranscriptFragmenter,
@@ -65,7 +66,15 @@ def test_build_session_config() -> None:
     assert config["audio"]["format"] == {"type": "audio/pcm", "rate": SAMPLE_RATE}
     assert config["audio"]["format"]["rate"] == 24000
     assert config["audio"]["output"]["voice"] == settings.realtime_voice_voice
-    assert config["delegation"] == {"type": "client"}
+    assert config["delegation"] == {
+        "type": "client",
+        "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS,
+    }
+
+
+def test_delegation_ack_delay_within_api_bounds() -> None:
+    # The Live API accepts 0-800 ms for acknowledgement_delay_ms.
+    assert 0 < DELEGATION_ACK_DELAY_MS <= 800
 
 
 def session_resource() -> dict:
@@ -86,7 +95,7 @@ def test_map_input_transcript_delta() -> None:
         end_ms=1,
     )
     assert map_server_event(event, TranscriptFragmenter()) == [
-        TranscriptEvent(role="user", text="Hello")
+        TranscriptEvent(role="user", text="Hello", start_ms=0, end_ms=1)
     ]
 
 
@@ -99,7 +108,7 @@ def test_map_output_transcript_delta() -> None:
         end_ms=1,
     )
     assert map_server_event(event, TranscriptFragmenter()) == [
-        TranscriptEvent(role="assistant", text="Hi there")
+        TranscriptEvent(role="assistant", text="Hi there", start_ms=0, end_ms=1)
     ]
 
 
@@ -121,7 +130,7 @@ def test_transcript_spacing_fix() -> None:
     )
     map_server_event(first, fragmenter)
     (result,) = map_server_event(second, fragmenter)
-    assert result == TranscriptEvent(role="user", text=" Thanks")
+    assert result == TranscriptEvent(role="user", text=" Thanks", start_ms=1, end_ms=2)
 
 
 def test_map_output_audio_delta() -> None:
@@ -140,7 +149,7 @@ def test_map_client_delegation() -> None:
         delegation={"id": "d1", "target": "client", "type": "delegation"},
     )
     assert map_server_event(event, TranscriptFragmenter()) == [
-        DelegationRequestEvent(delegation_id="d1")
+        DelegationRequestEvent(delegation_id="d1", offset_ms=0)
     ]
 
 
@@ -196,6 +205,29 @@ def test_live_persona_and_greeting_use_business_profile() -> None:
     assert "You are Sam, the friendly phone receptionist for Polar Bear Heating" in instructions
     assert "Delegation policy:" in instructions
     assert "Polar Bear Heating" in greeting and "Sam" in greeting
+
+
+def test_the_opening_is_one_question_and_then_stop() -> None:
+    """The caller should be talking within a second of the greeting ending."""
+    business = BusinessProfile(name="Polar Bear Heating", assistant_name="Sam")
+    greeting = build_greeting(business)
+
+    # One question, so the turn goes straight back to the caller.
+    assert greeting.count("?") == 1
+    assert "the virtual assistant" in greeting  # never claim to be a person
+    assert "then stop and listen" in greeting
+    assert "Add nothing else" in greeting
+    # The old scripted close is gone: it added words before the caller spoke.
+    assert "How can I help you today" not in greeting
+
+
+def test_the_opening_rule_reaches_the_model_instructions() -> None:
+    business = BusinessProfile(name="Polar Bear Heating", assistant_name="Sam")
+    instructions = build_live_instructions(business)
+
+    assert "Opening turns:" in instructions
+    assert "ask at most one question" in instructions
+    assert "Never stack two questions in one turn" in instructions
 
 
 def test_truncate_for_speech_cuts_at_sentence_end() -> None:
@@ -275,7 +307,17 @@ def test_build_sip_accept_session() -> None:
     )
     assert session["audio"]["output"]["voice"] == "cedar"
     assert "format" not in session["audio"]
-    assert session["delegation"] == {"type": "client"}
+    assert session["delegation"] == {
+        "type": "client",
+        "acknowledgement_delay_ms": DELEGATION_ACK_DELAY_MS,
+    }
+
+
+def test_sip_accept_store_defaults_off_and_honours_override() -> None:
+    settings = make_settings()
+    assert build_sip_accept_session(settings, make_tenant(settings))["store"] is False
+    stored = Settings(realtime_voice_api_key="test", realtime_store_sessions=True)
+    assert build_sip_accept_session(stored, make_tenant(stored))["store"] is True
 
 
 def test_map_fixture_events() -> None:
@@ -505,8 +547,8 @@ async def test_sideband_events_maps_and_drops_misparsed() -> None:
     mapped = [event async for event in session.events()]
 
     assert mapped == [
-        TranscriptEvent(role="user", text="My AC broke"),
-        DelegationRequestEvent(delegation_id="d1"),
+        TranscriptEvent(role="user", text="My AC broke", start_ms=0, end_ms=1),
+        DelegationRequestEvent(delegation_id="d1", offset_ms=0),
     ]
 
 
@@ -691,7 +733,7 @@ def test_conversational_style_reaches_both_transports(builder) -> None:
     assert config["model"] == "gpt-live-1"
     assert config["audio"]["output"]["voice"] == "gleam"
     for required in (
-        "normal conversational pace",
+        "brisk conversational pace",
         "Use contractions",
         "Backchannel policy: None.",
         "Never fill a backend wait",
@@ -699,8 +741,10 @@ def test_conversational_style_reaches_both_transports(builder) -> None:
         "Stop speaking when the caller interrupts",
         "Keep necessary number and address confirmations",
         "all safety instructions, numbers, qualifications, and pending-versus-confirmed wording",
-        "Delegate before giving an answer that depends on backend work",
-        "Do not ask again for details already recorded",
+        "delegate at commit points",
+        "State availability or a booking only when a backend result supplied it",
+        "Do not ask again for details you already confirmed",
+        "collecting the caller's name, callback number, service address, and what is wrong",
     ):
         assert required in instructions
     assert "unhurried pace" not in instructions

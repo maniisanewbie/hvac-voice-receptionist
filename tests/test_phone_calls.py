@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 
+import pytest
 from openai import APIStatusError
 from pydantic_ai.messages import (
     ModelResponse,
@@ -124,6 +125,7 @@ class FakeProvider:
     def __init__(self, settings: Settings) -> None:
         self._real = OpenAISipProvider(Settings(realtime_voice_api_key="test"))
         self.accepted: list[tuple[str, str]] = []
+        self.sessions: list[dict | None] = []
         self.rejected: list[tuple[str | None, str, int]] = []
         self.voices: dict[str, FakeVoice] = {}
         self.controls: dict[str, FakeControl] = {}
@@ -135,8 +137,9 @@ class FakeProvider:
     def verify_webhook(self, payload, headers, *, secret, tenant) -> None:
         self._real.verify_webhook(payload, headers, secret=secret, tenant=tenant)
 
-    async def accept(self, tenant, session_id) -> None:
+    async def accept(self, tenant, session_id, *, session=None) -> None:
         self.accepted.append((tenant.id, session_id))
+        self.sessions.append(session)
         if self.accept_error is not None:
             raise self.accept_error
 
@@ -279,7 +282,7 @@ async def test_greeting_nudge_sent_once_after_session_started() -> None:
     assert len(voice.greetings) == 1
     text, event_id = voice.greetings[0]
     assert event_id == "greeting_live_greet"
-    assert "thank you for calling default HVAC" in text
+    assert "thanks for calling default HVAC" in text
 
     await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
     await wait_call(service, "live_greet")
@@ -453,7 +456,8 @@ async def test_routing_by_called_number() -> None:
     await service.aclose()
 
 
-async def test_unknown_number_falls_back_to_default() -> None:
+async def test_unknown_number_with_one_shop_is_answered_by_it() -> None:
+    """One line: the only shop answers a number that is not on its record."""
     service, provider = make_service(
         [make_tenant("default", phone_numbers=("+15555550001",))],
         default_tenant_id="default",
@@ -463,6 +467,110 @@ async def test_unknown_number_falls_back_to_default() -> None:
     assert result.status == "accepted"
     await asyncio.sleep(0.05)
     assert provider.accepted[-1][0] == "default"
+    await service.aclose()
+
+
+async def test_unknown_number_with_two_shops_is_refused_not_answered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two shops: answering would name a business the caller did not call."""
+    a = make_tenant("a", phone_numbers=("+15555550001",))
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="a")
+    body = incoming_payload("live_unclaimed", to_uri="<tel:+15555559999>")
+    with caplog.at_level(logging.WARNING):
+        result = await service.receive_webhook(body, sign(body))
+    assert result.status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == []
+    assert (None, "live_unclaimed", SIP_NOT_FOUND) in provider.rejected
+    refusal = [
+        record for record in caplog.records if "Cannot tell which shop" in record.getMessage()
+    ]
+    assert refusal, [record.getMessage() for record in caplog.records]
+    message = refusal[0].getMessage()
+    assert "+15555559999" in message and "2 shops" in message
+    await service.aclose()
+
+
+async def test_a_second_shops_call_goes_to_the_second_shop_not_the_default() -> None:
+    """Telnyx's Translated Number hides the DID behind the OpenAI project id.
+
+    Each shop's number is translated to that shop's own project, so the project
+    id in `To` is what says whose phone rang. Before this, the call fell back to
+    the default shop and the second shop's callers heard the first shop.
+    """
+    a = make_tenant("a", phone_numbers=("+15555550001",), openai_project_id="proj_aaaa1111")
+    b = make_tenant("b", phone_numbers=("+15555550002",), openai_project_id="proj_bbbb2222")
+    service, provider = make_service([a, b], default_tenant_id="a")
+    body = incoming_payload("live_b_call", to_uri="<sip:proj_bbbb2222@sip.api.openai.com>")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == [("b", "live_b_call")]
+    await service.aclose()
+
+
+async def test_a_project_id_belonging_to_no_shop_is_refused_not_defaulted() -> None:
+    a = make_tenant("a", phone_numbers=("+15555550001",), openai_project_id="proj_aaaa1111")
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="a")
+    body = incoming_payload("live_stranger", to_uri="<sip:proj_zzzz9999@sip.api.openai.com>")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == []
+    assert (None, "live_stranger", SIP_NOT_FOUND) in provider.rejected
+    await service.aclose()
+
+
+async def test_two_shops_with_nothing_naming_a_shop_are_refused_not_answered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No DID and no project id: nothing says whose phone rang.
+
+    Answering as the default shop would name a business the caller did not
+    call, so the call is refused and the log names the fix.
+    """
+    a = make_tenant("a", phone_numbers=("+15555550001",))
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="a")
+    body = incoming_payload("live_no_did", to_uri="<sip:anonymous@sip.api.openai.com>")
+    with caplog.at_level(logging.WARNING):
+        assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == []
+    assert (None, "live_no_did", SIP_NOT_FOUND) in provider.rejected
+    refusal = [
+        record for record in caplog.records if "Cannot tell which shop" in record.getMessage()
+    ]
+    assert refusal, [record.getMessage() for record in caplog.records]
+    assert "webhook path" in refusal[0].getMessage()
+    await service.aclose()
+
+
+async def test_the_shop_that_owns_the_shared_line_answers_a_call_naming_no_shop() -> None:
+    """One line, several shops: the owner is chosen by configuration."""
+    a = make_tenant("a", phone_numbers=("+15555550001",), owns_shared_line=True)
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="b")
+    body = incoming_payload("live_shared", to_uri="<sip:anonymous@sip.api.openai.com>")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+    await asyncio.sleep(0.05)
+    assert provider.accepted == [("a", "live_shared")]
+    await service.aclose()
+
+
+async def test_a_claimed_number_routes_to_its_own_shop_with_two_shops() -> None:
+    a = make_tenant("a", phone_numbers=("+15555550001",))
+    b = make_tenant("b", phone_numbers=("+15555550002",))
+    service, provider = make_service([a, b], default_tenant_id="a")
+    for session, number, expected in (
+        ("live_own_a", "+15555550001", "a"),
+        ("live_own_b", "+15555550002", "b"),
+    ):
+        body = incoming_payload(session, to_uri=f"<tel:{number}>")
+        assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+        await asyncio.sleep(0.05)
+        assert provider.accepted[-1] == (expected, session)
     await service.aclose()
 
 
@@ -1254,6 +1362,37 @@ async def test_wrap_up_instruction_after_greeting_when_window_exceeds_cap() -> N
     await service.aclose()
 
 
+async def test_wrap_up_still_fires_when_no_session_started_ever_arrives() -> None:
+    """A missing hello must not swallow the goodbye.
+
+    The wrap-up waits for the greeting so it never lands first. If the session
+    never reports `session.started` no greeting is sent at all, so an unbounded
+    wait would hold the wrap-up until the hard cap and cut the call off with no
+    goodbye. The wait is bounded instead.
+    """
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=3.0,
+        phone_min_viable_call_seconds=0.0,
+        phone_wrap_up_seconds=60.0,  # window larger than the budget: fires at once
+        phone_stalled_log_seconds=0.1,
+    )
+    body = incoming_payload("live_nostart")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_nostart"]
+    # No `session.started`, ever: the greeting gate can never open.
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while not voice.instructions:
+        assert asyncio.get_running_loop().time() < deadline, "wrap-up never fired"
+        await asyncio.sleep(0.01)
+    assert voice.instructions == [WRAP_UP_INSTRUCTION]
+    assert voice.greetings == []  # nothing greeted, and the wrap-up still went out
+    service._closing = True
+    await service.aclose()
+
+
 async def test_wrap_up_disabled_when_zero() -> None:
     service, provider = make_service(
         [make_tenant("default")],
@@ -1507,3 +1646,92 @@ async def test_stalled_progress_silent_when_progress_arrives(caplog) -> None:
 
     assert not any("No voice progress" in r.message for r in caplog.records)
 
+
+
+async def test_recording_notice_plays_before_the_greeting(tmp_path) -> None:
+    """The notice is a clip of its own, inside the recording, before the greeting."""
+    greeting = tmp_path / "greeting.pcm"
+    greeting.write_bytes(b"\x01\x02" * 2400)  # 0.1 s of PCM16
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x03\x04" * 4800)  # 0.2 s of PCM16
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(greeting),
+        recording_enabled=True,
+        recording_notice_file=str(notice),
+    )
+    body = incoming_payload("live_notice")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_notice"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    # The notice goes first and the greeting waits for it.
+    assert len(voice.fixture_plays) == 1
+    audio_b64, event_id = voice.fixture_plays[0]
+    assert event_id == "notice_live_notice"
+    assert base64.b64decode(audio_b64) == notice.read_bytes()
+
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await asyncio.sleep(0.2)
+
+    assert len(voice.fixture_plays) == 2
+    greeting_b64, greeting_event = voice.fixture_plays[1]
+    assert greeting_event == "greeting_live_notice"
+    assert base64.b64decode(greeting_b64) == greeting.read_bytes()
+
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_notice")
+
+
+async def test_no_notice_plays_while_recording_is_off(tmp_path) -> None:
+    greeting = tmp_path / "greeting.pcm"
+    greeting.write_bytes(b"\x01\x02" * 2400)
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x03\x04" * 4800)
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(greeting),
+        recording_notice_file=str(notice),
+    )
+    body = incoming_payload("live_nonotice")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_nonotice"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert [event for _clip, event in voice.fixture_plays] == ["greeting_live_nonotice"]
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_nonotice")
+
+
+async def test_a_missing_notice_clip_still_greets(tmp_path) -> None:
+    greeting = tmp_path / "greeting.pcm"
+    greeting.write_bytes(b"\x01\x02" * 2400)
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_greeting_fixture_file=str(greeting),
+        recording_enabled=True,
+        recording_notice_file=str(tmp_path / "missing.pcm"),
+    )
+    body = incoming_payload("live_notice_missing")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_notice_missing"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert [event for _clip, event in voice.fixture_plays] == ["greeting_live_notice_missing"]
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_notice_missing")

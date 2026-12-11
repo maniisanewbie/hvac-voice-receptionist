@@ -98,7 +98,7 @@ async def test_customer_sms_intake_collects_facts_once_and_creates_pending_reque
     result = await sms(agent, tenant, CUSTOMER_NUMBER, "Alex")
     assert "service address" in result.reply
     result = await sms(agent, tenant, CUSTOMER_NUMBER, "123 Main Street")
-    assert "pending for staff review" in result.reply
+    assert "Request received" in result.reply and "Reply to change" in result.reply
     assert result.request_ref
     contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
     assert contact.facts["name"] == "Alex"
@@ -125,7 +125,7 @@ async def test_customer_can_send_collected_facts_in_one_message():
             "callback +13179349201, tomorrow morning is good."
         ),
     )
-    assert "pending for staff review" in result.reply
+    assert "Request received" in result.reply and "Reply to change" in result.reply
     contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
     assert contact.facts["name"] == "Test Customer"
     assert contact.facts["service_address"] == "12 Test Street"
@@ -148,7 +148,7 @@ async def test_voice_call_and_sms_share_contact_memory_and_do_not_reask():
     request = await agent.record_call(tenant.id, call)
     assert request is not None
     followup = await sms(agent, tenant, CUSTOMER_NUMBER, "Can someone still come today?")
-    assert "pending for staff review" in followup.reply
+    assert "Request received" in followup.reply and "Reply to change" in followup.reply
     assert "What is your name" not in followup.reply
     assert "service address" not in followup.reply
     timeline = await store.timeline(tenant.id, CUSTOMER_NUMBER)
@@ -321,7 +321,7 @@ async def test_lowercase_name_phrases_are_captured_and_title_cased():
     result = await sms(
         agent, tenant, CUSTOMER_NUMBER, "my name is alex and my furnace is out at 123 Main Street."
     )
-    assert "pending for staff review" in result.reply
+    assert "Request received" in result.reply and "Reply to change" in result.reply
     contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
     assert contact.facts["name"] == "Alex"
 
@@ -371,7 +371,7 @@ async def test_store_persists_shared_memory_across_agent_instances():
     )
     second = UnifiedSmsAgent(config(), store)
     followup = await sms(second, tenant, CUSTOMER_NUMBER, "Can someone come today?")
-    assert "pending for staff review" in followup.reply
+    assert "Request received" in followup.reply and "Reply to change" in followup.reply
     contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
     assert contact.facts["name"] == "Alex"
     assert contact.facts["service_address"] == "123 Main Street"
@@ -503,3 +503,51 @@ def test_wrong_signature_and_non_test_customer_do_not_enter_memory():
         "skipped": "not_in_two_number_test",
     }
     assert store._events == {}
+
+
+def test_login_works_when_the_ingress_hides_the_public_host():
+    """The origin header cannot be matched behind the ingress, so it is logged.
+
+    The token is the actual credential here, so a token-holder still gets in
+    and a wrong token is still refused.
+    """
+    settings = config(unified_sms_viewer_token="viewer-key")
+    tenant = shop()
+    client = TestClient(
+        make_test_app(settings, tenant, InMemoryContactMemoryStore()),
+        base_url="https://testserver",
+    )
+    headers = {
+        "origin": "https://public.example",
+        "host": "10.0.0.7:8000",
+        "x-forwarded-host": "servicering-hvac3--latest.internal",
+    }
+    ok = client.post(
+        "/sms-test/login",
+        data={"token": "viewer-key"},
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    assert ok.cookies.get(COOKIE_NAME) == "viewer-key"
+    wrong = client.post(
+        "/sms-test/login",
+        data={"token": "not-the-token"},
+        headers=headers,
+        follow_redirects=False,
+    )
+    assert wrong.status_code == 403
+
+
+def test_the_sms_test_page_carries_a_policy_that_still_allows_its_own_script():
+    settings = config(unified_sms_viewer_token="viewer-key")
+    client = TestClient(
+        make_test_app(settings, shop(), InMemoryContactMemoryStore()), base_url="https://testserver"
+    )
+    response = client.get("/sms-test/login")
+    assert response.status_code == 200
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    policy = response.headers["content-security-policy"]
+    assert "script-src 'self' 'unsafe-inline'" in policy
+    assert "frame-ancestors 'none'" in policy

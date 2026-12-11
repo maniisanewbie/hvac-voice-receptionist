@@ -17,6 +17,7 @@ from uuid import uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
+from app.unified_sms.admin_ops import AdminMemoryOpsMixin, PostgresAdminMemoryOpsMixin
 from app.unified_sms.models import Contact, MemoryEvent, OutboundDraft, StaffRequest, utc_now
 
 SCHEMA = """
@@ -52,6 +53,8 @@ CREATE TABLE IF NOT EXISTS unified_requests (
     status TEXT NOT NULL,
     source TEXT NOT NULL,
     external_id TEXT,
+    booked_for TIMESTAMPTZ,
+    booked_until TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant, request_id),
@@ -59,6 +62,8 @@ CREATE TABLE IF NOT EXISTS unified_requests (
 );
 CREATE INDEX IF NOT EXISTS unified_requests_contact
     ON unified_requests (tenant, phone, status, updated_at DESC);
+ALTER TABLE unified_requests ADD COLUMN IF NOT EXISTS booked_for TIMESTAMPTZ;
+ALTER TABLE unified_requests ADD COLUMN IF NOT EXISTS booked_until TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS unified_shop_state (
     tenant TEXT PRIMARY KEY,
     agent_paused BOOLEAN NOT NULL DEFAULT FALSE,
@@ -100,6 +105,20 @@ def _draft_code() -> str:
 
 
 def _request_from_row(row: tuple) -> StaffRequest:
+    """Column order: ... external_id, booked_for, booked_until, created_at, updated_at.
+
+    Rows from a database that has not run the booking migration yet are shorter,
+    so the tail is read by width rather than assumed.
+    """
+    booked_for = booked_until = None
+    if len(row) >= 13:
+        booked_for, booked_until = row[9], row[10]
+        created_at, updated_at = row[11], row[12]
+    elif len(row) == 12:
+        booked_for = row[9]
+        created_at, updated_at = row[10], row[11]
+    else:
+        created_at, updated_at = row[9], row[10]
     return StaffRequest(
         request_id=row[0],
         ref=row[1],
@@ -110,8 +129,10 @@ def _request_from_row(row: tuple) -> StaffRequest:
         status=row[6],
         source=row[7],
         external_id=row[8],
-        created_at=row[9],
-        updated_at=row[10],
+        booked_for=booked_for,
+        booked_until=booked_until,
+        created_at=created_at,
+        updated_at=updated_at,
     )
 
 
@@ -196,7 +217,23 @@ class ContactMemoryStore(Protocol):
         self, tenant_id: str, *, status: str | None = None, limit: int = 50
     ) -> list[StaffRequest]: ...
 
+    async def booked_between(
+        self, tenant_id: str, start: datetime, end: datetime
+    ) -> list[StaffRequest]: ...
+
+    async def set_booked_for(
+        self, tenant_id: str, ref: str, when: datetime | None, until: datetime | None = None
+    ) -> StaffRequest | None: ...
+
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None: ...
+
+    async def request_by_ref(self, tenant_id: str, ref: str) -> StaffRequest | None: ...
+
+    async def set_request_status(
+        self, tenant_id: str, ref: str, status: str
+    ) -> StaffRequest | None: ...
+
+    async def event_by_id(self, tenant_id: str, event_id: str) -> MemoryEvent | None: ...
 
     async def summary(self, tenant_id: str, start: datetime, end: datetime) -> dict[str, int]: ...
 
@@ -212,6 +249,8 @@ class ContactMemoryStore(Protocol):
         self, tenant_id: str, code: str, status: str
     ) -> OutboundDraft | None: ...
 
+    async def customer_texts_since(self, tenant_id: str, since: datetime) -> int: ...
+
     async def claim_outbound(
         self, tenant_id: str, message_key: str, to_number: str, body: str, parts: int
     ) -> str: ...
@@ -223,7 +262,7 @@ class ContactMemoryStore(Protocol):
     async def delete_older_than(self, days: int) -> None: ...
 
 
-class InMemoryContactMemoryStore:
+class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
     """Process-local store for tests and the explicitly ephemeral test page."""
 
     def __init__(self) -> None:
@@ -401,6 +440,39 @@ class InMemoryContactMemoryStore:
             ]
         return sorted(rows, key=lambda item: item.created_at, reverse=True)[:limit]
 
+    async def booked_between(
+        self, tenant_id: str, start: datetime, end: datetime
+    ) -> list[StaffRequest]:
+        async with self._lock:
+            rows = [
+                request
+                for request in self._requests.values()
+                if request.tenant_id == tenant_id
+                and request.booked_for is not None
+                and start <= request.booked_for < end
+                and request.status != "hidden"
+            ]
+        return sorted(rows, key=lambda item: item.booked_for or start)
+
+    async def set_booked_for(
+        self, tenant_id: str, ref: str, when: datetime | None, until: datetime | None = None
+    ) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with self._lock:
+            for key, request in self._requests.items():
+                if request.tenant_id != tenant_id:
+                    continue
+                if request.ref.casefold() != wanted and not request.request_id.startswith(wanted):
+                    continue
+                updated = request.model_copy(
+                    update={"booked_for": when, "booked_until": until, "updated_at": utc_now()}
+                )
+                self._requests[key] = updated
+                return updated
+        return None
+
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None:
         wanted = ref.strip().removeprefix("REQ-").casefold()
         async with self._lock:
@@ -415,6 +487,34 @@ class InMemoryContactMemoryStore:
                 self._requests[key] = updated
                 return updated
         return None
+
+    async def request_by_ref(self, tenant_id: str, ref: str) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with self._lock:
+            for (tenant, _request_id), request in self._requests.items():
+                if tenant == tenant_id and request.ref.casefold() == wanted:
+                    return request
+        return None
+
+    async def set_request_status(
+        self, tenant_id: str, ref: str, status: str
+    ) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with self._lock:
+            for key, request in self._requests.items():
+                if request.tenant_id == tenant_id and request.ref.casefold() == wanted:
+                    updated = request.model_copy(update={"status": status, "updated_at": utc_now()})
+                    self._requests[key] = updated
+                    return updated
+        return None
+
+    async def event_by_id(self, tenant_id: str, event_id: str) -> MemoryEvent | None:
+        async with self._lock:
+            return self._events.get((tenant_id, event_id))
 
     async def summary(self, tenant_id: str, start: datetime, end: datetime) -> dict[str, int]:
         async with self._lock:
@@ -467,6 +567,16 @@ class InMemoryContactMemoryStore:
             updated = draft.model_copy(update={"status": status, "updated_at": utc_now()})  # type: ignore[arg-type]
             self._drafts[key] = updated
             return updated
+
+    async def customer_texts_since(self, tenant_id: str, since: datetime) -> int:
+        async with self._lock:
+            return sum(
+                1
+                for (tenant, key), item in self._outbound.items()
+                if tenant == tenant_id
+                and key.startswith("customer:")
+                and item["created_at"] >= since
+            )
 
     async def claim_outbound(
         self, tenant_id: str, message_key: str, to_number: str, body: str, parts: int
@@ -527,7 +637,7 @@ class InMemoryContactMemoryStore:
             }
 
 
-class PostgresContactMemoryStore:
+class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
     """Durable tenant-scoped memory with retention and one-attempt sends."""
 
     def __init__(self, dsn: str, *, connect: Any = None) -> None:
@@ -686,62 +796,90 @@ class PostgresContactMemoryStore:
         source: str,
         external_id: str | None = None,
     ) -> tuple[StaffRequest, str]:
-        async with await self._connection() as conn:
-            async with conn.transaction():
-                if external_id:
+        try:
+            async with await self._connection() as conn:
+                async with conn.transaction():
+                    if external_id:
+                        cursor = await conn.execute(
+                            "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
+                            "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
+                            "WHERE tenant=%s AND source=%s AND external_id=%s",
+                            (tenant_id, source, external_id),
+                        )
+                        row = await cursor.fetchone()
+                        if row:
+                            return _request_from_row(row), "duplicate"
                     cursor = await conn.execute(
                         "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                        "external_id,created_at,updated_at FROM unified_requests "
-                        "WHERE tenant=%s AND source=%s AND external_id=%s",
-                        (tenant_id, source, external_id),
+                        "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
+                        "WHERE tenant=%s AND phone=%s AND status='pending_staff_review' "
+                        "ORDER BY created_at LIMIT 1 FOR UPDATE",
+                        (tenant_id, phone),
                     )
                     row = await cursor.fetchone()
                     if row:
-                        return _request_from_row(row), "duplicate"
-                cursor = await conn.execute(
-                    "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                    "external_id,created_at,updated_at FROM unified_requests "
-                    "WHERE tenant=%s AND phone=%s AND status='pending_staff_review' "
-                    "ORDER BY created_at LIMIT 1 FOR UPDATE",
-                    (tenant_id, phone),
-                )
-                row = await cursor.fetchone()
-                if row:
-                    request = _request_from_row(row)
+                        request = _request_from_row(row)
+                        await conn.execute(
+                            "UPDATE unified_requests SET updated_at=CURRENT_TIMESTAMP "
+                            "WHERE tenant=%s AND request_id=%s",
+                            (tenant_id, request.request_id),
+                        )
+                        return request, "reused"
+                    request_id = uuid4().hex
+                    ref = _request_ref()
                     await conn.execute(
-                        "UPDATE unified_requests SET updated_at=CURRENT_TIMESTAMP "
-                        "WHERE tenant=%s AND request_id=%s",
-                        (tenant_id, request.request_id),
+                        "INSERT INTO unified_requests "
+                        "(tenant,request_id,ref,phone,description,urgency,status,"
+                        "source,external_id) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                        (
+                            tenant_id,
+                            request_id,
+                            ref,
+                            phone,
+                            description.strip()[:1000] or "Staff review requested.",
+                            urgency,
+                            "pending_staff_review",
+                            source,
+                            external_id,
+                        ),
                     )
-                    return request, "reused"
-                request_id = uuid4().hex
-                ref = _request_ref()
-                await conn.execute(
-                    "INSERT INTO unified_requests "
-                    "(tenant,request_id,ref,phone,description,urgency,status,source,external_id) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                    (
-                        tenant_id,
-                        request_id,
-                        ref,
-                        phone,
-                        description.strip()[:1000] or "Staff review requested.",
-                        urgency,
-                        "pending_staff_review",
-                        source,
-                        external_id,
-                    ),
-                )
+        except psycopg.errors.UniqueViolation:
+            # The same inbound message can arrive twice at once; the second
+            # insert loses the race against the unique constraint. Answer with
+            # the row the winner wrote instead of failing the webhook.
+            if not external_id:
+                raise
+            existing = await self.request_by_external_id(tenant_id, source, external_id)
+            if existing is None:
+                raise
+            return existing, "duplicate"
         request = await self._request(tenant_id, request_id)
         if request is None:
             raise RuntimeError("Unified request missing after insert")
         return request, "created"
 
+    async def request_by_external_id(
+        self, tenant_id: str, source: str, external_id: str
+    ) -> StaffRequest | None:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
+                "WHERE tenant=%s AND source=%s AND external_id=%s",
+                (tenant_id, source, external_id),
+            )
+            row = await cursor.fetchone()
+        return _request_from_row(row) if row else None
+
     async def _request(self, tenant_id: str, request_id: str) -> StaffRequest | None:
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,created_at,updated_at FROM unified_requests "
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
                 "WHERE tenant=%s AND request_id=%s",
                 (tenant_id, request_id),
             )
@@ -758,13 +896,47 @@ class PostgresContactMemoryStore:
         async with await self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,created_at,updated_at FROM unified_requests WHERE "
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                "FROM unified_requests WHERE "
                 + where
                 + " ORDER BY created_at DESC LIMIT %s",
                 params,
             )
             rows = await cursor.fetchall()
         return [_request_from_row(row) for row in rows]
+
+    async def booked_between(
+        self, tenant_id: str, start: datetime, end: datetime
+    ) -> list[StaffRequest]:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
+                "WHERE tenant=%s AND booked_for IS NOT NULL AND booked_for >= %s "
+                "AND booked_for < %s AND status <> 'hidden' ORDER BY booked_for LIMIT 100",
+                (tenant_id, start, end),
+            )
+            rows = await cursor.fetchall()
+        return [_request_from_row(row) for row in rows]
+
+    async def set_booked_for(
+        self, tenant_id: str, ref: str, when: datetime | None, until: datetime | None = None
+    ) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "UPDATE unified_requests SET booked_for=%s,booked_until=%s,"
+                "updated_at=CURRENT_TIMESTAMP "
+                "WHERE tenant=%s AND (lower(ref)=%s OR request_id LIKE %s) "
+                "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,booked_for,booked_until,created_at,updated_at",
+                (when, until, tenant_id, wanted, wanted + "%"),
+            )
+            row = await cursor.fetchone()
+        return _request_from_row(row) if row else None
 
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None:
         wanted = ref.strip().removeprefix("REQ-").casefold()
@@ -773,11 +945,53 @@ class PostgresContactMemoryStore:
                 "UPDATE unified_requests SET status='done',updated_at=CURRENT_TIMESTAMP "
                 "WHERE tenant=%s AND (lower(ref)=%s OR request_id LIKE %s) "
                 "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,created_at,updated_at",
+                "external_id,booked_for,booked_until,created_at,updated_at",
                 (tenant_id, wanted, wanted + "%"),
             )
             row = await cursor.fetchone()
         return _request_from_row(row) if row else None
+
+    async def request_by_ref(self, tenant_id: str, ref: str) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,booked_for,booked_until,created_at,updated_at "
+                            "FROM unified_requests "
+                "WHERE tenant=%s AND lower(ref)=%s LIMIT 1",
+                (tenant_id, wanted),
+            )
+            row = await cursor.fetchone()
+        return _request_from_row(row) if row else None
+
+    async def set_request_status(
+        self, tenant_id: str, ref: str, status: str
+    ) -> StaffRequest | None:
+        wanted = ref.strip().removeprefix("REQ-").casefold()
+        if not wanted:
+            return None
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "UPDATE unified_requests SET status=%s,updated_at=CURRENT_TIMESTAMP "
+                "WHERE tenant=%s AND lower(ref)=%s "
+                "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
+                "external_id,booked_for,booked_until,created_at,updated_at",
+                (status, tenant_id, wanted),
+            )
+            row = await cursor.fetchone()
+        return _request_from_row(row) if row else None
+
+    async def event_by_id(self, tenant_id: str, event_id: str) -> MemoryEvent | None:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT event_id,tenant,phone,kind,channel,payload,occurred_at "
+                "FROM unified_events WHERE tenant=%s AND event_id=%s",
+                (tenant_id, event_id),
+            )
+            row = await cursor.fetchone()
+        return _event_from_row(row) if row else None
 
     async def summary(self, tenant_id: str, start: datetime, end: datetime) -> dict[str, int]:
         async with await self._connection() as conn:
@@ -853,6 +1067,16 @@ class PostgresContactMemoryStore:
             )
             row = await cursor.fetchone()
         return _draft_from_row(row) if row else None
+
+    async def customer_texts_since(self, tenant_id: str, since: datetime) -> int:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT count(*) FROM unified_outbound WHERE tenant=%s "
+                "AND message_key LIKE 'customer:%%' AND created_at >= %s",
+                (tenant_id, since),
+            )
+            row = await cursor.fetchone()
+        return int(row[0]) if row else 0
 
     async def claim_outbound(
         self, tenant_id: str, message_key: str, to_number: str, body: str, parts: int

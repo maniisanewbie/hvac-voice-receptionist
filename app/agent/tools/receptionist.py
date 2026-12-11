@@ -10,16 +10,54 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+import time
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from pydantic_ai import RunContext, Tool
 
-from app.agent.dependencies import AgentDependencies
+from app.agent.dependencies import AgentDependencies, AvailabilityCache
 from app.agent.intake import AppointmentRequest, AppointmentSlot, IntakeField, SafetyHazard, Urgency
 from app.scheduling.calendar import PendingAppointmentRequest
 
 logger = logging.getLogger(__name__)
+
+
+PREFETCH_DAYS = 7
+PREFETCH_MAX_AGE_SECONDS = 60.0
+
+
+async def prefetch_availability(deps: AgentDependencies, days: int = PREFETCH_DAYS) -> None:
+    """Warm the availability cache at call start so the first slot lookup is local.
+
+    Failure is silent: `list_appointment_slots` falls back to a live fetch.
+    """
+    calendar = deps.calendar
+    if not getattr(calendar, "booking_enabled", False):
+        return
+    start = datetime.now(UTC)
+    end = start + timedelta(days=days)
+    try:
+        slots = await calendar.available_slots(start, end)
+    except Exception as exc:
+        logger.warning("Availability prefetch failed (%s)", type(exc).__name__)
+        return
+    deps.conversation.availability_cache = AvailabilityCache(
+        start=start, end=end, slots=slots, fetched_monotonic=time.monotonic()
+    )
+
+
+def _cached_slots(deps: AgentDependencies, start: datetime, end: datetime) -> list | None:
+    """Serve slots from a fresh prefetch covering the requested range, else None."""
+    cache = deps.conversation.availability_cache
+    if cache is None or time.monotonic() - cache.fetched_monotonic > PREFETCH_MAX_AGE_SECONDS:
+        return None
+    try:
+        if start < cache.start or end > cache.end:
+            return None
+        return [slot for slot in cache.slots if slot.start >= start and slot.end <= end]
+    except TypeError:
+        return None
 
 
 def _clean(value: str | None) -> str | None:
@@ -230,12 +268,16 @@ async def list_appointment_slots(
     calendar = ctx.deps.calendar
     if not getattr(calendar, "booking_enabled", False):
         return "Real slot booking is disabled. Offer a pending staff-confirmed request instead."
-    try:
-        with ctx.deps.conversation.timings.measure("calendar_availability"):
-            intake.offered_slots = await calendar.available_slots(start, end)
-    except Exception as exc:
-        logger.warning("Calendar availability failed (%s)", type(exc).__name__)
-        return "Availability could not be verified. Do not offer or promise any slots."
+    cached = _cached_slots(ctx.deps, start, end)
+    if cached is not None:
+        intake.offered_slots = cached
+    else:
+        try:
+            with ctx.deps.conversation.timings.measure("calendar_availability"):
+                intake.offered_slots = await calendar.available_slots(start, end)
+        except Exception as exc:
+            logger.warning("Calendar availability failed (%s)", type(exc).__name__)
+            return "Availability could not be verified. Do not offer or promise any slots."
     if not intake.offered_slots:
         return "No available slots in that range. Ask for another day."
     return "Available, not reserved; ask caller to choose: " + "; ".join(

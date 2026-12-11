@@ -67,6 +67,7 @@ def test_client_login_cookie_is_secure_and_cannot_be_a_global_operator_token(tmp
     )
     page = client.get("/client/shop-a/login")
     assert page.status_code == 200 and FAKE_PASSWORD not in page.text and HASH not in page.text
+    assert "Sign in to see calls and jobs for Shop A." in page.text
     response = login(client)
     assert response.status_code == 303
     value = response.headers.get_list("set-cookie")[0]
@@ -115,7 +116,7 @@ def test_local_report_filter_and_html_escaping(tmp_path):
     assert "&lt;script&gt;heating&lt;/script&gt;" in page.text
     assert "<script>heating</script>" not in page.text
     assert "Deferred shop questions: equipment: declined" in page.text
-    assert "accepted (not delivery confirmation)" in page.text
+    assert "not proof it was delivered" in page.text
     assert "/client/shop-a/logout" in page.text
     response = client.get("/client/shop-a/reports?tenant_id=shop-b")
     assert len(response.json()["reports"]) == 1
@@ -169,9 +170,11 @@ def test_login_rate_limit_csrf_and_bounded_body(tmp_path):
     )
     assert client.post("/client/shop-a/login", content="password=a&password=b").status_code == 403
     for _ in range(6):
-        assert login(client, password="wrong-password-value").status_code == 403
+        wrong = login(client, password="wrong-password-value")
+        assert wrong.status_code == 403 and "That password did not match" in wrong.text
     response = login(client)
     assert response.status_code == 429 and response.headers["retry-after"] == "300"
+    assert "Wait five minutes" in response.text
 
 
 def test_session_and_rate_limit_memory_are_bounded():
@@ -248,3 +251,97 @@ async def test_file_reload_disable_and_reenable_cannot_restore_an_old_session(tm
     )
     assert login(client).status_code == 303
     assert client.get("/client/shop-a").status_code == 200
+
+
+async def test_the_login_limiter_keys_on_the_ingress_peer_not_the_socket(tmp_path):
+    """Behind the ingress every request has the ingress address; a shared key
+    would throttle the whole shop instead of the attacker."""
+    from starlette.requests import Request
+
+    from app.api.routes.clients import _client_key
+
+    scope = {
+        "type": "http",
+        "headers": [(b"x-forwarded-for", b"203.0.113.9, 198.51.100.7")],
+        "client": ("10.0.0.1", 4444),
+    }
+    request = Request(scope)
+    assert _client_key(request) == "198.51.100.7"
+
+
+@pytest.mark.parametrize(
+    ("status", "wording"),
+    [
+        ("disabled", "switched off"),
+        ("held_storage", "safe alert tracking is unavailable"),
+        ("failed", "rejected the owner alert"),
+        ("unknown", "outcome is unknown"),
+        ("dry_run", "Test mode"),
+    ],
+)
+def test_the_shop_calls_page_states_an_alert_that_did_not_go_out(
+    tmp_path, status, wording
+):
+    app, client, _a, _b = setup(tmp_path)
+    report = _call_report(
+        "shop-a",
+        intake=CallIntake(
+            caller_name="Jordan", urgency="emergency", emergency_alert_status=status
+        ),
+    )
+    app.state.settings.call_log_path.write_text(report.model_dump_json() + "\n")
+    login(client)
+    page = client.get("/client/shop-a")
+    assert page.status_code == 200
+    assert "Owner alert:" in page.text
+    assert wording in page.text
+    assert "not proof it was delivered" not in page.text
+
+
+def test_a_historical_report_without_the_alert_field_is_not_called_unrequested(tmp_path):
+    """Rows saved before the field existed read as unrecorded, never as a decision."""
+    import json
+
+    app, client, _a, _b = setup(tmp_path)
+    report = _call_report(
+        "shop-a", intake=CallIntake(caller_name="Jordan", urgency="emergency")
+    )
+    payload = json.loads(report.model_dump_json())
+    payload["intake"].pop("emergency_alert_status", None)
+    app.state.settings.call_log_path.write_text(json.dumps(payload) + "\n")
+    login(client)
+    page = client.get("/client/shop-a")
+    assert page.status_code == 200
+    assert "no saved owner-alert outcome" in page.text
+    assert "No owner alert was requested" not in page.text
+
+
+def test_a_routine_call_with_no_alert_shows_no_alert_line(tmp_path):
+    app, client, _a, _b = setup(tmp_path)
+    report = _call_report("shop-a", intake=CallIntake(caller_name="Jordan", urgency="routine"))
+    app.state.settings.call_log_path.write_text(report.model_dump_json() + "\n")
+    login(client)
+    page = client.get("/client/shop-a")
+    assert page.status_code == 200
+    assert "Owner alert" not in page.text
+
+
+def test_a_missing_archive_is_not_shown_as_zero_requests(tmp_path):
+    _app, client, shop_a, _ = setup(tmp_path)
+    login(client)
+    page = client.get(f"/client/{shop_a.id}/requests")
+
+    assert page.status_code == 200
+    assert "not set up on this deployment" in page.text
+    assert "Staff requests, last 28 days (0)" not in page.text
+    assert "latest 0 matches" not in page.text
+    assert "Nothing is listed from the archive" in page.text
+
+
+def test_the_jobs_page_does_not_lead_with_the_calls_description(tmp_path):
+    _app, client, shop_a, _ = setup(tmp_path)
+    login(client)
+    page = client.get(f"/client/{shop_a.id}/requests")
+
+    assert "Every job and customer text this shop has, newest first" in page.text
+    assert "Every call this shop took" not in page.text

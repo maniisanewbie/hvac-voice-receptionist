@@ -208,7 +208,14 @@ JSONL file (`CALL_REPORT_PATH`, or a per-tenant `reporting` block:
 `{"type": "jsonl", "path": "..."}`), email to the shop
 (`REPORT_EMAIL_TO` + `SMTP_*`, or per-tenant `{"type": "email", "to": [...]}`;
 the recipient can be a carrier email-to-SMS gateway address so the owner
-gets a text), and an operator-owned webhook (`REPORT_WEBHOOK_URL`). JSONL
+gets a text), and an operator-owned webhook (`REPORT_WEBHOOK_URL`). An
+email-to-SMS gateway address is recognised by its domain (`txt.att.net`,
+`sms.cricketwireless.net`, ...), and it obeys the SMS switch: with
+`SMS_OUTBOUND_ENABLED` off, a gateway recipient is held and Health names it.
+A numeric local part on an ordinary domain (for example
+`2025503595@student.annauniv.edu`) is a normal mailbox. Earlier builds assumed
+any digits-only local part was a phone; that assumption is gone, so check any
+address you used to rely on. JSONL
 paths are relative to the server working directory. **Reporting is opt-in**: with nothing configured, no
 report is produced — test calls are safe before you wire it. Report files
 contain caller PII; `reports/` and `*.jsonl` are gitignored.

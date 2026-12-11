@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
@@ -12,10 +13,21 @@ from fastapi.responses import FileResponse, RedirectResponse
 from app.agent.agent import check_reasoning_model, create_agent
 from app.api.routes import voice_gate
 from app.api.routes.admin import router as admin_router
+from app.api.routes.admin_clients import router as admin_clients_router
+from app.api.routes.admin_context import SECURITY_HEADERS
+from app.api.routes.admin_context import router as admin_context_router
+from app.api.routes.admin_inbox import router as admin_inbox_router
+from app.api.routes.admin_money import router as admin_money_router
+from app.api.routes.admin_network import router as admin_network_router
+from app.api.routes.admin_onboarding import router as admin_onboarding_router
+from app.api.routes.admin_shops import router as admin_shops_router
 from app.api.routes.clients import router as clients_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
 from app.api.routes.owner_sms import router as owner_sms_router
+from app.api.routes.recording import router as recording_router
+from app.api.routes.sms_chat import router as sms_chat_router
+from app.api.routes.unified_sms import SECURITY_HEADERS as SMS_TEST_HEADERS
 from app.api.routes.unified_sms import router as unified_sms_router
 from app.api.routes.voice_gate import router as voice_gate_router
 from app.api.routes.webhooks import router as webhooks_router
@@ -23,9 +35,12 @@ from app.api.websocket.voice import router as voice_router
 from app.calls.phone import PhoneCallService
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.sms_inbox import InMemorySmsInbox, PostgresSmsInbox
 from app.telephony.openai_sip import OpenAISipProvider
+from app.tenants.db_registry import DbTenantRegistry
 from app.tenants.models import openai_api_key_for, openai_webhook_secret_for
 from app.tenants.registry import ReloadingTenantRegistry, load_tenant_registry
+from app.tenants.store import PostgresTenantRecordStore
 from app.unified_sms.agent import UnifiedSmsAgent
 from app.unified_sms.store import InMemoryContactMemoryStore, PostgresContactMemoryStore
 
@@ -58,6 +73,43 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
 
     app.state.tenants = load_tenant_registry(settings)
+    app.state.tenant_store = None
+    app.state.setup_store = None
+    if settings.call_state_database_url is not None:
+        # Shops added on the admin page live in the database, next to the shops
+        # the server file describes. If the table cannot be reached the app keeps
+        # running on the file alone; calls must not depend on the admin page.
+        tenant_store = PostgresTenantRecordStore(
+            settings.call_state_database_url.get_secret_value()
+        )
+        try:
+            async with asyncio.timeout(settings.call_state_timeout_seconds):
+                await tenant_store.initialize()
+            app.state.tenant_store = tenant_store
+            app.state.tenants = DbTenantRegistry(app.state.tenants, tenant_store)
+        except Exception as exc:
+            logger.error(
+                "Shop records unavailable (%s); using the server file only",
+                type(exc).__name__,
+            )
+    # The shop setup checklist: durable when there is a database, in memory
+    # otherwise, so the admin page still renders on a preview deploy.
+    from app.admin.setup import InMemorySetupStore, PostgresSetupStore
+
+    setup_store: object = InMemorySetupStore()
+    if settings.call_state_database_url is not None:
+        candidate = PostgresSetupStore(settings.call_state_database_url.get_secret_value())
+        try:
+            async with asyncio.timeout(settings.call_state_timeout_seconds):
+                await candidate.initialize()
+            setup_store = candidate
+        except Exception as exc:
+            logger.error(
+                "Shop setup records unavailable (%s); checklist will not persist",
+                type(exc).__name__,
+            )
+    app.state.setup_store = setup_store
+    app.state.sms_inbox = None
     app.state.unified_sms_store = None
     app.state.unified_sms_agent = None
     if settings.unified_sms_enabled:
@@ -77,11 +129,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         unified_store = (
             PostgresContactMemoryStore(dsn) if dsn is not None else InMemoryContactMemoryStore()
         )
+        # Texts on the shared number that belong to no single shop wait here.
+        sms_inbox = PostgresSmsInbox(dsn) if dsn is not None else InMemorySmsInbox()
+        async with asyncio.timeout(settings.call_state_timeout_seconds):
+            await sms_inbox.initialize()
+        app.state.sms_inbox = sms_inbox
         async with asyncio.timeout(settings.call_state_timeout_seconds):
             await unified_store.initialize()
             await unified_store.delete_older_than(settings.unified_sms_retention_days)
         app.state.unified_sms_store = unified_store
-        app.state.unified_sms_agent = UnifiedSmsAgent(settings, unified_store)
+        app.state.unified_sms_agent = UnifiedSmsAgent(
+            settings, unified_store, model_client=_owner_chat_model(settings)
+        )
+        await _build_sms_chat(app, settings, unified_store)
     sms_tenants = await app.state.tenants.list_tenants()
     needs_sms_store = settings.owner_sms_enabled or any(
         tenant.owner_sms.enabled
@@ -102,9 +162,52 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with asyncio.timeout(settings.call_state_timeout_seconds):
             await OwnerSmsStore(settings.call_state_database_url.get_secret_value()).initialize()
     async with contextlib.AsyncExitStack() as resources:
+        if settings.call_state_database_url is not None:
+            from app.agent.state import close_pools
+
+            resources.push_async_callback(close_pools)
         recovery = getattr(app.state, "call_state_recovery", None)
         if recovery is not None:
             resources.push_async_callback(_stop_task, recovery)
+        if settings.recording_enabled:
+            from app.reporting import recordings as recording_index
+            from app.voice.notice import resolve_recording_notice
+
+            index = recording_index.index_for(settings)
+            if index is None:
+                index = recording_index.InMemoryRecordingIndex()
+            recording_index.set_index(index)
+            try:
+                async with asyncio.timeout(settings.call_state_timeout_seconds):
+                    await index.initialize()
+            except Exception as exc:
+                logger.warning("Recording index unavailable (%s)", type(exc).__name__)
+            if settings.call_state_database_url is None:
+                logger.warning(
+                    "RECORDING_ENABLED without Postgres: recording links will not "
+                    "survive a restart."
+                )
+            if resolve_recording_notice(settings) is None:
+                logger.error(
+                    "RECORDING_ENABLED but the notice clip is missing or unreadable; "
+                    "add it before taking calls."
+                )
+            if settings.telnyx_api_key is None:
+                logger.error(
+                    "RECORDING_ENABLED without TELNYX_API_KEY: recordings cannot be "
+                    "found, linked or deleted."
+                )
+            retention_watch = asyncio.create_task(
+                _recording_retention(index, settings)
+            )
+            resources.push_async_callback(_stop_task, retention_watch)
+        if settings.call_state_database_url is not None:
+            retention_watch = asyncio.create_task(
+                _call_data_retention(
+                    settings.call_state_database_url.get_secret_value(), settings
+                )
+            )
+            resources.push_async_callback(_stop_task, retention_watch)
         if settings.unified_sms_enabled and app.state.unified_sms_store is not None:
             retention_watch = asyncio.create_task(
                 _unified_sms_retention(
@@ -113,7 +216,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             resources.push_async_callback(_stop_task, retention_watch)
         if (
-            isinstance(app.state.tenants, ReloadingTenantRegistry)
+            isinstance(app.state.tenants, (ReloadingTenantRegistry, DbTenantRegistry))
             and settings.tenants_reload_interval_seconds > 0
         ):
             tenant_watch = asyncio.create_task(
@@ -167,8 +270,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if settings.owner_sms_enabled:
             from app.owner_sms import OwnerSmsWorker
 
-            worker = OwnerSmsWorker(settings, app.state.tenants)
+            worker = OwnerSmsWorker(
+                settings, app.state.tenants, unified_store=app.state.unified_sms_store
+            )
             resources.push_async_callback(_stop_task, asyncio.create_task(worker.run()))
+        if settings.sms_sweep_enabled and getattr(app.state, "sms_chat_agent", None) is not None:
+            from app.sms_chat.sweep import UnansweredSweep
+
+            sweep = UnansweredSweep(settings, app.state.tenants, app.state.sms_chat_agent)
+            resources.push_async_callback(_stop_task, asyncio.create_task(sweep.run()))
         yield
 
 
@@ -220,6 +330,102 @@ async def _postgres_recovery(
     logger.error("Postgres call state recovery gave up after %.0f minutes", deadline_seconds / 60)
 
 
+def _owner_chat_model(settings):
+    """Owner-facing chat model, or None to keep the free deterministic path."""
+    if not settings.owner_chat_enabled or settings.realtime_voice_api_key is None:
+        return None
+    from openai import AsyncOpenAI
+
+    from app.unified_sms.owner_chat import OpenAIOwnerModel
+
+    client = AsyncOpenAI(
+        api_key=settings.realtime_voice_api_key.get_secret_value(),
+        max_retries=0,
+        timeout=settings.sms_chat_timeout_seconds,
+    )
+    return OpenAIOwnerModel(client, settings.owner_chat_model or settings.openai_reasoning_model)
+
+
+async def _build_sms_chat(app, settings, unified_store) -> None:
+    """Admin memory editor plus the conversational agent (offline by default)."""
+    from app.sms_chat.agent import SmsChatAgent
+    from app.sms_chat.consent import InMemoryConsentStore, PostgresConsentStore
+    from app.sms_chat.memory_admin import (
+        InMemoryMemoryAdminStore,
+        MemoryAdminService,
+        PostgresMemoryAdminStore,
+    )
+    from app.sms_chat.model import OfflineChatModel
+
+    dsn = (
+        settings.call_state_database_url.get_secret_value()
+        if settings.call_state_database_url is not None
+        else None
+    )
+    durable = isinstance(unified_store, PostgresContactMemoryStore) and dsn is not None
+    admin_store = PostgresMemoryAdminStore(dsn) if durable else InMemoryMemoryAdminStore()
+    async with asyncio.timeout(settings.call_state_timeout_seconds):
+        await admin_store.initialize()
+    consent_store = PostgresConsentStore(dsn) if durable else InMemoryConsentStore()
+    async with asyncio.timeout(settings.call_state_timeout_seconds):
+        await consent_store.initialize()
+    service = MemoryAdminService(unified_store, admin_store, consent_store)
+    model = OfflineChatModel()
+    if settings.sms_chat_enabled and settings.realtime_voice_api_key is not None:
+        from openai import AsyncOpenAI
+
+        from app.sms_chat.model import OpenAIChatModel
+
+        client = AsyncOpenAI(
+            api_key=settings.realtime_voice_api_key.get_secret_value(),
+            max_retries=0,
+            timeout=settings.sms_chat_timeout_seconds,
+        )
+        model = OpenAIChatModel(
+            client, settings.sms_chat_model or settings.openai_reasoning_model
+        )
+    app.state.sms_chat_admin = service
+    app.state.sms_chat_consent = consent_store
+    app.state.sms_chat_agent = SmsChatAgent(
+        settings, unified_store, model=model, memory_admin=service, consent=consent_store
+    )
+
+
+async def _recording_retention_pass(index, settings, *, now=None) -> list[tuple[str, str]]:
+    """Delete every recording past the window once; returns (id, status) pairs."""
+    api_key = settings.telnyx_api_key
+    if api_key is None:
+        return []
+    from app.telephony.recordings_api import delete_recording
+
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=settings.recording_retention_days)
+    try:
+        due = await index.due_for_delete(cutoff)
+    except Exception as exc:
+        logger.warning("Recording retention scan failed (%s)", type(exc).__name__)
+        return []
+    outcomes: list[tuple[str, str]] = []
+    for recording_id in due:
+        status = await delete_recording(api_key.get_secret_value(), recording_id)
+        if status in {"deleted", "missing"}:
+            try:
+                await index.mark_deleted(recording_id)
+            except Exception as exc:
+                logger.warning("Recording retention mark failed (%s)", type(exc).__name__)
+        logger.info("Recording retention: %s -> %s", recording_id[:8], status)
+        outcomes.append((recording_id, status))
+    return outcomes
+
+
+async def _recording_retention(index, settings) -> None:
+    """Daily delete of recordings past the window, logged one by one."""
+    if settings.telnyx_api_key is None:
+        return
+    while True:
+        await _recording_retention_pass(index, settings)
+        await asyncio.sleep(24 * 60 * 60)
+
+
 async def _unified_sms_retention(store, days: int) -> None:
     while True:
         await asyncio.sleep(24 * 60 * 60)
@@ -227,6 +433,27 @@ async def _unified_sms_retention(store, days: int) -> None:
             await store.delete_older_than(days)
         except Exception as exc:
             logger.warning("Unified SMS retention failed (%s)", type(exc).__name__)
+
+
+async def _call_data_retention(dsn: str, settings) -> None:
+    """Daily delete of per-call state and finished reports past their windows."""
+    from app.agent.state import PostgresCallStateStore
+    from app.reporting.outbox import ReportOutbox
+
+    state_store = PostgresCallStateStore(dsn)
+    outbox = ReportOutbox(dsn)
+    while True:
+        try:
+            await state_store.delete_older_than(settings.call_state_retention_days)
+            await outbox.delete_older_than(settings.report_retention_days)
+            logger.info(
+                "Call data retention: kept %d days of call state and %d days of reports",
+                settings.call_state_retention_days,
+                settings.report_retention_days,
+            )
+        except Exception as exc:
+            logger.warning("Call data retention failed (%s)", type(exc).__name__)
+        await asyncio.sleep(24 * 60 * 60)
 
 
 async def _stop_task(task: asyncio.Task[None]) -> None:
@@ -253,6 +480,39 @@ def create_app() -> FastAPI:
     # OWNER_DASHBOARD_TOKEN is configured, so it is safe to mount everywhere.
     app.include_router(dashboard_router)
     app.include_router(admin_router)
+    app.include_router(admin_context_router)
+    app.include_router(admin_shops_router)
+    app.include_router(admin_onboarding_router)
+    # The owner's recording link. 404s with a plain message while recording is
+    # switched off, so it is safe to mount everywhere.
+    app.include_router(recording_router)
+    app.include_router(admin_clients_router)
+    app.include_router(admin_network_router)
+    app.include_router(admin_money_router)
+    app.include_router(admin_inbox_router)
+
+    @app.middleware("http")
+    async def _memory_admin_headers(request: Request, call_next):
+        """Security headers on every /admin/context response, errors included.
+
+        The page sets them itself, but a 403, 429 or 404 from the same route is
+        still rendered by a browser, so the frame, sniff and referrer rules
+        belong on those too.
+        """
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith("/admin"):
+            # The owner dashboard renders inline styles only and no scripts, so
+            # the same strict policy as the memory admin applies to it too. The
+            # referrer rule matters most: a dashboard URL can carry the token.
+            for name, value in SECURITY_HEADERS.items():
+                response.headers.setdefault(name, value)
+        elif path.startswith("/sms-test"):
+            for name, value in SMS_TEST_HEADERS.items():
+                response.headers.setdefault(name, value)
+        return response
+
+    app.include_router(sms_chat_router)
     app.include_router(clients_router)
     # Optional token gate for the browser voice channel; the login routes
     # 404 unless BROWSER_CHANNEL_TOKEN is set.

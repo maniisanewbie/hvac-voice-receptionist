@@ -72,6 +72,8 @@ async def test_timed_out_model_preserves_partial_tool_state(monkeypatch):
 
     with deps.agent.override(model=FunctionModel(slow)), pytest.raises(TimeoutError):
         await process_user_message("Caller: Dana.", deps)
+    if deps.conversation.state_save_task is not None:
+        await deps.conversation.state_save_task
     assert saved.call_args.args[-1].caller_name == "Dana"
     assert deps.conversation.state_persisted
 
@@ -100,6 +102,8 @@ async def test_real_postgres_restart_tenant_isolation_and_correction():
         ("defer_call_intake_fields", {"fields": ["callback_phone"], "status": "later"}),
     )):
         await process_user_message("Caller: Dana. I'll give my number later.", deps)
+    if deps.conversation.state_save_task is not None:
+        await deps.conversation.state_save_task
     second = make_deps()
     second.settings.call_state_database_url = SecretStr(dsn)
     second.call = replace(second.call, tenant_id="shop-a", provider_session_id=identity)
@@ -107,6 +111,8 @@ async def test_real_postgres_restart_tenant_isolation_and_correction():
         ("update_call_intake", {"caller_name": "Dina"}),
     )):
         await process_user_message("Caller: Actually my name is Dina.", second)
+    if second.conversation.state_save_task is not None:
+        await second.conversation.state_save_task
     assert second.intake.caller_name == "Dina"
     assert second.intake.deferred_fields == {"callback_phone": "later"}
     restored = await PostgresCallStateStore(dsn).load("shop-a", state_key(second.call))

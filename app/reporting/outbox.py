@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime
 from typing import Any
 
 from psycopg.types.json import Jsonb
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS summary_attempts (
 );
 CREATE TABLE IF NOT EXISTS call_reports (
     tenant TEXT NOT NULL, call_id TEXT NOT NULL, payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant, call_id)
 );
 CREATE TABLE IF NOT EXISTS report_outbox (
@@ -52,6 +54,29 @@ class ReportOutbox(PostgresCallStateStore):
         await super().initialize()
         async with await self._connection() as conn:
             await conn.execute(SCHEMA)
+            # Tables created before retention existed have no write time; give
+            # them one so old rows age out instead of living forever.
+            await conn.execute(
+                "ALTER TABLE call_reports ADD COLUMN IF NOT EXISTS created_at "
+                "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP"
+            )
+
+    async def delete_older_than(self, days: int) -> None:
+        """Delete finished reports and their outbox rows past the window.
+
+        Caller reports carry a name, a callback number and a service address,
+        so they are kept for a window and then removed rather than accumulating
+        in the database forever.
+        """
+        if days < 1:
+            raise ValueError("Retention must be at least one day")
+        window = "CURRENT_TIMESTAMP - (%s * INTERVAL '1 day')"
+        async with await self._connection() as conn:
+            await conn.execute(f"DELETE FROM call_reports WHERE created_at < {window}", (days,))
+            await conn.execute(f"DELETE FROM report_outbox WHERE updated_at < {window}", (days,))
+            await conn.execute(
+                f"DELETE FROM summary_attempts WHERE attempted_at < {window}", (days,)
+            )
 
     async def claim_summary(self, tenant: str | None, call_id: str) -> bool:
         """Durable one-attempt budget. An uncertain model request is never retried."""
@@ -89,6 +114,45 @@ class ReportOutbox(PostgresCallStateStore):
                 (tenant_id, tenant_id, limit),
             )
             return [row[0] for row in await cursor.fetchall()]
+
+    async def reports_in_period(
+        self, start: datetime, end: datetime, *, tenant_id: str | None, limit: int
+    ) -> list[dict]:
+        # Missing timestamps might belong to the requested period. Include those rows
+        # so a completeness-sensitive caller cannot mistake them for absent reports.
+        date = "(payload->>'ended_at')::timestamptz"
+        sql = ("SELECT payload FROM call_reports WHERE "
+               f"({date} IS NULL OR ({date} >= %s AND {date} < %s)) ")
+        params: tuple[Any, ...] = (start, end)
+        if tenant_id is not None:
+            sql += "AND tenant=%s "
+            params += (tenant_id,)
+        async with await self._connection() as conn:
+            cursor = await conn.execute(sql + "LIMIT %s", (*params, limit))
+            return [row[0] for row in await cursor.fetchall()]
+
+    async def latest_phone_reports(self, tenant_ids: list[str]) -> dict[str, datetime | None]:
+        """Latest saved phone report where the tenant has at most 50 retained reports.
+
+        No key means the shop exceeds the bound; a null timestamp means the
+        full retained set was checked and had no phone reports.
+        """
+        if not tenant_ids:
+            return {}
+        if len(tenant_ids) > 12:
+            return {}
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT shops.id, COUNT(r.payload), MAX(CASE WHEN "
+                "r.payload->>'channel'='phone' AND r.payload->>'tenant_id'=shops.id "
+                "THEN (r.payload->>'ended_at')::timestamptz END) "
+                "FROM unnest(%s::text[]) AS shops(id) LEFT JOIN LATERAL ("
+                "SELECT payload FROM call_reports WHERE tenant=shops.id ORDER BY call_id LIMIT 51"
+                ") r ON TRUE GROUP BY shops.id",
+                (tenant_ids,),
+            )
+            rows = await cursor.fetchall()
+            return {tenant: stamp for tenant, count, stamp in rows if count <= 50}
 
     async def enqueue(self, report: Any, reporters: list[Any]) -> None:
         tenant = report.tenant_id or ""

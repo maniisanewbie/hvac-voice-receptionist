@@ -428,6 +428,18 @@ class OwnerSmsStore(PostgresCallStateStore):
             )
             return count, await cursor.fetchall()
 
+    async def owner_requests(self, tenant, *, limit=50):
+        """Only the owner-texted requests, for the one job list the admin page shows."""
+        if not 1 <= limit <= 50:
+            raise ValueError("Request limit must be between 1 and 50")
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT id,details,status,created_at FROM owner_sms_requests WHERE tenant=%s "
+                "ORDER BY created_at DESC,id LIMIT %s",
+                (tenant.id, limit),
+            )
+            return await cursor.fetchall()
+
     async def consent(
         self, tenant, message_id, event_id, subscribed, occurred_at, *, queue_ack=False
     ):

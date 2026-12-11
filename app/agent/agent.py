@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import logging
 
+import httpx
 from openai import AsyncOpenAI
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
@@ -43,7 +45,15 @@ def _build_model(settings: Settings) -> tuple[Model, ModelSettings]:
     openai_settings = OpenAIResponsesModelSettings(openai_store=False)
     if settings.openai_reasoning_effort is not None:
         openai_settings["openai_reasoning_effort"] = settings.openai_reasoning_effort
-    provider = OpenAIProvider(api_key=api_key.get_secret_value())
+    # Keep the TLS session to api.openai.com warm: httpx expires idle
+    # keep-alive connections after 5 s by default, and backend turns within
+    # a call sit further apart than that, so every delegation would re-do
+    # the TCP+TLS handshake. The client lives as long as the process.
+    http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(120.0, connect=10.0),
+        limits=httpx.Limits(keepalive_expiry=120.0),
+    )
+    provider = OpenAIProvider(api_key=api_key.get_secret_value(), http_client=http_client)
     model = OpenAIResponsesModel(settings.openai_reasoning_model, provider=provider)
     return model, openai_settings
 
@@ -83,6 +93,32 @@ def trim_history(messages: list[ModelMessage], limit: int = MAX_HISTORY_MESSAGES
         del messages[0]
 
 
+async def restore_call_state(dependencies: AgentDependencies) -> None:
+    """Load any saved intake for this call once; safe to call early (call start).
+
+    Preloading at call start moves the Postgres read off the first delegated
+    turn, where the caller would otherwise wait for it.
+    """
+    from app.agent.state import PostgresCallStateStore, state_key
+
+    conversation = dependencies.conversation
+    dsn = dependencies.settings.call_state_database_url
+    store = PostgresCallStateStore(dsn.get_secret_value()) if dsn else None
+    if store is None or conversation.state_loaded:
+        return
+    call = dependencies.call
+    timeout = dependencies.settings.call_state_timeout_seconds
+    try:
+        with conversation.timings.measure("state_restore"):
+            async with asyncio.timeout(timeout):
+                restored = await store.load(call.tenant_id, state_key(call))
+        if restored is not None and dependencies.intake == type(restored)():
+            dependencies.intake = restored
+    except Exception as exc:
+        logger.warning("Call state restore failed (%s)", type(exc).__name__)
+    conversation.state_loaded = True
+
+
 async def process_user_message(message: str, dependencies: AgentDependencies) -> str:
     """Route a delegation request through the reasoning agent.
 
@@ -91,22 +127,7 @@ async def process_user_message(message: str, dependencies: AgentDependencies) ->
     """
     conversation = dependencies.conversation
     async with conversation.lock:
-        from app.agent.state import PostgresCallStateStore, state_key
-
-        dsn = dependencies.settings.call_state_database_url
-        store = PostgresCallStateStore(dsn.get_secret_value()) if dsn else None
-        call = dependencies.call
-        timeout = dependencies.settings.call_state_timeout_seconds
-        if store is not None and not conversation.state_loaded:
-            try:
-                with conversation.timings.measure("state_restore"):
-                    async with asyncio.timeout(timeout):
-                        restored = await store.load(call.tenant_id, state_key(call))
-                if restored is not None and dependencies.intake == type(restored)():
-                    dependencies.intake = restored
-            except Exception as exc:
-                logger.warning("Call state restore failed (%s)", type(exc).__name__)
-            conversation.state_loaded = True
+        await restore_call_state(dependencies)
         try:
             with conversation.timings.measure("backend_reasoning_and_tools"):
                 async with asyncio.timeout(AGENT_TIMEOUT_SECONDS):
@@ -119,14 +140,31 @@ async def process_user_message(message: str, dependencies: AgentDependencies) ->
             trim_history(conversation.messages)
         finally:
             conversation.state_persisted = False
+            from app.agent.state import PostgresCallStateStore, state_key
+
+            dsn = dependencies.settings.call_state_database_url
+            store = PostgresCallStateStore(dsn.get_secret_value()) if dsn else None
+            call = dependencies.call
+            timeout = dependencies.settings.call_state_timeout_seconds
             if store is not None:
-                try:
-                    with conversation.timings.measure("state_save"):
-                        async with asyncio.timeout(timeout):
-                            await store.save(call.tenant_id, state_key(call), dependencies.intake)
-                    conversation.state_persisted = True
-                except Exception as exc:
-                    logger.warning("Call state save failed (%s)", type(exc).__name__)
+                # Persist in the background so the caller's reply is not gated
+                # on the state-store round trip. Saves stay ordered per call.
+                snapshot = dependencies.intake.model_copy(deep=True)
+                previous = conversation.state_save_task
+
+                async def _save_state() -> None:
+                    if previous is not None:
+                        with contextlib.suppress(Exception):
+                            await previous
+                    try:
+                        with conversation.timings.measure("state_save"):
+                            async with asyncio.timeout(timeout):
+                                await store.save(call.tenant_id, state_key(call), snapshot)
+                        conversation.state_persisted = True
+                    except Exception as exc:
+                        logger.warning("Call state save failed (%s)", type(exc).__name__)
+
+                conversation.state_save_task = asyncio.create_task(_save_state())
     return clean_spoken_reply(result.output)
 
 

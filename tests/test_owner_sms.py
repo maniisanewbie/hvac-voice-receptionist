@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -51,6 +52,7 @@ def config(dsn=None, **values):
         _env_file=None,
         call_state_database_url=dsn,
         owner_sms_enabled=True,
+        sms_outbound_enabled=True,
         owner_sms_dry_run=False,
         owner_sms_api_key="synthetic-sms-key",
     )
@@ -491,3 +493,18 @@ async def test_reporter_rejects_foreign_tenant_and_remembers_accepted_call(monke
     report = _call_report(tenant.id)
     assert await reporter.report(report) == "accepted"
     assert (await OwnerSmsStore(dsn).contact(tenant))[1] == report.call_id
+
+
+def test_a_signed_payload_older_than_five_minutes_is_refused():
+    """Replaying an old but correctly signed webhook must not be accepted."""
+    private = Ed25519PrivateKey.generate()
+    raw_key = private.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    public = base64.b64encode(raw_key).decode()
+    raw = b"synthetic-replay"
+    signature = base64.b64encode(private.sign(b"0|" + raw)).decode()
+    assert verified(raw, signature, "0", public, now=0)
+    assert verified(raw, signature, "0", public, now=299)
+    assert not verified(raw, signature, "0", public, now=301)
+    assert not verified(raw, signature, "0", public, now=-301)

@@ -36,7 +36,7 @@ AGENT_TIMEOUT_FALLBACK = (
 # silence. A client delegation may receive several commentary updates:
 # https://developers.openai.com/api/docs/guides/live-delegation
 HOLD_MESSAGE = "One moment while I take care of that."
-HOLD_AFTER_SECONDS = 4.0
+HOLD_AFTER_SECONDS = 2.0
 
 ROLE_LABELS = {"user": "Caller", "assistant": "Assistant"}
 MAX_TRANSCRIPT_SEGMENTS = 30
@@ -56,8 +56,8 @@ class VoiceAgentBridge:
         voice: VoiceSession,
         deps: AgentDependencies,
         *,
-        settle_seconds: float = 0.3,
-        max_settle_seconds: float = 1.5,
+        settle_seconds: float = 0.15,
+        max_settle_seconds: float = 0.8,
         idle_timeout_seconds: float = 0.0,
         max_session_seconds: float = 0.0,
         hold_after_seconds: float = HOLD_AFTER_SECONDS,
@@ -75,6 +75,10 @@ class VoiceAgentBridge:
         self._max_session_seconds = max_session_seconds
         self._transcript: list[tuple[Role, str]] = []
         self._last_user_fragment_at: float | None = None
+        # Furthest user-transcript coverage on the provider's session
+        # timeline (max end_ms seen), used to skip the settle wait when the
+        # delegation offset is already covered.
+        self._user_coverage_ms: float | None = None
         self._last_activity_at = time.monotonic()
         self._tasks: set[asyncio.Task[None]] = set()
         self._turn_lock = asyncio.Lock()
@@ -95,6 +99,10 @@ class VoiceAgentBridge:
         self._last_activity_at = time.monotonic()
         if event.role == "user":
             self._last_user_fragment_at = time.monotonic()
+            if event.end_ms is not None and (
+                self._user_coverage_ms is None or event.end_ms > self._user_coverage_ms
+            ):
+                self._user_coverage_ms = event.end_ms
         if self._transcript and self._transcript[-1][0] == event.role:
             role, text = self._transcript[-1]
             self._transcript[-1] = (role, text + event.text)
@@ -114,13 +122,23 @@ class VoiceAgentBridge:
     def _has_user_speech(self) -> bool:
         return any(role == "user" and text.strip() for role, text in self._transcript)
 
-    async def _wait_for_transcript_settle(self) -> None:
+    async def _wait_for_transcript_settle(self, offset_ms: float | None = None) -> None:
         """Wait until the caller's transcript has stopped arriving.
 
-        Transcripts can lag the delegation event, so this waits for at least one
-        caller fragment and then for `settle_seconds` of quiet, never longer
-        than `max_settle_seconds` in total.
+        When the provider's session timeline already covers the delegation's
+        offset, every word the caller said for this turn has arrived and the
+        wait is skipped entirely. Otherwise transcripts can lag the
+        delegation event, so this waits for at least one caller fragment and
+        then for `settle_seconds` of quiet, never longer than
+        `max_settle_seconds` in total.
         """
+        if (
+            offset_ms is not None
+            and self._user_coverage_ms is not None
+            and self._user_coverage_ms >= offset_ms
+            and self._has_user_speech()
+        ):
+            return
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._max_settle_seconds
         while loop.time() < deadline:
@@ -173,12 +191,14 @@ class VoiceAgentBridge:
         with contextlib.suppress(asyncio.CancelledError):
             await hold
 
-    async def _handle_delegation(self, delegation_id: str) -> None:
+    async def _handle_delegation(
+        self, delegation_id: str, offset_ms: float | None = None
+    ) -> None:
         # Serialize transcript snapshots as well as model runs. Otherwise two
         # overlapping delegations race to consume the same caller fragments.
         async with self._turn_lock:
             try:
-                if not await self._run_turn(delegation_id):
+                if not await self._run_turn(delegation_id, offset_ms):
                     return
             except asyncio.CancelledError:
                 # The socket dropped mid-turn: leave the entry in `_in_flight`
@@ -188,14 +208,14 @@ class VoiceAgentBridge:
             self._deps.conversation.delegation_replies.pop(delegation_id, None)
             self._seen_delegations.append(delegation_id)
 
-    async def _run_turn(self, delegation_id: str) -> bool:
+    async def _run_turn(self, delegation_id: str, offset_ms: float | None = None) -> bool:
         cached = self._deps.conversation.delegation_replies.get(delegation_id)
         if cached is not None:
             return await self._respond(cached, delegation_id)
         request = self._in_flight.get(delegation_id)
         if request is None:
             with self._deps.conversation.timings.measure("transcript_settle"):
-                await self._wait_for_transcript_settle()
+                await self._wait_for_transcript_settle(offset_ms)
             if not self._has_user_speech():
                 self._transcript.clear()
                 return await self._respond(EMPTY_REQUEST_FALLBACK, delegation_id)
@@ -252,7 +272,9 @@ class VoiceAgentBridge:
                     raise VoiceSessionError("Too many pending voice requests.")
                 self._in_flight[event.delegation_id] = None
                 self._last_activity_at = time.monotonic()
-                task = asyncio.create_task(self._handle_delegation(event.delegation_id))
+                task = asyncio.create_task(
+                    self._handle_delegation(event.delegation_id, event.offset_ms)
+                )
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
             await emit(event)
@@ -326,3 +348,13 @@ class VoiceAgentBridge:
                 task.cancel()
             with contextlib.suppress(Exception):
                 await asyncio.gather(*tasks, return_exceptions=True)
+            # Land any background state save before the session fully closes.
+            save = (
+                self._deps.conversation.state_save_task
+                if self._deps is not None
+                else None
+            )
+            if save is not None:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                        await save

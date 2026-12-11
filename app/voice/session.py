@@ -11,10 +11,16 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class TranscriptEvent:
-    """A transcript fragment emitted by the realtime voice provider."""
+    """A transcript fragment emitted by the realtime voice provider.
+
+    start_ms/end_ms are the fragment's interval on the provider's session
+    timeline when the provider supplies them (None on channels that don't).
+    """
 
     role: Literal["user", "assistant"]
     text: str
+    start_ms: float | None = None
+    end_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,9 +32,15 @@ class AudioOutputEvent:
 
 @dataclass(frozen=True, slots=True)
 class DelegationRequestEvent:
-    """The voice provider delegated a task to the client for the agent to answer."""
+    """The voice provider delegated a task to the client for the agent to answer.
+
+    offset_ms is the delegation's position on the provider's session
+    timeline: transcript coverage at or past it means the caller's words
+    for this turn have all arrived.
+    """
 
     delegation_id: str
+    offset_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

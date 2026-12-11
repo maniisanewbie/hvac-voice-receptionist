@@ -43,7 +43,7 @@ async def test_summary_has_exact_latest_facts_and_unknowns():
     assert status == "model_validated"
     assert "Corrected name" in text
     assert "Callback phone: unknown" in text
-    assert "Booking status: unknown" in text
+    assert "Booking status: outcome unknown, staff must check" in text
     assert "later" in text
 
 
@@ -156,3 +156,28 @@ async def test_repeated_teardown_cannot_change_immutable_report_audience(tmp_pat
     stored = await outbox.read(deps.call.tenant_id, deps.call.call_id)
     assert stored[0]["intake"]["caller_name"] == "Original fact"
     assert sink_id(sink) not in stored[1]
+
+
+def test_the_deterministic_summary_speaks_plain_words_not_internal_tokens():
+    from app.reporting.summary import render_facts
+
+    intake = CallIntake(
+        caller_name="Jordan",
+        urgency="emergency",
+        emergency_alert_status="held_configuration",
+        appointment=AppointmentRequest(preferred_window="today", status="unknown"),
+    )
+    text = render_facts(stored_facts(intake))
+    assert "held_configuration" not in text
+    assert "no recipient or sending credential is configured" in text
+    assert "outcome unknown, staff must check" in text
+    assert "pending_confirmation" not in text
+
+
+def test_the_summary_does_not_turn_an_unrecorded_alert_into_a_decision():
+    from app.reporting.summary import render_facts
+
+    intake = CallIntake(caller_name="Jordan", urgency="emergency")
+    text = render_facts(stored_facts(intake))
+    assert "no saved owner-alert outcome" in text
+    assert "No owner alert was requested" not in text

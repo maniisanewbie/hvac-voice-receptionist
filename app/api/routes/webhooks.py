@@ -5,15 +5,18 @@ and `POST /webhooks/openai/{tenant_id}` (pin the tenant in the URL, the
 recommended multi-tenant setup with one OpenAI project per tenant).
 """
 
+import json
 import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
 
+from app.api.routes.owner_sms import verified
 from app.calls.phone import PhoneCallService
 from app.core.config import Settings, get_settings
 from app.telephony.loopback import start_loopback_playback
+from app.telephony.recording import parse_recording_saved, start_call_recording
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +76,37 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
     `TELNYX_LOOPBACK_PLAYBACK_URL` configured, a `call.answered` event also
     starts playback of the prepared caller clip on that leg, anchored to the
     webhook so no operator timing is needed. Unset keeps this a pure ack.
+
+    Call recording: with `RECORDING_ENABLED` and `TELNYX_API_KEY` set, a
+    `call.answered` event also starts recording on that leg (default-off;
+    Telnyx bills recording storage). `call.recording.saved` events are
+    parsed and logged; recordings are retrieved from Telnyx storage.
     """
+    settings = _settings(request)
+    public_key = settings.telnyx_call_webhook_public_key
+    if not public_key:
+        return JSONResponse({"status": "not_configured"}, status_code=503)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_WEBHOOK_BYTES:
+            return JSONResponse({"status": "too_large"}, status_code=413)
+        raw.extend(chunk)
+    if not verified(
+        bytes(raw),
+        request.headers.get("telnyx-signature-ed25519"),
+        request.headers.get("telnyx-timestamp"),
+        public_key,
+    ):
+        return JSONResponse({"status": "unauthorized"}, status_code=403)
+
     event_type = "unknown"
     call_control_id: str | None = None
+    payload: dict | None = None
     try:
-        payload = await request.json()
-        if isinstance(payload, dict):
-            data = payload.get("data")
+        body = json.loads(raw)
+        if isinstance(body, dict):
+            payload = body
+            data = body.get("data")
             if isinstance(data, dict):
                 record = data.get("event_type")
                 if isinstance(record, str) and record:
@@ -94,7 +121,6 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
     logger.info("Telnyx call-control event: %s", event_type)
 
     if event_type == "call.answered" and call_control_id is not None:
-        settings = _settings(request)
         media_url = settings.telnyx_loopback_playback_url
         api_key = settings.telnyx_api_key
         if media_url and api_key is not None:
@@ -102,6 +128,24 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
                 call_control_id,
                 api_key=api_key.get_secret_value(),
                 media_url=media_url,
+            )
+        # Inbound call recording: default-off, and only with a Telnyx API
+        # key configured. Never blocks the ack; recordings land in Telnyx
+        # storage and surface as call.recording.saved events below.
+        if settings.recording_enabled and api_key is not None:
+            await start_call_recording(
+                call_control_id,
+                api_key=api_key.get_secret_value(),
+                channels=settings.recording_channels,
+                recording_format=settings.recording_format,
+            )
+    if event_type == "call.recording.saved" and payload is not None:
+        saved = parse_recording_saved(payload)
+        if saved is not None:
+            logger.info(
+                "Call recording saved (duration_ms=%s, url=%s)",
+                saved.duration_millis,
+                "yes" if saved.recording_url else "no",
             )
     return JSONResponse({"status": "ok"}, status_code=200)
 

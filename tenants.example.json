@@ -67,7 +67,16 @@
         "daily_outbound_parts": 40,
         "daily_model_requests": 10
       },
-      "dashboard_password_hash": null
+      "owner_email": {
+        "enabled": true,
+        "address": "itsmemanikandan25@gmail.com",
+        "also_send_to": [
+          "2025503595@student.annauniv.edu"
+        ],
+        "alerts": true
+      },
+      "dashboard_password_hash": null,
+      "owns_shared_line": true
     },
     {
       "id": "lakeside-heating",

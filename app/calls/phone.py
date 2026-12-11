@@ -18,18 +18,21 @@ import contextlib
 import logging
 import time
 from collections import deque
-from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from openai import APIConnectionError, APIStatusError
 from pydantic import SecretStr
 
+from app.agent.agent import restore_call_state
 from app.agent.dependencies import AgentDependencies
+from app.agent.tools.receptionist import prefetch_availability
 from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
 from app.calls.summary import log_call_summary
-from app.calls.trial import decide_trial_call, tenant_trial_usage_seconds
+from app.calls.trial import TrialUsageUnavailable, decide_trial_call, tenant_trial_usage_seconds
+from app.core.timing import TimingRecorder
 from app.reporting.report import report_call, reporter_for
 from app.scheduling.calendar import calendar_for
 from app.telephony.call import CallContext, SipCallControl
@@ -40,11 +43,16 @@ from app.telephony.openai_sip import (
     api_error_code,
     parse_incoming_call,
 )
-from app.telephony.sip import called_number, caller_number
+from app.telephony.sip import called_number, caller_number, sip_project_id
 from app.tenants.models import Tenant, openai_webhook_secret_for
 from app.tenants.registry import TenantRegistry
 from app.unified_sms.voice_context import apply_shared_memory
-from app.voice.openai_live import build_greeting, resolve_greeting_fixture
+from app.voice.notice import notice_seconds, resolve_recording_notice
+from app.voice.openai_live import (
+    build_greeting,
+    resolve_greeting_fixture,
+    trial_ended_session,
+)
 from app.voice.session import (
     DelegationRequestEvent,
     SessionEvent,
@@ -70,6 +78,15 @@ SIP_TEMPORARILY_UNAVAILABLE = 480
 SIP_BUSY_HERE = 486
 # Longest the trial-ended call stays up after its message is spoken.
 TRIAL_ENDED_MAX_SECONDS = 20.0
+# Speech runs about 2.5 words a second; the extra second covers the greeting
+# nudge travelling to the provider before the first word.
+TRIAL_MESSAGE_WORDS_PER_SECOND = 2.5
+
+
+def trial_message_seconds(message: str) -> float:
+    """How long to keep the line open for the trial-ended sentence."""
+    words = max(1, len(message.split()))
+    return min(TRIAL_ENDED_MAX_SECONDS, 1.0 + words / TRIAL_MESSAGE_WORDS_PER_SECOND)
 
 SIDEBAND_REATTACH_ATTEMPTS = 2
 # Backoff before each reattach attempt. The wait races the call's stop event,
@@ -101,8 +118,8 @@ class SipProvider(Protocol):
         """Verify the webhook signature or raise `InvalidWebhookError`."""
         ...
 
-    async def accept(self, tenant: Tenant, session_id: str) -> None:
-        """Accept the incoming call."""
+    async def accept(self, tenant: Tenant, session_id: str, *, session: Any = None) -> None:
+        """Accept the incoming call, optionally with an explicit session body."""
         ...
 
     async def reject(self, tenant: Tenant | None, session_id: str, status_code: int) -> None:
@@ -146,10 +163,21 @@ EndReason = Literal[
 
 
 class _RunningCall:
-    def __init__(self, tenant: Tenant, session_id: str) -> None:
+    def __init__(
+        self, tenant: Tenant, session_id: str, *, received_at: float | None = None
+    ) -> None:
         self.tenant = tenant
         self.session_id = session_id
         self.stop = asyncio.Event()
+        # When the answer webhook was handled. Start-of-call timings are
+        # measured from here, not from the routing decisions that follow it.
+        self.received_at = received_at if received_at is not None else time.monotonic()
+        # When the sideband finished connecting; `first_event` is measured
+        # from here.
+        self.attached_at: float | None = None
+        # The first server event proves the sideband session is live; the
+        # greeting gate opens on `session.started`, which may arrive later.
+        self.first_event_seen = False
         self.remote_ended = False
         self.control: SipCallControl | None = None
         self.started_at = time.monotonic()
@@ -175,6 +203,14 @@ class _RunningCall:
         # server's `fixture.played` never arrives.
         self.fixture_sent = asyncio.Event()
         self.greeting_fixture_seconds = 0.0
+        # The recording notice is a clip of its own, played before the approved
+        # greeting. `notice_played` opens on its `fixture.played` so the
+        # greeting is not queued on top of it.
+        self.notice_sent = False
+        self.notice_played = asyncio.Event()
+        self.notice_seconds = 0.0
+        # Held so the notice-then-greeting task is not collected mid-flight.
+        self.greeting_task: asyncio.Task[None] | None = None
         # Per-call duration cap from trial admission; None uses the global
         # phone_max_call_seconds. Never extended once set.
         self.max_call_seconds: float | None = None
@@ -206,6 +242,8 @@ class PhoneCallService:
         self._active: dict[str, _RunningCall] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._teardowns: set[asyncio.Task[None]] = set()
+        # Start-of-call timings, aggregated offline by app.latency_report.
+        self._timing = TimingRecorder()
 
     @property
     def closing(self) -> bool:
@@ -284,6 +322,7 @@ class PhoneCallService:
         self, call: IncomingSipCall, *, tenant: Tenant | None = None
     ) -> bool:
         """Dedupe, route, and admit one incoming call; spawn `_run_call`."""
+        received_at = time.monotonic()
         self._prune_seen()
         if call.session_id in self._seen:
             logger.info("Duplicate incoming-call webhook for session %s", call.session_id)
@@ -309,22 +348,59 @@ class PhoneCallService:
 
         resolved = tenant
         route = "path" if tenant is not None else "called_number"
+        called = called_number(call.sip_headers) or ""
+        # Telnyx's Translated Number replaces the dialled DID with the OpenAI
+        # project id, so the project id is often the only thing that says which
+        # shop was called. It identifies the shop when each number is
+        # translated to that shop's own project.
+        project = sip_project_id(call.sip_headers)
+        if resolved is None and called:
+            resolved = await self._tenants.get_by_phone_number(called)
+        if resolved is None and project:
+            resolved = await self._tenant_for_project(project)
+            if resolved is not None:
+                route = "project_id"
+        shops: list[Tenant] = []
         if resolved is None:
-            resolved = await self._tenants.get_by_phone_number(
-                called_number(call.sip_headers) or ""
-            )
-        if resolved is None:
-            resolved = await self._tenants.get_default()
-            route = "default"
+            shops = list(await self._tenants.list_tenants())
+            if len(shops) == 1:
+                # One line: the only shop answers, which is what it expects.
+                resolved = shops[0]
+                route = "only_shop"
+            else:
+                shared = [shop for shop in shops if shop.owns_shared_line]
+                if not called and len(shared) == 1:
+                    # No dialled number, and any project id named no shop (or
+                    # there was none). One shop is configured as the owner of
+                    # the shared line, so it answers by configuration rather
+                    # than by being the default.
+                    resolved = shared[0]
+                    route = "shared_line"
+                    if project:
+                        logger.warning(
+                            "Call %s arrived for OpenAI project %s, which no shop "
+                            "claims; answering as the shared-line shop %s. Give "
+                            "every other shop its own project id (and webhook "
+                            "path) so its calls are not answered here.",
+                            call.session_id,
+                            project,
+                            resolved.id,
+                        )
 
         if self._closing:
             self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
             return True
         if resolved is None:
             logger.warning(
-                "No tenant for call %s; SIP header names: %s",
+                "Cannot tell which shop call %s is for (dialled number=%r, OpenAI "
+                "project=%r, %d shops configured); refusing it instead of answering "
+                "as another shop. Give the number its own webhook path "
+                "(/webhooks/openai/<shop>), its own OpenAI project id, or mark one "
+                "shop as the shared-line owner.",
                 call.session_id,
-                sorted({h.name for h in call.sip_headers}),
+                called or None,
+                project,
+                len(shops),
             )
             self._track(self._reject(None, call.session_id, SIP_NOT_FOUND))
             return True
@@ -352,7 +428,14 @@ class PhoneCallService:
 
             try:
                 resolved = await apply_owner_tone(resolved, self._settings)
-            except Exception:
+            except Exception as exc:
+                # The call is refused, so the operator has to be able to see why
+                # rather than reading a bare 503 in the SIP trace.
+                logger.error(
+                    "Owner tone load failed for tenant %s (%s); call refused",
+                    resolved.id,
+                    type(exc).__name__,
+                )
                 self._track(self._reject(resolved, call.session_id, SIP_TEMPORARILY_UNAVAILABLE))
                 return True
         if not resolved.coverage.covers(resolved.business.timezone):
@@ -365,22 +448,25 @@ class PhoneCallService:
                 used = await tenant_trial_usage_seconds(
                     self._settings, resolved.id, resolved.trial.started_at
                 )
+            except TrialUsageUnavailable as exc:
+                logger.warning(
+                    "Trial usage unavailable for %s; the per-call cap still applies: %s",
+                    resolved.id, exc,
+                )
             except Exception as exc:
                 logger.warning(
-                    "Trial usage lookup failed for tenant %s (%s); the per-call "
-                    "cap still applies",
-                    resolved.id,
-                    type(exc).__name__,
+                    "Unexpected trial read error for %s (%s); per-call cap still applies",
+                    resolved.id, type(exc).__name__,
                 )
             decision = decide_trial_call(
                 trial=resolved.trial,
                 used_seconds=used,
-                now=datetime.now(timezone.utc),
+                now=datetime.now(UTC),
                 settings_max_seconds=self._settings.phone_max_call_seconds,
                 min_viable_seconds=self._settings.phone_min_viable_call_seconds,
             )
             if not decision.allowed:
-                running = _RunningCall(resolved, call.session_id)
+                running = _RunningCall(resolved, call.session_id, received_at=received_at)
                 self._active[call.session_id] = running
                 logger.info(
                     "Trial admission denied for call %s (%s)",
@@ -419,12 +505,19 @@ class PhoneCallService:
             self._track(self._reject(resolved, call.session_id, SIP_BUSY_HERE))
             return True
 
-        running = _RunningCall(resolved, call.session_id)
+        running = _RunningCall(resolved, call.session_id, received_at=received_at)
         running.max_call_seconds = trial_cap
         self._active[call.session_id] = running
         logger.info("Routing call %s to tenant %s (%s)", call.session_id, resolved.id, route)
         self._track(self._run_call(running, call))
         return True
+
+    async def _tenant_for_project(self, project_id: str) -> Tenant | None:
+        """The shop whose number is translated to this OpenAI project."""
+        for shop in await self._tenants.list_tenants():
+            if shop.openai_project_id == project_id:
+                return shop
+        return None
 
     def active_calls(self, tenant_id: str | None = None) -> int:
         if tenant_id is None:
@@ -454,7 +547,8 @@ class PhoneCallService:
             running.control = control
             end_reason = "accept_unknown"
             try:
-                await self._provider.accept(tenant, session_id)
+                with self._timing.measure("accept"):
+                    await self._provider.accept(tenant, session_id)
             except Exception as exc:
                 if (
                     isinstance(exc, APIStatusError)
@@ -495,6 +589,7 @@ class PhoneCallService:
             else:
                 end_reason = "attach_failed"
 
+            self._timing.record("answer_to_accept", running.received_at)
             if running.stop.is_set():
                 end_reason = "shutdown"
                 return
@@ -513,28 +608,34 @@ class PhoneCallService:
                     provider_session_id=session_id,
                 ),
                 call_control=control,
+                tenant=tenant,
                 calendar=calendar_for(tenant, self._settings),
                 reporter=reporter_for(tenant, self._settings),
                 unified_store=self._unified_store,
             )
-            if self._unified_store is not None:
-                try:
-                    async with asyncio.timeout(self._settings.call_state_timeout_seconds):
-                        deps.unified_memory = await apply_shared_memory(
-                            self._unified_store,
-                            tenant.id,
-                            caller,
-                            deps.intake,
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "Unified contact memory preload failed (%s)", type(exc).__name__
-                    )
+            self._track(prefetch_availability(deps))
+            self._track(restore_call_state(deps))
+            # The contact-memory read feeds the first model turn; the sideband
+            # connect is a network round trip that does not depend on it. Start
+            # the read now and join it with the connect so the caller waits for
+            # the slower of the two instead of both in turn. Nothing reaches the
+            # caller before both finish, so the greeting still sees the memory.
+            memory_task = (
+                self._track(self._preload_shared_memory(tenant, caller, deps))
+                if self._unified_store is not None
+                else None
+            )
 
             try:
                 voice = self._provider.attach(tenant, session_id)
-                await voice.start()
+                with self._timing.measure("attach"):
+                    if memory_task is None:
+                        await voice.start()
+                    else:
+                        await asyncio.gather(voice.start(), memory_task)
             except Exception as exc:
+                if memory_task is not None and not memory_task.done():
+                    memory_task.cancel()
                 logger.error("Sideband attach failed for %s: %s", session_id, type(exc).__name__)
                 if end_reason == "accept_unknown":
                     await self._reject(tenant, session_id, SIP_TEMPORARILY_UNAVAILABLE)
@@ -542,6 +643,8 @@ class PhoneCallService:
                 await self._fallback(control)
                 return
 
+            running.attached_at = time.monotonic()
+            self._timing.record("answer_to_attach", running.received_at)
             logger.info("Phone conversation ready: tenant=%s session=%s", tenant.id, session_id)
             end_reason, billed_seconds = await self._run_bridge(running, voice, deps)
             for attempt in range(SIDEBAND_REATTACH_ATTEMPTS):
@@ -590,6 +693,27 @@ class PhoneCallService:
         finally:
             await self._teardown(running, deps, voice, end_reason, billed_seconds)
 
+    async def _preload_shared_memory(
+        self, tenant: Tenant, caller: str | None, deps: AgentDependencies
+    ) -> None:
+        """Fill `deps` from the caller's shared SMS/voice memory, bounded.
+
+        A failed or slow read must not hold the call: the conversation starts
+        without the memory instead, exactly as it did when this read was
+        awaited inline.
+        """
+        try:
+            async with asyncio.timeout(self._settings.call_state_timeout_seconds):
+                with self._timing.measure("memory_preload"):
+                    deps.unified_memory = await apply_shared_memory(
+                        self._unified_store,
+                        tenant.id,
+                        caller,
+                        deps.intake,
+                    )
+        except Exception as exc:
+            logger.warning("Unified contact memory preload failed (%s)", type(exc).__name__)
+
     async def _run_bridge(
         self,
         running: _RunningCall,
@@ -604,6 +728,11 @@ class PhoneCallService:
 
         async def emit(event: VoiceEvent) -> None:
             nonlocal billed, remote_ended, idle_ended
+            if not running.first_event_seen:
+                running.first_event_seen = True
+                if running.attached_at is not None:
+                    self._timing.record("first_event", running.attached_at)
+                self._timing.record("answer_to_first_event", running.received_at)
             if isinstance(event, (TranscriptEvent, DelegationRequestEvent, UsageEvent)):
                 # Caller/agent speech, tool work, or usage: proof the session
                 # is alive. Lifecycle/error events alone are not.
@@ -623,41 +752,45 @@ class PhoneCallService:
                     # opening on send. Falls back to the commentary nudge when
                     # no fixture resolves or the play command fails.
                     fixture_b64 = resolve_greeting_fixture(self._settings, running.tenant)
-                    if fixture_b64 is not None:
+                    notice_b64 = (
+                        resolve_recording_notice(self._settings)
+                        if self._settings.recording_enabled
+                        else None
+                    )
+                    notice_playing = False
+                    if notice_b64 is not None and fixture_b64 is not None:
                         try:
                             await voice.send_greeting_fixture(
-                                fixture_b64,
-                                event_id=f"greeting_{running.session_id}",
+                                notice_b64,
+                                event_id=f"notice_{running.session_id}",
                             )
                         except Exception:
                             logger.warning(
-                                "Greeting fixture play failed for %s; falling back "
-                                "to the model greeting",
+                                "Recording notice play failed for %s; greeting follows",
                                 running.session_id,
                             )
                         else:
-                            running.greeting_sent = True
-                            # Raw mono PCM16 at 24 kHz: 48000 bytes per second.
-                            running.greeting_fixture_seconds = (
-                                len(base64.b64decode(fixture_b64)) / 48000.0
+                            notice_playing = True
+                            running.notice_sent = True
+                            running.notice_seconds = notice_seconds(
+                                self._settings, notice_b64
                             )
-                            running.fixture_sent.set()
-                            logger.info("Greeting fixture playing for %s", running.session_id)
-                    if not running.greeting_sent:
-                        try:
-                            await voice.send_greeting(
-                                running.tenant.greeting
-                                or build_greeting(deps.business, self._settings.prompt_mode),
-                                event_id=f"greeting_{running.session_id}",
+                            logger.info(
+                                "Recording notice playing for %s", running.session_id
                             )
-                        except Exception:
-                            logger.warning("Greeting nudge failed for %s", running.session_id)
-                        else:
-                            running.greeting_sent = True
-                            logger.info("Greeting nudge sent for %s", running.session_id)
-                        running.greeting_delivered.set()
+                    if notice_playing:
+                        # The greeting follows the notice, but the wait happens
+                        # off this event stream: blocking here would mean the
+                        # notice's own `fixture.played` is never read.
+                        running.greeting_task = asyncio.create_task(
+                            self._greet_after_notice(running, voice, deps, fixture_b64)
+                        )
+                    else:
+                        await self._send_greeting(running, voice, deps, fixture_b64)
             elif isinstance(event, SessionEvent) and event.kind == "fixture_played":
-                if not running.greeting_delivered.is_set():
+                if running.notice_sent and not running.notice_played.is_set():
+                    running.notice_played.set()
+                elif not running.greeting_delivered.is_set():
                     logger.info("Greeting fixture finished playing for %s", running.session_id)
                     running.greeting_delivered.set()
             elif isinstance(event, SessionEvent) and event.kind == "ended":
@@ -787,6 +920,76 @@ class PhoneCallService:
             )
             stalled.set()
 
+    async def _greet_after_notice(
+        self, running: _RunningCall, voice, deps, fixture_b64: str | None
+    ) -> None:
+        await self._await_notice(running)
+        await self._send_greeting(running, voice, deps, fixture_b64)
+
+    async def _send_greeting(
+        self, running: _RunningCall, voice, deps, fixture_b64: str | None
+    ) -> None:
+        """Play the greeting, falling back to the spoken nudge, exactly once."""
+        greeting_started = time.monotonic()
+        if fixture_b64 is not None:
+            try:
+                await voice.send_greeting_fixture(
+                    fixture_b64,
+                    event_id=f"greeting_{running.session_id}",
+                )
+            except Exception:
+                logger.warning(
+                    "Greeting fixture play failed for %s; falling back to the model "
+                    "greeting",
+                    running.session_id,
+                )
+            else:
+                running.greeting_sent = True
+                # Raw mono PCM16 at 24 kHz: 48000 bytes per second.
+                running.greeting_fixture_seconds = (
+                    len(base64.b64decode(fixture_b64)) / 48000.0
+                )
+                running.fixture_sent.set()
+                logger.info("Greeting fixture playing for %s", running.session_id)
+        if not running.greeting_sent:
+            try:
+                await voice.send_greeting(
+                    running.tenant.greeting
+                    or build_greeting(deps.business, self._settings.prompt_mode),
+                    event_id=f"greeting_{running.session_id}",
+                )
+            except Exception:
+                logger.warning("Greeting nudge failed for %s", running.session_id)
+            else:
+                running.greeting_sent = True
+                logger.info("Greeting nudge sent for %s", running.session_id)
+            running.greeting_delivered.set()
+        self._timing.record(
+            "greeting_send", greeting_started, "ok" if running.greeting_sent else "error"
+        )
+        if running.greeting_sent:
+            self._timing.record("answer_to_greeting", running.received_at)
+
+    async def _await_notice(self, running: _RunningCall) -> None:
+        """Wait for the notice clip to finish, bounded, before the greeting.
+
+        A lost `fixture.played` must not hold the greeting: the bound is the
+        clip length plus the stalled-log margin, and the call continues either
+        way. The notice is spoken into an already-running recording, which is
+        what the strictest all-party state requires.
+        """
+        margin = self._settings.phone_stalled_log_seconds or 15.0
+        limit = running.notice_seconds + margin
+        try:
+            await asyncio.wait_for(running.notice_played.wait(), limit)
+        except TimeoutError:
+            logger.warning(
+                "No fixture.played for the recording notice within %.1fs for %s; "
+                "playing the greeting anyway",
+                limit,
+                running.session_id,
+            )
+
     async def _watch_greeting_fixture(self, running: _RunningCall) -> None:
         """Bound the greeting gate when a fixture was sent.
 
@@ -857,7 +1060,25 @@ class PhoneCallService:
                 await asyncio.wait_for(running.stop.wait(), delay)
             if running.stop.is_set():
                 return
-        await running.greeting_delivered.wait()
+        if running.session_started.is_set():
+            # The greeting is on its way: in fixture mode the fixture watcher
+            # opens this gate even when `fixture.played` is lost, so the wait
+            # is already bounded by the clip length.
+            await running.greeting_delivered.wait()
+        else:
+            # Nothing has made the assistant speak yet. A session that never
+            # reports `session.started` sends no greeting at all, so an
+            # unbounded wait here would hold the wrap-up until the hard cap and
+            # cut the caller off with no goodbye. Bound it and say so.
+            limit = self._settings.phone_stalled_log_seconds or 15.0
+            try:
+                await asyncio.wait_for(running.greeting_delivered.wait(), limit)
+            except TimeoutError:
+                logger.warning(
+                    "No greeting before the wrap-up window for %s; sending the "
+                    "wrap-up anyway so the call is not cut off mid-conversation",
+                    running.session_id,
+                )
         if running.wrap_up_sent or running.stop.is_set():
             return
         try:
@@ -880,52 +1101,55 @@ class PhoneCallService:
         await control.hang_up()
 
     async def _run_trial_ended(
-        self, running: _RunningCall, call: CallContext, message: str
+        self, running: _RunningCall, call: IncomingSipCall, message: str
     ) -> None:
-        """Accept the call, speak the trial-ended message, hang up. No agent session."""
+        """Accept the call, speak the trial-ended message, hang up.
+
+        No receptionist session: the accept body carries the one sentence, the
+        sideband only nudges the model to say it, and the call ends. Every step
+        is the provider's real interface, so a failure is logged and the line
+        is released rather than left off the hook.
+        """
+        tenant = running.tenant
+        session_id = call.session_id
+        voice: SteerableVoiceSession | None = None
         try:
-            await asyncio.wait_for(self._accept(call), timeout=15.0)
-        except Exception as exc:
-            logger.warning("Trial-ended call %s accept failed: %s", call.session_id, exc)
-            await self._teardown(
-                running,
-                None,
-                None,
-                end_reason="accept_unknown"
-                if isinstance(exc, TimeoutError)
-                else "accept_failed",
-                billed_seconds=0.0,
+            running.control = self._provider.call_control(tenant, session_id)
+            await asyncio.wait_for(
+                self._provider.accept(
+                    tenant,
+                    session_id,
+                    session=trial_ended_session(self._settings, tenant, message),
+                ),
+                timeout=15.0,
             )
-            return
-        deps = None
-        try:
-            deps = await self._build_dependencies(running)
+            voice = self._provider.attach(tenant, session_id)
+            await voice.start()
+            await voice.send_greeting(message, event_id=f"trial-ended-{session_id}")
+            await self._let_message_play(running, message)
+        except TimeoutError:
+            logger.warning("Trial-ended call %s accept timed out", session_id)
         except Exception as exc:
             logger.warning(
-                "Trial-ended call %s dependencies failed (%s); default voice",
-                call.session_id,
-                type(exc).__name__,
+                "Trial-ended call %s failed (%s)", session_id, type(exc).__name__
             )
-        voice = await self._bridge.open_voice(running, deps)
-        if voice is not None:
-            try:
-                await voice.send_greeting(
-                    message, event_id=f"trial-ended-{call.session_id}"
-                )
-                deadline = time.monotonic() + TRIAL_ENDED_MAX_SECONDS
-                while (
-                    not running.end.is_set()
-                    and not running.greeting_done.is_set()
-                    and time.monotonic() < deadline
-                ):
-                    await asyncio.sleep(0.5)
-            except Exception as exc:
-                logger.warning(
-                    "Trial-ended call %s greeting failed (%s)",
-                    call.session_id,
-                    type(exc).__name__,
-                )
-        await self._teardown(running, deps, voice, end_reason="trial_ended", billed_seconds=0.0)
+        finally:
+            if running.control is not None:
+                with contextlib.suppress(Exception):
+                    await running.control.hang_up()
+            if voice is not None:
+                with contextlib.suppress(Exception):
+                    await voice.close()
+            self._active.pop(session_id, None)
+            logger.info("Trial-ended call %s released", session_id)
+
+    async def _let_message_play(self, running: _RunningCall, message: str) -> None:
+        """Wait out the spoken sentence, bounded, so the caller is not cut off."""
+        deadline = time.monotonic() + trial_message_seconds(message)
+        while time.monotonic() < deadline:
+            if running.stop.is_set():
+                return
+            await asyncio.sleep(0.25)
 
     async def _teardown(
         self,
@@ -963,8 +1187,14 @@ class PhoneCallService:
     ) -> None:
         control = running.control
         if control is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await control.aclose()
+            except Exception as exc:
+                logger.warning(
+                    "Closing call control failed for %s (%s)",
+                    running.session_id,
+                    type(exc).__name__,
+                )
             if (
                 not running.remote_ended
                 # _fallback already transferred or hung up on these two paths.
@@ -979,8 +1209,14 @@ class PhoneCallService:
             except Exception:
                 logger.exception("Failed to close sideband session")
         if deps is not None:
-            log_call_summary(deps)
-            await report_call(deps, end_reason=end_reason, billed_seconds=billed_seconds)
+            # Reporting must never stop a call from finishing cleanly, and a
+            # reporting crash must not be silent: report_call is documented not
+            # to raise, so anything here is a real fault worth an exception log.
+            try:
+                log_call_summary(deps)
+                await report_call(deps, end_reason=end_reason, billed_seconds=billed_seconds)
+            except Exception:
+                logger.exception("Call reporting failed for %s", running.session_id)
         logger.info(
             "Phone call ended: tenant=%s session=%s reason=%s billed=%.1fs transfer=%s",
             running.tenant.id,

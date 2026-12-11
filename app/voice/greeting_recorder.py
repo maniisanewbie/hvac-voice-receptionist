@@ -289,15 +289,18 @@ def main() -> None:
     parser.add_argument("--api-key-file")
     parser.add_argument("--billable-approved", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    # Same one-take flow and the same spending interlock, for the short notice
+    # that has to be spoken at the start of a recorded call.
+    parser.add_argument("--text", help="Record this line instead of the greeting")
     args = parser.parse_args()
     config = json.loads(Path(args.config_file).read_text())
-    greeting = (
+    greeting = args.text or (
         f"Thank you for calling {config['business_name']}. "
         f"This is {config['assistant_name']}, the virtual assistant. "
         "How can I help you today?"
     )
     if len(greeting) > 200:
-        raise ValueError("Greeting exceeds this one-take recording limit")
+        raise ValueError("This exceeds the one-take recording limit")
     if args.dry_run:
         print(json.dumps({"text": greeting, "session": recording_session(), "billable": False}))
         return

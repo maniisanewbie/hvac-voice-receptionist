@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import get_args
@@ -23,6 +24,10 @@ from app.tenants.models import Tenant, openai_api_key_for, openai_webhook_secret
 from app.tenants.registry import TenantConfigError, load_tenant_registry
 
 AUTH_CHECK_TIMEOUT_SECONDS = 15.0
+# The dashboard and the durable stores use Python 3.12 (pyproject, Dockerfile
+# and .python-version all pin it); an older interpreter must fail loudly here
+# rather than at the first request.
+MIN_PYTHON = (3, 12)
 
 # The SDK's `voice` field also accepts arbitrary strings, so an unknown value
 # is only a warning, not a validation error.
@@ -43,11 +48,37 @@ def check_phone_configuration(
 ) -> PhoneReadiness:
     blockers: list[str] = []
     warnings: list[str] = []
+    if sys.version_info[:2] < MIN_PYTHON:
+        blockers.append(
+            f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer is required "
+            f"(running {sys.version_info[0]}.{sys.version_info[1]})"
+        )
     if settings.realtime_voice_api_key is None:
         blockers.append("REALTIME_VOICE_API_KEY is missing (reasoning agent)")
+    if (
+        settings.recording_enabled or settings.telnyx_loopback_playback_url
+    ) and not settings.telnyx_call_webhook_public_key:
+        blockers.append(
+            "TELNYX_CALL_WEBHOOK_PUBLIC_KEY is missing: the carrier call webhook "
+            "refuses every event, so recording and test playback would silently "
+            "never start"
+        )
     enabled = [tenant for tenant in tenants if tenant.enabled]
     if not enabled:
         blockers.append("No enabled tenant")
+    if len(enabled) > 1 and not any(t.openai_project_id for t in enabled):
+        if not any(t.owns_shared_line for t in enabled):
+            blockers.append(
+                "Several shops share one webhook and no shop carries an OpenAI "
+                "project id or owns the shared line: every call would be refused"
+            )
+    for owner in (t for t in enabled if t.owns_shared_line):
+        if len(enabled) > 1 and owner.openai_project_id is None:
+            warnings.append(
+                f"{owner.id}: owns the shared line but names no project id, so a "
+                "call carrying an unknown project id is answered here; set its "
+                "project id to refuse those instead"
+            )
     for tenant in enabled:
         if openai_api_key_for(tenant, settings) is None:
             blockers.append(f"{tenant.id}: OpenAI API key is missing")
@@ -57,6 +88,16 @@ def check_phone_configuration(
             warnings.append(f"{tenant.id}: business profile still uses the example company name")
         if tenant.transfer_target_uri is None:
             warnings.append(f"{tenant.id}: human transfer is not configured")
+        if (
+            len(enabled) > 1
+            and tenant.openai_project_id is None
+            and not tenant.owns_shared_line
+        ):
+            warnings.append(
+                f"{tenant.id}: nothing identifies this shop's calls when the "
+                "carrier sends the OpenAI project id instead of the dialled "
+                "number; give it its own project id or webhook path"
+            )
         if tenant.calendar is None and settings.work_calendar_path is None:
             warnings.append(
                 f"{tenant.id}: no work calendar; appointment requests are not dispatched to staff"

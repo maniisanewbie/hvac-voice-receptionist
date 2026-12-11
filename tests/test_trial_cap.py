@@ -1,17 +1,22 @@
 """Trial cap: admission decisions, config validation, usage lookup."""
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr, ValidationError
 
 from app.agent.intake import CallIntake
-from app.calls.trial import decide_trial_call, tenant_trial_usage_seconds
+from app.calls.trial import (
+    TrialUsageUnavailable,
+    decide_trial_call,
+    tenant_trial_usage_seconds,
+)
 from app.core.config import Settings
+from app.reporting.outbox import ReportOutbox
 from app.reporting.report import CallReport
 from app.tenants.models import DEFAULT_TRIAL_ENDED_MESSAGE, TrialConfig
 
-START = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+START = datetime(2026, 12, 3, 9, 0, tzinfo=UTC)
 NOW = START + timedelta(hours=3)
 
 
@@ -152,44 +157,47 @@ class TestTrialConfig:
     def test_default_ended_message(self):
         assert make_trial().ended_message == DEFAULT_TRIAL_ENDED_MESSAGE
 
+    def test_the_caller_is_not_told_about_the_shops_trial(self):
+        """The caller is the shop's customer; the trial is the shop's business."""
+        message = make_trial().ended_message.lower()
+
+        assert "trial" not in message
+        assert "shop" in message
+        assert "cannot take calls" in message
+
 
 class TestUsageLookup:
-    async def test_jsonl_fallback_sums_only_tenant_since_start(
-        self, tmp_path, monkeypatch
-    ):
+    async def test_durable_tenant_window_includes_both_channels(self, monkeypatch):
+        async def period(self, start, end, *, tenant_id, limit):
+            assert (start, end, tenant_id, limit) == (START, NOW, "t1", 1001)
+            phone = make_report("t1", 100, START + timedelta(minutes=1))
+            browser = phone.model_copy(update={"channel": "browser", "billed_seconds": 25.0})
+            return [r.model_dump(mode="json") for r in (phone, browser)]
+
+        monkeypatch.setattr(ReportOutbox, "reports_in_period", period)
+        settings = Settings(_env_file=None, call_state_database_url=SecretStr("local-stub"))
+        assert await tenant_trial_usage_seconds(settings, "t1", START, until=NOW) == 125
+
+    @pytest.mark.parametrize("case", ["unknown browser", "nonfinite", "limit", "failure"])
+    async def test_incomplete_data_is_not_zero_or_a_partial_total(self, monkeypatch, case):
+        async def period(self, *args, **kwargs):
+            if case == "failure":
+                raise OSError("offline stub")
+            report = make_report("t1", 42.0, START + timedelta(minutes=1)).model_dump()
+            if case == "limit":
+                return [report] * 1001
+            report.update(channel="browser", billed_seconds=None if case == "unknown browser"
+                          else float("nan"))
+            return [report]
+
+        monkeypatch.setattr(ReportOutbox, "reports_in_period", period)
+        settings = Settings(_env_file=None, call_state_database_url=SecretStr("local-stub"))
+        with pytest.raises(TrialUsageUnavailable):
+            await tenant_trial_usage_seconds(settings, "t1", START, until=NOW)
+
+    async def test_local_file_is_not_authoritative_for_trial(self, tmp_path):
         log = tmp_path / "calls.jsonl"
-        reports = [
-            make_report("t1", 100.0, START + timedelta(minutes=10)),
-            make_report("t1", 50.0, START - timedelta(minutes=10)),  # before start
-            make_report("t2", 999.0, START + timedelta(minutes=5)),  # other tenant
-            make_report("t1", 25.0, START + timedelta(minutes=20)),
-        ]
-        log.write_text("".join(r.model_dump_json() + "\n" for r in reports))
-        settings = Settings(call_log_path=log)
-        used = await tenant_trial_usage_seconds(settings, "t1", START)
-        assert used == 125.0
-
-    async def test_postgres_failure_falls_back_to_jsonl(self, tmp_path, monkeypatch):
-        log = tmp_path / "calls.jsonl"
-        log.write_text(
-            make_report("t1", 42.0, START + timedelta(minutes=1)).model_dump_json()
-            + "\n"
-        )
-        settings = Settings(
-            call_log_path=log,
-            call_state_database_url=SecretStr("postgres://u:p@example.invalid/db"),
-        )
-        used = await tenant_trial_usage_seconds(settings, "t1", START)
-        assert used == 42.0
-
-    async def test_lookup_failure_raises(self, tmp_path, monkeypatch):
-        log = tmp_path / "calls.jsonl"
-        log.write_text("")
-        settings = Settings(call_log_path=log)
-
-        def boom(path, model):
-            raise OSError("disk gone")
-
-        monkeypatch.setattr("app.api.routes.dashboard._read_models", boom)
-        with pytest.raises(OSError):
-            await tenant_trial_usage_seconds(settings, "t1", START)
+        log.write_text(make_report("t1", 42.0, START).model_dump_json() + "\n")
+        with pytest.raises(TrialUsageUnavailable, match="No durable report store"):
+            await tenant_trial_usage_seconds(Settings(_env_file=None, call_log_path=log),
+                                             "t1", START, until=NOW)

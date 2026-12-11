@@ -26,7 +26,9 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ValidationError
 
+from app.admin.ui import client_shell, shell
 from app.core.config import Settings, get_settings
+from app.reporting.emergency import alert_outcome_text, recorded_alert_status
 from app.reporting.report import CallReport
 from app.scheduling.calendar import PendingAppointmentRequest
 
@@ -101,83 +103,125 @@ def _render_pending(requests: list[PendingAppointmentRequest]) -> str:
     return f"<ul class='list'>{items}</ul>"
 
 
+def _minutes(seconds: float | None) -> str:
+    if not seconds:
+        return ""
+    whole = round(seconds)
+    return f"{whole // 60}m {whole % 60:02d}s" if whole >= 60 else f"{whole}s"
+
+
 def _render_call(call: CallReport) -> str:
+    """One call as the owner reads it: who, what, how urgent, and what happened."""
     intake = call.intake
-    missing = ", ".join(call.missing_for_booking) or "none"
-    appointment = (
-        f" &middot; appt: {_e(intake.appointment.preferred_window)}" if intake.appointment else ""
-    )
-    fields = [
-        ("name", intake.caller_name),
-        ("phone", intake.callback_phone),
-        ("address", intake.service_address),
-        ("system", intake.system_type),
-        ("issue", intake.issue_summary),
-        ("urgency", intake.urgency),
-        ("hazard", intake.safety_hazard),
-        ("staff msg", intake.message_for_staff),
-        (
-            "owner alert",
-            intake.emergency_alert_status + " (not delivery confirmation)"
-            if intake.emergency_alert_status == "accepted"
-            else intake.emergency_alert_status,
-        ),
+    when = call.ended_at.strftime("%a %d %b, %I:%M %p UTC").replace(" 0", " ")
+    who = intake.caller_name or "New caller"
+    urgency = intake.urgency or "not given"
+    pill = {"emergency": "off", "urgent": "off"}.get(urgency, "")
+    facts = [
+        ("Number", intake.callback_phone or call.caller_number),
+        ("Address", intake.service_address),
+        ("System", intake.system_type),
+        ("Safety", intake.safety_hazard),
+        ("Message for staff", intake.message_for_staff),
+        ("Wanted", intake.appointment.preferred_window if intake.appointment else None),
     ]
-    shop = " &middot; ".join(
-        f"{_e(key)}: {_e(value)}" for key, value in intake.custom_answers.items()
+    rows = "".join(
+        f"<div><strong>{_e(label)}:</strong> {_e(value)}</div>"
+        for label, value in facts
+        if value
     )
-    deferred = " &middot; ".join(
-        f"{_e(key)}: {_e(value)}" for key, value in intake.custom_deferred.items()
+    answers = "".join(
+        f"<div><strong>{_e(key.replace('_', ' ').capitalize())}:</strong> {_e(value)}</div>"
+        for key, value in intake.custom_answers.items()
     )
-    shop_fields = (f"<div>Shop intake: {shop}</div>" if shop else "") + (
-        f"<div class='muted'>Deferred shop questions: {deferred}</div>" if deferred else ""
-    )
-    known = " &middot; ".join(f"{label}: {_e(value)}" for label, value in fields if value)
+    outcome = {
+        "transferred": "Caller asked for a person, and the call was passed on.",
+        "completed": "The assistant finished the call with the caller.",
+    }.get(call.end_reason or "", "The call ended.")
+    if intake.appointment is not None:
+        outcome += " A visit was requested and is on the jobs screen."
+    if intake.custom_deferred:
+        answers += (
+            '<div class="muted">Deferred shop questions: '
+            + ", ".join(f"{_e(k)}: {_e(v)}" for k, v in intake.custom_deferred.items())
+            + "</div>"
+        )
+    if call.delivery_status:
+        channels = " · ".join(
+            f"{name}: {value}" for name, value in sorted(call.delivery_status.items())
+        )
+        answers += f'<div class="muted">Owner alert: {_e(channels)}</div>'
+    alert = recorded_alert_status(intake)
+    if alert not in {"not_requested", "not_recorded"} or (
+        intake.urgency == "emergency" or intake.safety_hazard
+    ):
+        answers += f'<div class="muted">Owner alert: {_e(alert_outcome_text(alert))}</div>'
+    summary = call.summary or ""
+    summary_html = f"<div class='muted'>{_e(summary)}</div>" if summary else ""
     return (
         "<li class='card'>"
-        f"<strong>{_e(call.ended_at.strftime('%Y-%m-%d %H:%M UTC'))}</strong>"
-        f" {_e(call.caller_number)}"
-        f"<div class='muted'>{_e(call.end_reason)} &middot;"
-        f" {_e(call.billed_seconds)}s &middot; {_e(call.business_name)}{appointment}</div>"
-        f"<div>{known or 'No intake captured.'}</div>{shop_fields}"
-        f"<div class='muted'>Summary: {_e(call.summary_status)}; "
-        f"state: {_e(call.state_source)}</div>"
-        f"<pre>{_e(call.summary or 'No summary recorded.')}</pre>"
-        f"<div>Calendar reference: {_e(call.appointment_calendar_ref or 'none')}</div>"
-        f"<div class='muted'>Delivery: {_e(json.dumps(call.delivery_status))}</div>"
-        f"<div class='muted'>missing for booking: {_e(missing)}</div>"
+        f"<strong>{_e(who)}</strong> "
+        f'<span class="pill {pill}">{_e(str(urgency).replace("_", " "))}</span>'
+        f'<div class="muted">{_e(when)} &middot; {_e(_minutes(call.billed_seconds))} '
+        f"&middot; {_e(intake.issue_summary or 'no reason recorded')}</div>"
+        f"{rows}{answers}{summary_html}"
+        f'<div class="muted">{_e(outcome)}</div>'
         "</li>"
     )
 
 
+# A quiet page is not proof the phone was quiet: a call cut off before it could be
+# saved leaves nothing here. The carrier's call log is the only record of a ring.
+_SAVED_ONLY = (
+    "<p class='muted'>Calls appear here once they end and their report is saved. "
+    "A call cut off before that, or one the carrier routed elsewhere, does not "
+    "appear: the carrier's own call log is the record that the phone rang.</p>"
+)
+
+
 def _render_tenant_sections(
-    calls: list[CallReport], pending: list[PendingAppointmentRequest]
+    calls: list[CallReport],
+    pending: list[PendingAppointmentRequest],
+    *,
+    scoped: bool = False,
 ) -> str:
     call_groups = _by_tenant(calls)
     pending_groups = _by_tenant(pending)
     tenant_ids = sorted({*call_groups, *pending_groups})
     if not tenant_ids:
-        return "<p class='empty'>No calls or pending requests recorded yet.</p>"
+        return (
+            "<p class='empty'>No calls or pending requests recorded yet.</p>"
+            f"{_SAVED_ONLY}"
+        )
     sections = []
     for tenant_id in tenant_ids:
         tenant_calls = call_groups.get(tenant_id, [])
         tenant_pending = pending_groups.get(tenant_id, [])
         shown = tenant_calls[-MAX_CALLS_SHOWN:][::-1]
+        # The heading counts every call; the list stops at MAX_CALLS_SHOWN. Saying
+        # so keeps an older call from reading as a call that never happened.
+        truncated_note = (
+            f"<p class='muted'>Showing the newest {len(shown)} of {len(tenant_calls)}. "
+            "Older calls are not listed on this page.</p>"
+            if len(tenant_calls) > len(shown)
+            else ""
+        )
         call_items = "".join(_render_call(call) for call in shown)
         call_block = (
             f"<ul class='list'>{call_items}</ul>"
             if call_items
-            else "<p class='empty'>No calls recorded yet.</p>"
+            else f"<p class='empty'>No calls recorded yet.</p>{_SAVED_ONLY}"
         )
         pending_block = (
             _render_pending(tenant_pending)
             if tenant_pending
-            else "<p class='empty'>No pending appointment requests.</p>"
+            else "<p class='empty'>Nothing is waiting for you.</p>"
         )
+        heading = "" if scoped else f"<h3>Tenant: {_e(tenant_id)}</h3>"
         sections.append(
-            f"<h3>Tenant: {_e(tenant_id)}</h3>"
-            f"<h4>Pending appointment requests ({len(tenant_pending)})</h4>{pending_block}"
-            f"<h4>Recent calls ({len(tenant_calls)})</h4>{call_block}"
+            f"{heading}"
+            f"<h4>Waiting for you to confirm ({len(tenant_pending)})</h4>{pending_block}"
+            f"<h4>Recent calls ({len(tenant_calls)})</h4>{truncated_note}{call_block}"
         )
     return "".join(sections)
 
@@ -190,73 +234,50 @@ def _render(
     client_tenant_id: str | None = None,
     client_requests_enabled: bool = False,
     content_html: str | None = None,
+    lead: str | None = None,
 ) -> str:
-    title = "Client dashboard" if client_tenant_id else "Owner dashboard"
-    controls = (
-        f"<p>Shop: {_e(client_tenant_id)}</p>"
+    active = "calls" if content_html is None else "jobs"
+    title = ("Calls" if active == "calls" else "Jobs and customer texts") if client_tenant_id \
+        else "Owner dashboard"
+    sign_out = (
         f"<form method='post' action='/client/{_e(client_tenant_id)}/logout'>"
         "<button type='submit'>Sign out</button></form>"
         if client_tenant_id
         else ""
     )
-    if client_tenant_id and client_requests_enabled:
-        controls += (
-            f"<p><a href='/client/{_e(client_tenant_id)}/requests'>"
-            "Staff requests, last 28 days</a></p>"
-        )
     skipped_note = f"<p class='muted'>{skipped} corrupt record(s) skipped.</p>" if skipped else ""
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title>
-<style>
-body {{ font-family: system-ui, sans-serif; margin: 0 auto; max-width: 40rem;
-  padding: 1rem; line-height: 1.45; color: #1a1a1a;
-  overflow-wrap: anywhere; word-wrap: break-word; }}
-h1 {{ font-size: 1.4rem; }} h2 {{ font-size: 1.1rem; margin-top: 1.5rem; }}
-h3 {{ font-size: 1rem; margin-top: 1.25rem; }} h4 {{ font-size: 0.95rem;
-  margin: 0.75rem 0 0.5rem; font-weight: 600; }}
-.list {{ list-style: none; padding: 0; margin: 0; }}
-.card {{ border: 1px solid #d4d4d4; border-radius: 0.5rem; padding: 0.75rem;
-  margin-bottom: 0.75rem; }}
-.muted {{ color: #555; font-size: 0.9rem; }}
-.empty {{ color: #555; }}
-pre {{ white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }}
-</style>
-</head>
-<body>
-<h1>{title}</h1>
-{controls}
+    section = (
+        _render_tenant_sections(calls, pending, scoped=client_tenant_id is not None)
+        if content_html is None
+        else content_html
+    )
+    # The calls lead describes calls; a page that shows jobs says what it shows.
+    lead = lead or (
+        "Every call this shop took, newest first. Recordings stay private: the "
+        "shop's own alert text carries the link when a call needs a person."
+    )
+    body = f"""<h1>{title}</h1>
+<p class="muted">{lead}</p>
 {skipped_note}
-{_render_tenant_sections(calls, pending) if content_html is None else content_html}
-</body>
-</html>"""
+{section}
+{sign_out}"""
+    if client_tenant_id:
+        return client_shell(title, body, tenant_id=client_tenant_id, active=active)
+    return shell(title, body, brand="ServiceRing")
 
 
 def _login_page() -> str:
-    return """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Owner login</title>
-<style>
-body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 24rem;
-  padding: 2rem 1rem; line-height: 1.45; }
-input, button { font: inherit; padding: 0.5rem; width: 100%; box-sizing: border-box; }
-button { margin-top: 0.75rem; }
-</style>
-</head>
-<body>
-<h1>Owner dashboard</h1>
+    return shell(
+        "Sign in",
+        """<h1>Sign in</h1>
+<p class="muted">The owner token for this line.</p>
 <form method="post" action="/owner/login">
-<label>Token <input type="password" name="token" autocomplete="off" required></label>
-<button type="submit">Sign in</button>
-</form>
-</body>
-</html>"""
+<label for="token">Token</label>
+<input id="token" type="password" name="token" autocomplete="off" required>
+<button class="primary" type="submit">Sign in</button>
+</form>""",
+        brand="ServiceRing",
+    )
 
 
 @router.get("/owner", include_in_schema=False)

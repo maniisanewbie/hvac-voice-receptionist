@@ -17,24 +17,32 @@ Read-only: no mutation routes.
 
 import asyncio
 import hmac
-import html
 import logging
 import os
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from html import escape
+from typing import Any
 from urllib.parse import parse_qsl
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import ValidationError
 
-from app.api.routes.dashboard import (
-    _by_tenant,
-    _e,
-    _read_models,
-    _render_call,
-    _render_pending,
+from app.admin.screens import (
+    build_queue,
+    render_calls,
+    render_consoles,
+    render_health,
+    render_queue,
+    render_today,
 )
+from app.api.routes.dashboard import (
+    _read_models,
+)
+from app.calls.trial import TrialUsageUnavailable, tenant_trial_usage_seconds
 from app.core.config import Settings
+from app.owner_auth import OwnerSessions
 from app.reporting.report import CallReport
 from app.scheduling.calendar import PendingAppointmentRequest
 from app.tenants.models import Tenant
@@ -45,6 +53,7 @@ router = APIRouter()
 
 COOKIE_NAME = "admin_token"
 MAX_CALLS_SHOWN = 50
+_ADMIN_LOGIN_LIMIT = OwnerSessions()
 
 
 def _expected_token(request: Request) -> str | None:
@@ -74,13 +83,85 @@ async def _load_calls(settings: Settings) -> tuple[list[CallReport], str]:
                 stored = await ReportOutbox(
                     settings.call_state_database_url.get_secret_value()
                 ).recent_reports(MAX_CALLS_SHOWN)
-            return [CallReport.model_validate(item) for item in stored], "postgres"
         except Exception as exc:
             logger.warning("Admin report store unavailable (%s)", type(exc).__name__)
-    calls, _ = await asyncio.to_thread(
-        _read_models, settings.call_log_path, CallReport.model_validate_json
-    )
-    return calls, "jsonl (resets on deploy)"
+        else:
+            calls, skipped = _decode_report_rows(stored)
+            source = "postgres"
+            if skipped:
+                source += f"; skipped {skipped} unreadable recent report(s)"
+            return calls, source
+    database_failed = settings.call_state_database_url is not None
+    prefix = "Database report read failed; " if database_failed else ""
+    path = settings.call_log_path
+    try:
+        if path is None or not path.is_file():
+            return [], prefix + "no local report file available"
+        calls, skipped = await asyncio.to_thread(_read_models, path, CallReport.model_validate_json)
+    except Exception as exc:
+        logger.warning("Could not read the local report file (%s)", type(exc).__name__)
+        return [], prefix + "local report file could not be read"
+    local = "using local report file; it can reset on deploy"
+    if skipped:
+        local += "; some entries could not be read"
+    return calls, prefix + local
+
+
+def _decode_report_rows(rows: list[Any]) -> tuple[list[CallReport], int]:
+    calls = []
+    skipped = 0
+    for row in rows:
+        try:
+            calls.append(CallReport.model_validate(row))
+        except ValidationError:
+            skipped += 1
+    return calls, skipped
+
+
+_PERIOD_LIMIT = 1000
+
+
+async def _load_period_calls(
+    settings: Settings, start: datetime, end: datetime, *, tenant_id: str | None = None
+) -> tuple[list[CallReport] | None, str]:
+    """Exact period within the saved source, or unavailable; never a capped sample."""
+    try:
+        async with asyncio.timeout(3):
+            if settings.call_state_database_url is not None:
+                from app.reporting.outbox import ReportOutbox
+
+                stored = await ReportOutbox(
+                    settings.call_state_database_url.get_secret_value()
+                ).reports_in_period(start, end, tenant_id=tenant_id, limit=_PERIOD_LIMIT + 1)
+                if len(stored) > _PERIOD_LIMIT:
+                    return None, "the period exceeds the safe reporting limit"
+                calls, skipped = _decode_report_rows(stored)
+                wrong_tenant = tenant_id is not None and any(
+                    c.tenant_id != tenant_id for c in calls
+                )
+                if skipped or wrong_tenant:
+                    return None, "at least one relevant database report could not be read"
+                return calls, "saved database reports"
+            path = settings.call_log_path
+            if path is None or not path.is_file():
+                return None, "no local report file is available"
+            if path.stat().st_size > 8 * 1024 * 1024:
+                return None, "the local report file exceeds the safe reporting limit"
+            calls, skipped = await asyncio.to_thread(
+                _read_models, path, CallReport.model_validate_json
+            )
+            if skipped:
+                return None, "the local report file could not be read in full"
+            scoped = {
+                (c.tenant_id, c.call_id): c for c in calls
+                if (tenant_id is None or c.tenant_id == tenant_id) and start <= c.ended_at < end
+            }
+            if len(scoped) > _PERIOD_LIMIT:
+                return None, "the period exceeds the safe reporting limit"
+            return list(scoped.values()), "local report file, which can reset on deploy"
+    except Exception as exc:
+        logger.warning("Admin period reports unavailable (%s)", type(exc).__name__)
+        return None, "the saved report source is unavailable"
 
 
 async def _postgres_up(settings: Settings) -> bool:
@@ -98,170 +179,333 @@ async def _postgres_up(settings: Settings) -> bool:
         return False
 
 
-# Rough per-minute estimate for the trial display (OpenAI realtime + Telnyx +
-# backend share), NOT an invoice figure.
-TRIAL_COST_PER_MIN_USD = 0.067
+def _db_state(db_up: bool, settings: Settings) -> str:
+    if db_up:
+        return "up"
+    return "not_configured" if settings.call_state_database_url is None else "down"
 
 
-def _trial_cell(tenant: Tenant, calls: list[CallReport], now: datetime) -> str:
-    if tenant.trial is None:
-        return "none"
-    trial = tenant.trial
-    started = trial.started_at
-    if started.tzinfo is None:
-        started = started.replace(tzinfo=timezone.utc)
-    used_seconds = sum(
-        c.billed_seconds or 0.0
-        for c in calls
-        if c.tenant_id == tenant.id
-        and (c.ended_at if c.ended_at.tzinfo else c.ended_at.replace(tzinfo=timezone.utc))
-        >= started
-    )
-    used_min = used_seconds / 60.0
-    tz = ZoneInfo(str(tenant.business.timezone))
-    ends_local = trial.ends_at.astimezone(tz).strftime("%b %d %H:%M %Z")
-    est_cost = used_min * TRIAL_COST_PER_MIN_USD
-    state = "ended" if now >= trial.ends_at or used_min >= trial.max_minutes else "active"
-    return (
-        f"{state}: {used_min:.1f}/{trial.max_minutes:.0f} min, ends {ends_local}, "
-        f"~${est_cost:.2f} est"
-    )
+async def _texts_without_shop(request: Request) -> tuple[list[Any], str, bool]:
+    """Unassigned texts, and whether the inbox answered at all.
+
+    An empty list and a dead inbox look identical on a page whose only job is
+    to say what needs a person, so the failure is returned, not swallowed.
+    """
+    inbox = getattr(request.app.state, "sms_inbox", None)
+    if inbox is None:
+        # The feature is off on this deployment, which is the normal deploy-day
+        # state, not a fault. A red banner here would train the operator to
+        # ignore the screen that is supposed to be trusted.
+        return [], "", True
+    try:
+        async with asyncio.timeout(2):
+            return await inbox.list(limit=50), "", False
+    except Exception as exc:
+        logger.warning("Unassigned texts unavailable (%s)", type(exc).__name__)
+        return [], f"Could not read the inbox just now ({type(exc).__name__}).", False
 
 
-def _render_numbers(tenants: list[Tenant], calls: list[CallReport]) -> str:
-    rows = []
-    now = datetime.now(timezone.utc)
+def _held_recipients(tenants: list[Tenant], settings: Settings) -> list[str]:
+    """Owner email addresses held because they would arrive as a text.
+
+    A held recipient means an alert that never arrives, so it belongs on the
+    screen an operator checks, not only in a log line.
+    """
+    from app.core.sms_switch import is_carrier_gateway, sms_sending_allowed
+
+    if sms_sending_allowed(settings):
+        return []
+    held: list[str] = []
     for tenant in tenants:
-        numbers = ", ".join(tenant.phone_numbers) or "none"
-        sms = tenant.owner_sms
-        sms_state = (
-            f"on -> {sms.owner_number}" if sms.enabled and sms.owner_number else "off"
+        for address in tenant.owner_email.recipients():
+            if is_carrier_gateway(address):
+                held.append(f"{tenant.id} {address}")
+    return held
+
+
+def _sms_on(settings: Settings) -> bool:
+    from app.core.sms_switch import sms_sending_allowed
+
+    return sms_sending_allowed(settings)
+
+
+def _digits_only_recipients(tenants: list[Tenant]) -> list[str]:
+    """Owner addresses that look like a phone: an unlisted gateway leaves a trace.
+
+    The held list only knows the domains we name. This row catches the rest, so
+    an unknown carrier domain is visible on the screen an operator opens.
+    """
+    rows: list[str] = []
+    for tenant in tenants:
+        for address in tenant.owner_email.recipients():
+            local = address.split("@", 1)[0]
+            if local.isdigit():
+                rows.append(f"{tenant.id} {address}")
+    return rows
+
+
+def _webhook_missing(tenants: list[Tenant], settings: Settings) -> list[str]:
+    """Enabled shops with no OpenAI webhook secret of their own or platform-wide."""
+    from app.tenants.models import openai_webhook_secret_for
+
+    return [
+        tenant.id
+        for tenant in tenants
+        if tenant.enabled and openai_webhook_secret_for(tenant, settings) is None
+    ]
+
+
+async def _recent_changes(
+    request: Request, tenants: list[Tenant], *, hours: int = 24
+) -> list[tuple[str, str, datetime, str]]:
+    """What changed in the window, so Today can show edits nobody made by phone."""
+    service = getattr(request.app.state, "sms_chat_admin", None)
+    if service is None:
+        return []
+    cutoff = datetime.now(UTC) - timedelta(hours=hours)
+    rows: list[tuple[str, str, datetime, str]] = []
+    for tenant in tenants:
+        try:
+            async with asyncio.timeout(2):
+                records = await service.changelog(tenant.id, limit=20)
+        except Exception as exc:
+            logger.warning("Change log unavailable for %s (%s)", tenant.id, type(exc).__name__)
+            continue
+        for record in records:
+            when = record.created_at
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=UTC)
+            if when < cutoff:
+                continue
+            rows.append(
+                (
+                    record.tenant_id,
+                    str(record.actor),
+                    when,
+                    f"{record.field} {record.action} on {record.scope}",
+                )
+            )
+    return sorted(rows, key=lambda row: row[2], reverse=True)[:20]
+
+
+async def _bounded_recent_changes(request: Request, tenants: list[Tenant]):
+    try:
+        async with asyncio.timeout(2):
+            return await _recent_changes(request, tenants)
+    except TimeoutError:
+        logger.warning("Recent memory change read timed out")
+        return None
+
+
+async def _trial_read(settings: Settings, tenant: Tenant, now: datetime):
+    try:
+        seconds = await tenant_trial_usage_seconds(
+            settings, tenant.id, tenant.trial.started_at, until=now
         )
-        persona = "custom" if tenant.instructions else "default"
-        rows.append(
-            "<tr>"
-            f"<td>{_e(tenant.id)}</td>"
-            f"<td>{_e(tenant.business.name)}</td>"
-            f"<td>{_e(numbers)}</td>"
-            f"<td>{_e(sms_state)}</td>"
-            f"<td>{_e(tenant.voice or 'default')}</td>"
-            f"<td>{_e(persona)}</td>"
-            f"<td>{_e(_trial_cell(tenant, calls, now))}</td>"
-            "</tr>"
-        )
-    return (
-        "<table><thead><tr><th>Tenant</th><th>Client</th><th>Numbers</th>"
-        "<th>Owner SMS</th><th>Voice</th><th>Persona</th><th>Trial</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table>"
-        "<p class='muted'>Trial est = trial minutes x $"
-        f"{TRIAL_COST_PER_MIN_USD}/min, an estimate from call records, not an invoice.</p>"
+        return tenant.id, (seconds, "")
+    except TrialUsageUnavailable as exc:
+        return tenant.id, (None, str(exc))
+    except Exception as exc:
+        logger.warning("Queue trial read failed (%s)", type(exc).__name__)
+        return tenant.id, (None, "The trial report read did not complete.")
+
+
+async def _queue_evidence(settings: Settings, tenants: list[Tenant], now: datetime):
+    from app.reporting.outbox import ReportOutbox
+
+    async def freshness():
+        dsn = settings.call_state_database_url
+        if dsn is None or not tenants:
+            return None
+        try:
+            async with asyncio.timeout(3):
+                return await ReportOutbox(dsn.get_secret_value()).latest_phone_reports(
+                    [t.id for t in tenants if t.enabled]
+                )
+        except Exception as exc:
+            logger.warning("Per-shop report freshness unavailable (%s)", type(exc).__name__)
+            return None
+
+    async def trials():
+        active = [t for t in tenants if t.enabled and t.trial and now < t.trial.ends_at]
+        if len(active) > 4:
+            reason = "Too many active trials to check here. Open an individual Shop page."
+            return {"": (None, reason)}
+        try:
+            async with asyncio.timeout(3):
+                return dict(await asyncio.gather(*(_trial_read(settings, t, now) for t in active)))
+        except TimeoutError:
+            return {t.id: (None, "The trial report check timed out.") for t in active}
+
+    latest, usage = await asyncio.gather(freshness(), trials())
+    return latest, usage
+
+
+@dataclass
+class _Panel:
+    """Everything the five screens read, gathered once per request."""
+
+    tenants: list[Tenant]
+    calls: list[CallReport]
+    call_source: str
+    pending: list[PendingAppointmentRequest]
+    db_state: str
+    items: list[Any]
+    changes: list[tuple[str, str, datetime, str]] | None
+    webhook_missing: list[str]
+    held_recipients: list[str]
+    phone_like_recipients: list[str]
+    inbox_error: str
+    inbox_off: bool
+    deploy_marker: str
+    now: datetime
+
+
+async def _gather(request: Request, settings: Settings, *, queue_evidence: bool = False) -> _Panel:
+    tenants: list[Tenant] = await request.app.state.tenants.list_tenants()
+    now = datetime.now(UTC)
+    (calls, call_source), (pending, _), db_up, inbox, changes, evidence = await asyncio.gather(
+        _load_calls(settings),
+        asyncio.to_thread(
+            _read_models,
+            settings.work_calendar_path,
+            PendingAppointmentRequest.model_validate_json,
+        ),
+        _postgres_up(settings),
+        _texts_without_shop(request),
+        _bounded_recent_changes(request, tenants),
+        _queue_evidence(settings, tenants if queue_evidence else [], now),
+    )
+    texts, inbox_error, inbox_off = inbox
+    latest, trials = evidence
+    if queue_evidence and latest is None and settings.call_state_database_url is not None:
+        call_source += "; shop freshness limited to this view"
+    items = build_queue(
+        tenants, calls, now, texts_without_shop=texts, unfinished_requests=pending,
+        phone_freshness=latest, trial_usage=trials,
+    )
+    return _Panel(
+        tenants=tenants,
+        calls=calls,
+        call_source=call_source,
+        pending=pending,
+        db_state=_db_state(db_up, settings),
+        items=items,
+        changes=changes,
+        webhook_missing=_webhook_missing(tenants, settings),
+        held_recipients=_held_recipients(tenants, settings),
+        # Only meaningful while texting is off: with it on, a phone-like address
+        # is delivered like any other.
+        phone_like_recipients=(
+            [] if _sms_on(settings) else _digits_only_recipients(tenants)
+        ),
+        inbox_error=inbox_error,
+        inbox_off=inbox_off,
+        deploy_marker=os.environ.get("DEPLOY_BUMP", "?"),
+        now=now,
     )
 
 
-def _render_costs(calls: list[CallReport], source: str) -> str:
-    groups = _by_tenant(calls)
-    if not groups:
-        return "<p class='empty'>No calls in the current data source.</p>"
-    rows = []
-    for tenant_id, tenant_calls in groups.items():
-        billed = sum(c.billed_seconds or 0.0 for c in tenant_calls)
-        rows.append(
-            "<tr>"
-            f"<td>{_e(tenant_id)}</td>"
-            f"<td>{len(tenant_calls)}</td>"
-            f"<td>{billed:.0f}s ({billed / 60:.1f} min)</td>"
-            "</tr>"
-        )
-    return (
-        "<table><thead><tr><th>Tenant</th><th>Calls</th><th>Billed time"
-        "</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table>"
-        f"<p class='muted'>Source: {_e(source)}. Billed seconds come from call"
-        " records, not invoices; dollar costs are on the Telnyx and OpenAI"
-        " dashboards.</p>"
+def _authorised(request: Request) -> None:
+    expected = _expected_token(request)
+    if expected is None:
+        raise HTTPException(status_code=404)
+    if not _is_authenticated(request, expected):
+        raise HTTPException(status_code=403)
+
+
+@router.get("/admin", include_in_schema=False)
+async def admin_today(request: Request) -> HTMLResponse:
+    """The morning screen: is anything broken, and what needs a person."""
+    _authorised(request)
+    settings: Settings = request.app.state.settings
+    panel = await _gather(request, settings, queue_evidence=True)
+    month_start = panel.now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    period_calls, period_source = await _load_period_calls(settings, month_start, panel.now)
+    return HTMLResponse(
+        render_today(
+            tenants=panel.tenants,
+            calls=panel.calls,
+            items=panel.items,
+            db_state=panel.db_state,
+            webhook_missing=panel.webhook_missing,
+            deploy_marker=panel.deploy_marker,
+            changes=panel.changes,
+            now=panel.now,
+            inbox_error=panel.inbox_error,
+            inbox_off=panel.inbox_off,
+            period_calls=period_calls,
+            period_source=period_source,
+            recent_source=panel.call_source,
+            recording_on=settings.recording_enabled,
+        ),
+        headers={"Cache-Control": "no-store"},
     )
 
 
-def _render_page(
-    tenants: list[Tenant],
-    calls: list[CallReport],
-    call_source: str,
-    pending: list[PendingAppointmentRequest],
-    postgres_up: bool,
-) -> str:
-    pending_groups = _by_tenant(pending)
-    all_pending = [req for group in pending_groups.values() for req in group]
-    jobs_block = (
-        _render_pending(all_pending)
-        if all_pending
-        else "<p class='empty'>No pending appointment requests.</p>"
+@router.get("/admin/queue", include_in_schema=False)
+async def admin_queue(request: Request) -> HTMLResponse:
+    _authorised(request)
+    panel = await _gather(request, request.app.state.settings, queue_evidence=True)
+    return HTMLResponse(
+        render_queue(
+                panel.items, now=panel.now, inbox_error=panel.inbox_error,
+                inbox_off=panel.inbox_off, source=panel.call_source,
+            ),
+        headers={"Cache-Control": "no-store"},
     )
-    call_groups = _by_tenant(calls)
-    call_sections = []
-    for tenant_id in sorted(call_groups):
-        tenant_calls = call_groups[tenant_id]
-        shown = tenant_calls[-MAX_CALLS_SHOWN:][::-1]
-        items = "".join(_render_call(call) for call in shown)
-        call_sections.append(
-            f"<h3>Tenant: {_e(tenant_id)} ({len(tenant_calls)} calls)</h3>"
-            f"<ul class='list'>{items}</ul>"
-        )
-    calls_block = (
-        "".join(call_sections)
-        if call_sections
-        else "<p class='empty'>No calls recorded in the current data source.</p>"
-    )
-    db_state = "up" if postgres_up else "DOWN (call state is not persisting)"
-    deploy_bump = os.environ.get("DEPLOY_BUMP", "?")
-    health_block = (
-        "<table><tbody>"
-        f"<tr><td>Postgres (Aiven)</td><td>{_e(db_state)}</td></tr>"
-        f"<tr><td>Deploy marker</td><td>DEPLOY_BUMP={_e(deploy_bump)}</td></tr>"
-        f"<tr><td>Call data source</td><td>{_e(call_source)}</td></tr>"
-        "</tbody></table>"
-    )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ServiceRing admin</title>
-<style>
-body {{ font-family: system-ui, sans-serif; margin: 0 auto; max-width: 44rem;
-  padding: 1rem; line-height: 1.45; color: #1a1a1a;
-  overflow-wrap: anywhere; word-wrap: break-word; }}
-h1 {{ font-size: 1.4rem; }} h2 {{ font-size: 1.1rem; margin-top: 1.5rem; }}
-h3 {{ font-size: 1rem; margin-top: 1.25rem; }} h4 {{ font-size: 0.95rem;
-  margin: 0.75rem 0 0.5rem; font-weight: 600; }}
-table {{ border-collapse: collapse; width: 100%; }}
-td, th {{ border: 1px solid #d4d4d4; padding: 0.35rem 0.5rem; text-align: left;
-  font-size: 0.9rem; vertical-align: top; }}
-.list {{ list-style: none; padding: 0; margin: 0; }}
-.card {{ border: 1px solid #d4d4d4; border-radius: 0.5rem; padding: 0.75rem;
-  margin-bottom: 0.75rem; }}
-.muted {{ color: #555; font-size: 0.9rem; }}
-.empty {{ color: #555; }}
-pre {{ white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }}
-</style>
-</head>
-<body>
-<h1>ServiceRing admin</h1>
-<p class="muted">Read-only. Data as of page load.</p>
-<h2>Numbers and clients</h2>
-{_render_numbers(tenants, calls)}
-<h2>Jobs (pending appointment requests, {len(all_pending)})</h2>
-{jobs_block}
-<h2>Health</h2>
-{health_block}
-<h2>Usage per client</h2>
-{_render_costs(calls, call_source)}
-<h2>Recent calls</h2>
-{calls_block}
-</body>
-</html>"""
 
 
-def _login_page() -> str:
+@router.get("/admin/health", include_in_schema=False)
+async def admin_health(request: Request) -> HTMLResponse:
+    _authorised(request)
+    panel = await _gather(request, request.app.state.settings)
+    return HTMLResponse(
+        render_health(
+            tenants=panel.tenants,
+            calls=panel.calls,
+            call_source=panel.call_source,
+            db_state=panel.db_state,
+            webhook_missing=panel.webhook_missing,
+            deploy_marker=panel.deploy_marker,
+            now=panel.now,
+            held_recipients=panel.held_recipients,
+            phone_like_recipients=panel.phone_like_recipients,
+            inbox_off=panel.inbox_off,
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/admin/consoles", include_in_schema=False)
+async def admin_consoles(request: Request) -> HTMLResponse:
+    _authorised(request)
+    panel = await _gather(request, request.app.state.settings)
+    base = str(request.base_url).rstrip("/")
+    return HTMLResponse(
+        render_consoles(panel.tenants, admin_url=base, webhook_url=f"{base}/webhooks/openai"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/admin/calls", include_in_schema=False)
+async def admin_calls(request: Request) -> HTMLResponse:
+    """The global call log: the record read most, so it keeps its own page."""
+    _authorised(request)
+    panel = await _gather(request, request.app.state.settings)
+    return HTMLResponse(
+        render_calls(
+            panel.calls,
+            source=panel.call_source,
+            now=panel.now,
+            focus=request.query_params.get("call", ""),
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _login_page(message: str = "") -> str:
+    note = f'<p role="alert">{escape(message)}</p>' if message else ""
     return """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -277,55 +521,51 @@ button { margin-top: 0.75rem; }
 </head>
 <body>
 <h1>ServiceRing admin</h1>
+LOGIN_NOTICE
 <form method="post" action="/admin/login">
 <label>Password <input type="password" name="token" autocomplete="off" required></label>
 <button type="submit">Sign in</button>
 </form>
 </body>
-</html>"""
-
-
-@router.get("/admin", include_in_schema=False)
-async def admin_dashboard(request: Request) -> HTMLResponse:
-    expected = _expected_token(request)
-    if expected is None:
-        raise HTTPException(status_code=404)
-    if not _is_authenticated(request, expected):
-        raise HTTPException(status_code=403)
-    settings: Settings = request.app.state.settings
-    tenants: list[Tenant] = await request.app.state.tenants.list_tenants()
-    (calls, call_source), (pending, _), postgres_up = await asyncio.gather(
-        _load_calls(settings),
-        asyncio.to_thread(
-            _read_models,
-            settings.work_calendar_path,
-            PendingAppointmentRequest.model_validate_json,
-        ),
-        _postgres_up(settings),
-    )
-    return HTMLResponse(
-        _render_page(tenants, calls, call_source, pending, postgres_up),
-        headers={"Cache-Control": "no-store"},
-    )
+</html>""".replace("LOGIN_NOTICE", note)
 
 
 @router.get("/admin/login", include_in_schema=False)
 async def admin_login_form(request: Request) -> HTMLResponse:
     if _expected_token(request) is None:
         raise HTTPException(status_code=404)
-    return HTMLResponse(_login_page())
+    return HTMLResponse(_login_page(), headers={"Cache-Control": "no-store"})
 
 
-@router.post("/admin/login", include_in_schema=False)
-async def admin_login(request: Request) -> RedirectResponse:
+@router.post("/admin/login", include_in_schema=False, response_model=None)
+async def admin_login(request: Request) -> HTMLResponse | RedirectResponse:
     expected = _expected_token(request)
     if expected is None:
         raise HTTPException(status_code=404)
-    # request.form() would pull in python-multipart, which this project avoids.
-    body = await request.body()
-    provided = dict(parse_qsl(body.decode("utf-8", errors="replace"))).get("token")
-    if provided is None or not hmac.compare_digest(provided, expected):
-        raise HTTPException(status_code=403)
+    from app.api.routes.admin_context import _client, _same_origin
+
+    _same_origin(request)
+    if not _ADMIN_LOGIN_LIMIT.allow_login("admin", _client(request)):
+        return HTMLResponse(
+            _login_page("Too many attempts. Wait five minutes and try again."),
+            status_code=429,
+            headers={"Retry-After": "300", "Cache-Control": "no-store"},
+        )
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 4096:
+            raise HTTPException(status_code=413)
+        body.extend(chunk)
+    tokens = [
+        value for key, value in parse_qsl(body.decode("utf-8", errors="replace")) if key == "token"
+    ]
+    provided = tokens[0] if len(tokens) == 1 else ""
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
+        return HTMLResponse(
+            _login_page("That password did not match. Try again."),
+            status_code=403,
+            headers={"Cache-Control": "no-store"},
+        )
     response = RedirectResponse(url="/admin", status_code=303)
     response.set_cookie(COOKIE_NAME, provided, httponly=True, secure=True, samesite="strict")
     return response

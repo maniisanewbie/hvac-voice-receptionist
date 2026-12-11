@@ -22,6 +22,7 @@ from app.business.profile import BusinessProfile
 from app.core.alert_routes import EmergencyRouting
 from app.core.booking import BookingRules
 from app.core.config import Settings
+from app.core.owner_email import OwnerEmailRoute
 from app.core.owner_sms import OwnerSmsRoute
 from app.core.phone import normalize_e164
 from app.core.workflow import CoveragePolicy
@@ -128,9 +129,13 @@ CalendarConfig = Annotated[LocalCalendarConfig | GoogleCalendarConfig, Field(dis
 """The tenant's work calendar for appointment requests: `local` or `google`."""
 
 
+# What a caller hears when the trial is over. The caller is the shop's customer,
+# not a party to the trial: the message says the line cannot take the call and
+# sends them to the shop, and never mentions a trial, a bill or a cap. The shop
+# owner sees the trial state on the portal, not here.
 DEFAULT_TRIAL_ENDED_MESSAGE = (
-    "Thanks for calling. This line's trial period has ended. "
-    "Please contact the shop owner directly."
+    "Thanks for calling. We cannot take calls on this line right now. "
+    "Please contact the shop directly."
 )
 
 
@@ -187,12 +192,13 @@ class Tenant(BaseModel):
     coverage: CoveragePolicy = Field(default_factory=CoveragePolicy)
     emergency_alerts: EmergencyRouting = Field(default_factory=EmergencyRouting)
     owner_sms: OwnerSmsRoute = Field(default_factory=OwnerSmsRoute)
+    owner_email: OwnerEmailRoute = Field(default_factory=OwnerEmailRoute)
     dashboard_password_hash: SecretStr | None = None
     phone_numbers: tuple[str, ...] = ()
     voice: str | None = None
-    # Full replacements for the live session's system instructions and
-    # greeting instruction, e.g. a demo line with no trade persona. Empty
-    # keeps the prompt-mode defaults.
+    # Extra instructions for this shop, appended to the receptionist prompt.
+    # Never a replacement: filling this in adds to what the assistant knows,
+    # it cannot delete the rules that make it a receptionist.
     instructions: str = ""
     greeting: str = ""
     greeting_fixture_file: str | None = None
@@ -200,6 +206,17 @@ class Tenant(BaseModel):
     max_concurrent_calls: int | None = Field(default=None, ge=1)
     openai_api_key: SecretStr | None = None
     openai_webhook_secret: SecretStr | None = None
+    # The OpenAI project this shop's number is translated to. Telnyx's
+    # "Translated Number" replaces the dialled number with the project id, so
+    # this is what identifies the shop when the shared webhook receives its
+    # call. Without it, a second shop's calls cannot be told apart from the
+    # first shop's.
+    openai_project_id: str | None = None
+    # Exactly one shop may own the shared line: calls that carry neither a
+    # dialled number nor a project id land there. Every other shop needs its
+    # own webhook path, project id or dialled number, or its calls are refused
+    # instead of being answered as another shop.
+    owns_shared_line: bool = False
     reporting: ReportingConfig | None = None
     calendar: CalendarConfig | None = None
     trial: TrialConfig | None = None
@@ -240,6 +257,16 @@ class Tenant(BaseModel):
             return value
         raise ValueError("Transfer target URI must be tel:+E164 or a non-empty sip:/sips: URI.")
 
+    @field_validator("openai_project_id", mode="before")
+    @classmethod
+    def _valid_project_id(cls, value: object) -> object:
+        value = _blank_to_none(value)
+        if value is None:
+            return None
+        if not isinstance(value, str) or not re.fullmatch(r"proj_[A-Za-z0-9]{4,}", value):
+            raise ValueError("openai_project_id must look like proj_xxxx")
+        return value
+
     @field_validator("voice", "transfer_target_uri", "greeting_fixture_file", mode="before")
     @classmethod
     def _blank_str_to_none(cls, value: object) -> object:
@@ -262,6 +289,22 @@ class TenantsFile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tenants: list[Tenant] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _one_shared_line_owner(self) -> TenantsFile:
+        owners = [tenant.id for tenant in self.tenants if tenant.owns_shared_line]
+        if len(owners) > 1:
+            raise ValueError(
+                "Only one shop can own the shared line; these all claim it: "
+                + ", ".join(owners)
+            )
+        project_ids = [t.openai_project_id for t in self.tenants if t.openai_project_id]
+        duplicates = {value for value in project_ids if project_ids.count(value) > 1}
+        if duplicates:
+            raise ValueError(
+                "Two shops claim the same OpenAI project id: " + ", ".join(sorted(duplicates))
+            )
+        return self
 
 
 def openai_api_key_for(tenant: Tenant | None, settings: Settings) -> SecretStr | None:

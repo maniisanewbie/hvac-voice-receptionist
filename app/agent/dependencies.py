@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING
 
-from app.agent.intake import CallIntake
+from app.agent.intake import AppointmentSlot, CallIntake
 from app.core.alert_routes import EmergencyRouting
 from app.core.timing import TimingRecorder
 from app.reporting.report import CallReporter, NoCallReporter
@@ -17,7 +18,18 @@ if TYPE_CHECKING:
 
     from app.business.profile import BusinessProfile
     from app.core.config import Settings
+    from app.tenants.models import Tenant
     from app.unified_sms.store import ContactMemoryStore
+
+
+@dataclass
+class AvailabilityCache:
+    """Fresh availability snapshot for one call, filled by prefetch at call start."""
+
+    start: datetime
+    end: datetime
+    slots: list[AppointmentSlot]
+    fetched_monotonic: float
 
 
 @dataclass
@@ -28,8 +40,10 @@ class ConversationState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     state_loaded: bool = False
     state_persisted: bool = False
+    state_save_task: asyncio.Task[None] | None = None
     timings: TimingRecorder = field(default_factory=TimingRecorder)
     delegation_replies: dict[str, str] = field(default_factory=dict)
+    availability_cache: AvailabilityCache | None = None
 
 
 @dataclass
@@ -50,6 +64,9 @@ class AgentDependencies:
     calendar: WorkCalendar = field(default_factory=NoWorkCalendar)
     reporter: CallReporter = field(default_factory=NoCallReporter)
     unified_store: ContactMemoryStore | None = None
+    # The shop this call belongs to, when the caller knows it: the finished-call
+    # customer text needs the shop name and timezone.
+    tenant: Tenant | None = None
     # Bounded SMS/voice history for the caller, loaded once at call start.
     unified_memory: str = ""
     conversation: ConversationState = field(default_factory=ConversationState)

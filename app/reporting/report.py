@@ -50,6 +50,8 @@ class CallReport(BaseModel):
     appointment_calendar_ref: str | None
     summary: str | None = None
     summary_status: str = "not_generated"
+    # Set by contact memory at call end: None means it could not be known.
+    caller_is_new: bool | None = None
     state_source: str = "ephemeral"
     timing_samples: list[dict[str, str | float]] = Field(default_factory=list)
     delivery_status: dict[str, str] = Field(default_factory=dict)
@@ -155,7 +157,11 @@ def _reporter_from_config(config: ReportingConfig, settings: Settings) -> CallRe
     if config.type == "jsonl":
         return JsonlCallReporter(config.path)
     if config.type == "email":
-        from app.reporting.email import EmailCallReporter
+        from app.reporting.email import EmailCallReporter, deliverable_recipients
+
+        to = deliverable_recipients(list(config.to), settings)
+        if not to:
+            return NoCallReporter()
 
         password = (
             settings.smtp_password.get_secret_value()
@@ -169,7 +175,7 @@ def _reporter_from_config(config: ReportingConfig, settings: Settings) -> CallRe
                 "SMTP_USERNAME and SMTP_PASSWORD"
             )
         return EmailCallReporter(
-            to=list(config.to),
+            to=to,
             username=settings.smtp_username or "",
             password=password,
             sender=settings.report_email_from,
@@ -201,6 +207,7 @@ async def _report_call_locked(
 ) -> None:
     """Dispatch the finished call's report; sink failures are logged, never raised."""
     from app.agent.state import PostgresCallStateStore, state_key
+    from app.reporting.emergency import with_recorded_alert
     from app.reporting.outbox import ReportOutbox, sink_id, sinks
     from app.reporting.summary import generate_summary, render_facts, stored_facts
 
@@ -223,6 +230,10 @@ async def _report_call_locked(
             logger.warning("Final call persistence failed (%s)", type(exc).__name__)
             intake = deps.intake.model_copy(deep=True)
             state_source = "persistence_failed"
+    # The call has ended on a build that records this field, so the one outcome
+    # it can state is that no alert was ever asked for. Historical rows and
+    # hazard calls keep None and read as not recorded.
+    intake = with_recorded_alert(intake)
     summary = render_facts(stored_facts(intake))
     summary_status = "deterministic"
     if state_source == "postgres" and deps.settings.call_summary_enabled:
@@ -264,7 +275,7 @@ async def _report_call_locked(
 
             async with asyncio.timeout(deps.settings.call_state_timeout_seconds):
                 await UnifiedSmsAgent(deps.settings, deps.unified_store).record_call(
-                    call.tenant_id or "", report
+                    call.tenant_id or "", report, tenant=getattr(deps, "tenant", None)
                 )
         except Exception as exc:
             logger.warning("Unified contact memory update failed (%s)", type(exc).__name__)

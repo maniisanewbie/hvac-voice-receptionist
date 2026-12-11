@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
@@ -12,11 +13,27 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+from app.api.origin import request_hosts, same_origin
 from app.api.routes.owner_sms import verified
 from app.core.phone import normalize_e164
 from app.tenants.models import Tenant
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+# The test page runs its own inline script and talks only to its own API, so
+# the policy can be tight without breaking it.
+SECURITY_HEADERS = {
+    "cache-control": "no-store",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "content-security-policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
 STATIC_DIR = Path(__file__).parents[2] / "static"
 COOKIE_NAME = "unified_sms_test_token"
 MAX_BODY = 16384
@@ -38,11 +55,23 @@ def _authenticated(request: Request) -> bool:
 
 
 def _same_origin(request: Request) -> bool:
-    origin = request.headers.get("origin")
-    if not origin:
-        return True
-    host = request.headers.get("host", "")
-    return origin in {f"https://{host}", f"http://{host}"}
+    return same_origin(request)
+
+
+def _note_origin(request: Request) -> None:
+    """Record an origin the ingress made unmatchable, without refusing.
+
+    Both callers below already require the shared secret: the login form must
+    present the viewer token, and the mock endpoint needs that token in a
+    SameSite=strict cookie. The public hostname never reaches the app in Host
+    or X-Forwarded-Host, so this comparison cannot be used to refuse.
+    """
+    if not _same_origin(request):
+        logger.warning(
+            "sms test page: origin %s did not match request hosts %s",
+            request.headers.get("origin", ""),
+            sorted(request_hosts(request)),
+        )
 
 
 async def _sms_tenants(request: Request) -> list[Tenant]:
@@ -80,7 +109,7 @@ def _page() -> str:
 async def login_page(request: Request) -> Response:
     if _expected_token(request) is None:
         raise HTTPException(404)
-    return HTMLResponse(_login_page())
+    return HTMLResponse(_login_page(), headers=dict(SECURITY_HEADERS))
 
 
 @router.post("/sms-test/login", include_in_schema=False)
@@ -88,12 +117,15 @@ async def login(request: Request) -> Response:
     expected = _expected_token(request)
     if expected is None:
         raise HTTPException(404)
-    if not _same_origin(request):
-        raise HTTPException(403)
+    _note_origin(request)
     form = await request.form()
     token = form.get("token")
     if not isinstance(token, str) or not compare_digest(token, expected):
-        return HTMLResponse(_login_page("That token did not match."), status_code=403)
+        return HTMLResponse(
+            _login_page("That token did not match."),
+            status_code=403,
+            headers=dict(SECURITY_HEADERS),
+        )
     response = RedirectResponse("/sms-test", status_code=303)
     response.set_cookie(
         COOKIE_NAME,
@@ -112,7 +144,7 @@ async def page(request: Request) -> Response:
         raise HTTPException(404)
     if not _authenticated(request):
         return RedirectResponse("/sms-test/login", status_code=303)
-    return HTMLResponse(_page(), headers={"cache-control": "no-store"})
+    return HTMLResponse(_page(), headers=dict(SECURITY_HEADERS))
 
 
 @router.get("/sms-test/api/state", include_in_schema=False)
@@ -167,8 +199,7 @@ async def mock_message(request: Request) -> Response:
         raise HTTPException(401)
     if not settings.unified_sms_enabled or not settings.unified_sms_allow_mock:
         raise HTTPException(404)
-    if not _same_origin(request):
-        raise HTTPException(403)
+    _note_origin(request)
     body = await request.body()
     if len(body) > MAX_BODY:
         raise HTTPException(413)

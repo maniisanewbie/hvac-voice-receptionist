@@ -9,7 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ContactRole = Literal["customer", "owner"]
 EventKind = Literal["message", "call", "request", "event"]
-RequestStatus = Literal["pending_staff_review", "done"]
+RequestStatus = Literal[
+    "pending_staff_review", "confirmed", "declined", "cancelled", "done", "hidden"
+]
 OutboundStatus = Literal[
     "draft",
     "confirmed_not_sent_local",
@@ -66,6 +68,10 @@ class StaffRequest(BaseModel):
     status: RequestStatus = "pending_staff_review"
     source: Literal["sms", "voice", "owner"] = "sms"
     external_id: str | None = Field(default=None, max_length=128)
+    # Set only when a job is actually booked. A request with no booked time is
+    # a request, never an appointment, and the owner answer says so per job.
+    booked_for: datetime | None = None
+    booked_until: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 

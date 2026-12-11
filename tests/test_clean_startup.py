@@ -33,7 +33,7 @@ def test_base64_fixture_without_runtime_file_writes(tmp_path):
     before = set(tmp_path.iterdir())
     assert resolve_greeting_fixture(settings, tenant) == base64.b64encode(audio).decode()
     assert set(tmp_path.iterdir()) == before
-    assert build_sip_accept_session(settings, tenant)["store"] is True
+    assert build_sip_accept_session(settings, tenant)["store"] is False
     source.write_text("not valid base64?!")
     assert resolve_greeting_fixture(settings, tenant) is None
 
