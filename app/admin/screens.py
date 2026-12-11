@@ -338,6 +338,13 @@ def _today_by_shop(tenants: list[Any], calls: list[Any], now: datetime) -> str:
     )
 
 
+def _deploy_marker_line(deploy_marker: str) -> str:
+    """One line an operator can act on: the value when set, plain words when not."""
+    if deploy_marker in ("", "?"):
+        return "Deploy marker not set on this build: this page cannot say which build it is."
+    return f"Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>."
+
+
 def _lights(
     db_state: str,
     webhook_missing: list[str],
@@ -484,7 +491,7 @@ recent list.</p>
 {money_block}
 <h2>Lights</h2>
 {_lights(db_state, webhook_missing, last_call, now)}
-<p class="muted">Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>.
+<p class="muted">{_deploy_marker_line(deploy_marker)}
 Detail behind the lights: <a href="/admin/health">Health</a>.
 The full call log: <a href="/admin/calls">Calls</a>.</p>
 <h2>Memory changes in the last 24 hours</h2>

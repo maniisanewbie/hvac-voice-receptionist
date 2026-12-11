@@ -559,3 +559,21 @@ def test_an_accepted_alert_is_not_flagged_but_still_not_called_delivered(
     assert "owner alert not confirmed sent" not in queue.text
     assert "accepted, delivery unconfirmed" in calls.text
     assert "not delivered" not in calls.text
+
+
+def test_today_says_plainly_when_the_deploy_marker_is_not_set(tmp_path: Path) -> None:
+    with _client(_settings(tmp_path)) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert page.status_code == 200
+    assert "DEPLOY_BUMP=?" not in page.text
+    assert "Deploy marker not set on this build" in page.text
+
+
+def test_today_shows_the_deploy_marker_when_it_is_set(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DEPLOY_BUMP", "abc123")
+    with _client(_settings(tmp_path)) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert "DEPLOY_BUMP=abc123" in page.text
+    assert "not set on this build" not in page.text
