@@ -305,3 +305,39 @@ def test_recording_or_playback_without_the_call_webhook_key_is_a_blocker() -> No
     assert not any("TELNYX_CALL_WEBHOOK_PUBLIC_KEY" in b for b in ready.blockers)
     off = preflight.check_phone_configuration(Settings(), [])
     assert not any("TELNYX_CALL_WEBHOOK_PUBLIC_KEY" in b for b in off.blockers)
+
+
+async def test_a_failed_trial_ended_hang_up_is_reported_not_swallowed(
+    monkeypatch, caplog
+) -> None:
+    """A line that will not release is the one thing the log must not hide."""
+    monkeypatch.setattr(phone_module, "trial_message_seconds", lambda message: 0.0)
+    caplog.set_level("INFO")
+    tenant = make_tenant("a", phone_numbers=("+15555550001",), trial=ended_trial())
+    service, provider = make_service([tenant])
+
+    from tests.test_phone_calls import FakeControl
+
+    async def hang_up_raises(self) -> None:
+        self.hang_ups += 1
+        raise OSError("carrier refused")
+
+    original = FakeControl.hang_up
+    FakeControl.hang_up = hang_up_raises
+    try:
+        body = incoming_payload("live_trial_nohangup", to_uri="<tel:+15555550001>")
+        assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+        for _ in range(60):
+            await asyncio.sleep(0.02)
+            control = provider.controls.get("live_trial_nohangup")
+            if control is not None and control.hang_ups:
+                break
+    finally:
+        FakeControl.hang_up = original
+
+    assert provider.controls["live_trial_nohangup"].hang_ups == 1  # attempted
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("Trial-ended hang-up failed" in m for m in messages), messages
+    assert provider.voices["live_trial_nohangup"].closed
+    assert service.active_calls() == 0
+    await service.aclose()

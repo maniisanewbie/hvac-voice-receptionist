@@ -1174,12 +1174,27 @@ class PhoneCallService:
                 "Trial-ended call %s failed (%s)", session_id, type(exc).__name__
             )
         finally:
+            # A failed release must be visible: silence here reads as a clean
+            # call while the line may still be up and billing.
             if running.control is not None:
-                with contextlib.suppress(Exception):
+                try:
                     await running.control.hang_up()
+                except Exception as exc:
+                    logger.warning(
+                        "Trial-ended hang-up failed for %s (%s); the carrier may "
+                        "still hold the line",
+                        session_id,
+                        type(exc).__name__,
+                    )
             if voice is not None:
-                with contextlib.suppress(Exception):
+                try:
                     await voice.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Trial-ended sideband close failed for %s (%s)",
+                        session_id,
+                        type(exc).__name__,
+                    )
             self._active.pop(session_id, None)
             logger.info("Trial-ended call %s released", session_id)
 
