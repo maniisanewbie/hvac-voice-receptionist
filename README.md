@@ -52,7 +52,10 @@ uv run python -m app.preflight --live
 ```
 
 The first command validates local phone configuration and reports missing
-keys/secrets without printing their values. `--auth` adds a free
+keys/secrets without printing their values. It also states the three settings that
+decide what a caller actually gets, so they cannot be missed before a deploy: whether
+call recording is on, whether outbound texting is on, and whether the prompts are in
+`product` or `demo` mode. `--auth` adds a free
 `GET /v1/models` check per enabled tenant's OpenAI key, catching expired or
 revoked keys (reported as `failed:<status>:<code>`), plus `reasoning_access`:
 that the reasoning model is available to `REALTIME_VOICE_API_KEY`. The optional `--live` command

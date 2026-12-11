@@ -20,6 +20,7 @@ from typing import get_args
 from openai.types.live.built_in_voice import BuiltInVoice
 
 from app.core.config import DEFAULT_BUSINESS_NAME, Settings
+from app.core.sms_switch import sms_sending_allowed
 from app.tenants.models import Tenant, openai_api_key_for, openai_webhook_secret_for
 from app.tenants.registry import TenantConfigError, load_tenant_registry
 
@@ -227,6 +228,24 @@ def check_environment(settings: Settings) -> EnvContractReport:
         problems.append(f"TENANTS_FILE {settings.tenants_file} does not exist")
     if settings.webhook_only:
         notes.append("WEBHOOK_ONLY is on — only the webhook routes are exposed")
+    # The three settings that change what a caller experiences, said plainly.
+    # They are notes, not problems: each is a decision someone makes on purpose,
+    # and this report's job is to make the current answer impossible to miss.
+    notes.append(
+        "call recording is ON: calls are recorded and the notice plays before the greeting"
+        if settings.recording_enabled
+        else "call recording is off"
+    )
+    notes.append(
+        "outbound texting is ON: a message can reach a real phone"
+        if sms_sending_allowed(settings)
+        else "outbound texting is off: nothing can be texted"
+    )
+    notes.append(
+        "PROMPT_MODE=demo: callers are told this is a demo line and asked to role-play a customer"
+        if settings.prompt_mode == "demo"
+        else "PROMPT_MODE=product: callers hear the shop's real receptionist"
+    )
     return EnvContractReport(not problems, problems, notes)
 
 
