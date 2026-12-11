@@ -1107,7 +1107,16 @@ class PhoneCallService:
         gets the line released on a second attempt.
         """
         if control.can_transfer:
-            state = await control.transfer_now()
+            try:
+                state = await control.transfer_now()
+            except Exception:
+                # A transfer that raised did not happen. Fall through to the
+                # hang-up rather than leaving the line up because of it.
+                logger.exception(
+                    "Fallback transfer failed%s; hanging up instead",
+                    f" for {running.session_id}" if running is not None else "",
+                )
+                state = "failed"
             if state != "failed":
                 return
         try:
