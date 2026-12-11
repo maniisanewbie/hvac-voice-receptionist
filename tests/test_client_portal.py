@@ -324,3 +324,24 @@ def test_a_routine_call_with_no_alert_shows_no_alert_line(tmp_path):
     page = client.get("/client/shop-a")
     assert page.status_code == 200
     assert "Owner alert" not in page.text
+
+
+def test_a_missing_archive_is_not_shown_as_zero_requests(tmp_path):
+    _app, client, shop_a, _ = setup(tmp_path)
+    login(client)
+    page = client.get(f"/client/{shop_a.id}/requests")
+
+    assert page.status_code == 200
+    assert "not set up on this deployment" in page.text
+    assert "Staff requests, last 28 days (0)" not in page.text
+    assert "latest 0 matches" not in page.text
+    assert "Nothing is listed from the archive" in page.text
+
+
+def test_the_jobs_page_does_not_lead_with_the_calls_description(tmp_path):
+    _app, client, shop_a, _ = setup(tmp_path)
+    login(client)
+    page = client.get(f"/client/{shop_a.id}/requests")
+
+    assert "Every job and customer text this shop has, newest first" in page.text
+    assert "Every call this shop took" not in page.text

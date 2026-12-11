@@ -426,15 +426,27 @@ async def staff_requests(
         banner_with_next(store_error, next_step="The jobs below come from the live shop "
                           "inbox and are current.") if store_error else ""
     )
+    # With no archive behind the page a count of zero would read as "no requests",
+    # which is a different statement from "the archive is not set up".
+    heading = (
+        "Staff requests, last 28 days"
+        if store_error
+        else f"Staff requests, last 28 days ({count})"
+    )
+    shown = (
+        "Nothing is listed from the archive; the jobs and texts below are current."
+        if store_error
+        else f"Showing latest {len(rows)} matches."
+    )
     content = (
         f"{banner}"
         f"{archive}"
-        f"<h2>Staff requests, last 28 days ({count})</h2>"
+        f"<h2>{heading}</h2>"
         "<p>Stored requests and call-booking records, not live availability or proof of purchase. "
         "SMS requests need staff action. Requested times are the owner's/caller's words. "
         "Check their recorded date and confirm details before acting.</p>"
         f"<p>Shop timezone: {escape(tenant.business.timezone)}. "
-        f"Showing latest {len(rows)} matches. "
+        f"{shown} "
         "Search a name, phone, address or work description to narrow the full 28-day history.</p>"
         "<form method='get'><label>Search "
         f"<input name='search' maxlength='80' value='{escape(search or '', quote=True)}'>"
@@ -443,7 +455,19 @@ async def staff_requests(
         f"{jobs_html}"
     )
     return HTMLResponse(
-        _render([], [], 0, client_tenant_id=tenant.id, content_html=content), headers=HEADERS
+        _render(
+            [],
+            [],
+            0,
+            client_tenant_id=tenant.id,
+            content_html=content,
+            lead=(
+                "Every job and customer text this shop has, newest first. Recordings stay "
+                "private: the shop's own alert text carries the link when a call needs a "
+                "person."
+            ),
+        ),
+        headers=HEADERS,
     )
 
 

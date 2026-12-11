@@ -214,6 +214,7 @@ def _render(
     client_tenant_id: str | None = None,
     client_requests_enabled: bool = False,
     content_html: str | None = None,
+    lead: str | None = None,
 ) -> str:
     active = "calls" if content_html is None else "jobs"
     title = ("Calls" if active == "calls" else "Jobs and customer texts") if client_tenant_id \
@@ -230,9 +231,13 @@ def _render(
         if content_html is None
         else content_html
     )
+    # The calls lead describes calls; a page that shows jobs says what it shows.
+    lead = lead or (
+        "Every call this shop took, newest first. Recordings stay private: the "
+        "shop's own alert text carries the link when a call needs a person."
+    )
     body = f"""<h1>{title}</h1>
-<p class="muted">Every call this shop took, newest first. Recordings stay private: the
-shop's own alert text carries the link when a call needs a person.</p>
+<p class="muted">{lead}</p>
 {skipped_note}
 {section}
 {sign_out}"""
