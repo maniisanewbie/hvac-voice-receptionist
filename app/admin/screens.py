@@ -361,6 +361,18 @@ def _deploy_marker_line(deploy_marker: str, build_commit: str = "") -> str:
     )
 
 
+def _held_greeting_line(shops: list[str]) -> str:
+    """Name the shops whose own greeting was held back, on the page they open."""
+    if not shops:
+        return ""
+    names = ", ".join(e(shop) for shop in shops)
+    return (
+        f"<strong>Greeting held back for {names}.</strong> The shop's own greeting "
+        "does not say the caller is speaking with a virtual assistant, so the "
+        "standard greeting plays instead."
+    )
+
+
 def _prompt_mode_line(prompt_mode: str) -> str:
     """Say it plainly when every caller is being told this is a demo line.
 
@@ -429,6 +441,7 @@ def render_today(
     recording_on: bool = False,
     prompt_mode: str = "product",
     build_commit: str = "",
+    held_greetings: list[str] | None = None,
 ) -> str:
     """The morning screen: one page, six blocks, read in about twenty seconds."""
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -508,6 +521,7 @@ def render_today(
     if any(item.shop == "All shops" and item.kind == "trial_usage_unavailable" for item in items):
         trial_note += '<p class="muted">Too many active trials to check on this page.</p>'
     prompt_mode_line = _prompt_mode_line(prompt_mode)
+    held_greeting_line = _held_greeting_line(held_greetings or [])
     body = f"""
 <h1>Today</h1>
 <p class="muted">{e(now.strftime("%A %d %B, %H:%M"))} UTC. Read-only, as of page load.</p>
@@ -527,6 +541,7 @@ recent list.</p>
 {_lights(db_state, webhook_missing, last_call, now)}
 <p class="muted">{_deploy_marker_line(deploy_marker, build_commit)}
 {prompt_mode_line}
+{held_greeting_line}
 Detail behind the lights: <a href="/admin/health">Health</a>.
 The full call log: <a href="/admin/calls">Calls</a>.</p>
 <h2>Memory changes in the last 24 hours</h2>

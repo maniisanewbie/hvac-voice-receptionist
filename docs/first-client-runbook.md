@@ -218,7 +218,7 @@ admin Today page says "Demo mode" when it is on, and startup logs a warning.
 A shop can have its own greeting wording in its tenant record. It is used only
 if it still says the caller is speaking with a virtual assistant; a greeting that
 leaves that out is not used, the standard one plays instead, and the miss is
-logged with the shop id. That line is what keeps the assistant from answering as
+logged with the shop id and named on the admin Today page. That line is what keeps the assistant from answering as
 a person, so it is not optional.
 
 If a shop has a pre-recorded greeting clip configured, the clip is what plays

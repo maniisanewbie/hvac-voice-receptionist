@@ -201,6 +201,12 @@ DISCLOSURE_MARKERS = (
 )
 
 
+def greeting_discloses(text: str) -> bool:
+    """Whether a greeting tells the caller they are speaking with a machine."""
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in DISCLOSURE_MARKERS)
+
+
 def greeting_instruction(tenant: Any, settings: Any) -> str:
     """The greeting the model is told to say, with the AI disclosure kept.
 
@@ -212,8 +218,7 @@ def greeting_instruction(tenant: Any, settings: Any) -> str:
     """
     custom = (getattr(tenant, "greeting", "") or "").strip()
     if custom:
-        lowered = custom.lower()
-        if any(marker in lowered for marker in DISCLOSURE_MARKERS):
+        if greeting_discloses(custom):
             return custom
         logger.warning(
             "Shop %s has a custom greeting that does not say the caller is speaking "

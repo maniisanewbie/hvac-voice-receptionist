@@ -615,3 +615,44 @@ def test_today_says_when_no_build_commit_was_baked_in(tmp_path: Path) -> None:
 
     assert "no build commit was baked in" in page.text
     assert "Built from commit" not in page.text
+
+
+def test_today_names_a_shop_whose_greeting_was_held_back(tmp_path: Path) -> None:
+    """An operator should not have to read logs to learn their greeting did not take."""
+    with _client(_settings(tmp_path)) as client:
+        app.state.tenants = InMemoryTenantRegistry(
+            [
+                Tenant(
+                    id="held",
+                    business={"name": "Held Back Heating"},
+                    phone_numbers=("+13175580001",),
+                    greeting="Thanks for calling! How can I help?",
+                )
+            ]
+        )
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert page.status_code == 200
+    assert "Greeting held back for Held Back Heating." in page.text
+    assert "does not say the caller is speaking with a virtual assistant" in page.text
+
+
+def test_today_says_nothing_about_held_greetings_when_there_are_none(tmp_path: Path) -> None:
+    with _client(_settings(tmp_path)) as client:
+        app.state.tenants = InMemoryTenantRegistry(
+            [
+                Tenant(
+                    id="fine",
+                    business={"name": "Fine Heating"},
+                    phone_numbers=("+13175580002",),
+                    greeting=(
+                        "Thanks for calling Fine Heating, this is the virtual "
+                        "assistant. What's going on?"
+                    ),
+                )
+            ]
+        )
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert page.status_code == 200
+    assert "Greeting held back" not in page.text
