@@ -796,13 +796,28 @@ class MemoryAdminService:
         actor: str = "admin",
         note: str = "",
     ) -> dict[str, int]:
-        """Delete a sender everywhere: facts, thread, consent row, change log."""
+        """Clear the saved memory for one sender, and say exactly what that covers.
+
+        This is not a full erasure: call reports, job requests, the shared
+        contact list and anything the carrier holds are outside it. The counts
+        it returns are only what this store could confirm.
+        """
         contact = await self.memory.contact(tenant_id, phone)
-        removed = {"facts": 0, "messages": 0, "consent": 0, "log": 0}
+        removed = {
+            "facts": 0,
+            "messages": 0,
+            "consent": 0,
+            "consent_present": 0,
+            "log": 0,
+            "thread_clear": 1,
+        }
         if contact is not None:
             for field in list(contact.facts):
                 await self.memory.delete_fact(tenant_id, phone, field)
                 removed["facts"] += 1
+        # A bounded pass: if it runs out of passes or stops making progress, the
+        # thread is not provably empty and the result must say so.
+        stopped_early = False
         for _ in range(50):  # page through the whole thread, not just the first 500
             events = await self.memory.timeline(tenant_id, phone, limit=500)
             if not events:
@@ -813,10 +828,22 @@ class MemoryAdminService:
                     deleted += 1
             removed["messages"] += deleted
             if deleted == 0:  # nothing removed this pass: stop rather than spin
+                stopped_early = True
                 break
+        else:
+            stopped_early = True
+        if not stopped_early and await self.memory.timeline(tenant_id, phone, limit=1):
+            stopped_early = True
+        removed["thread_clear"] = 0 if stopped_early else 1
         if self.consent is not None:
+            before = await self.consent.get(tenant_id, phone)
+            removed["consent_present"] = 1 if before is not None else 0
             await self.consent.purge(tenant_id, phone)
-            removed["consent"] = 1
+            # Only a row that existed and is now gone may be reported as removed.
+            after = await self.consent.get(tenant_id, phone)
+            removed["consent"] = (
+                1 if removed["consent_present"] and after is None else 0
+            )
         removed["log"] = await self.admin.purge_log(tenant_id, phone)
         try:
             await self.admin.record(
@@ -827,7 +854,8 @@ class MemoryAdminService:
                     "purge",
                     "delete",
                     f"facts {removed['facts']}, messages {removed['messages']}, "
-                    f"consent records {removed['consent']}",
+                    f"consent records {removed['consent']}, "
+                    f"thread clear {removed['thread_clear']}",
                     "",
                     actor,
                     note,

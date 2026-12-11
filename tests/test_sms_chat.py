@@ -779,6 +779,125 @@ def test_purge_route_requires_confirm():
     assert done.status_code == 303 and "msg=" in done.headers["location"]
 
 
+def _client_with_consent():
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    admin_context_module._HITS.clear()
+    store = InMemoryContactMemoryStore()
+    consent = InMemoryConsentStore()
+    service = MemoryAdminService(store, InMemoryMemoryAdminStore(), consent)
+    tenant = shop()
+    app = FastAPI()
+    app.state.settings = settings(owner_dashboard_token=TOKEN)
+    app.state.tenants = InMemoryTenantRegistry([tenant])
+    app.state.unified_sms_store = store
+    app.state.sms_chat_admin = service
+    app.state.sms_chat_consent = consent
+    app.include_router(admin_context_router)
+    client = TestClient(app, follow_redirects=False)
+    client.cookies.set("admin_token", TOKEN)
+    return client, service, store, consent, tenant
+
+
+def _message(response) -> str:
+    from urllib.parse import parse_qs, urlsplit
+
+    query = parse_qs(urlsplit(response.headers["location"]).query)
+    return (query.get("msg") or query.get("err") or [""])[0]
+
+
+def test_the_purge_control_says_it_clears_memory_not_the_client():
+    client, _service, _store, consent, tenant = _client_with_consent()
+    asyncio.run(consent.record_opt_in(tenant.id, OWNER, source="sms", wording="HELP/STOP"))
+    page = client.get("/admin/context")
+    assert "Clear saved memory" in page.text
+    assert "Delete client" not in page.text
+    assert "not a full erasure" in page.text
+    assert "saved call reports, job requests" in page.text
+
+
+def test_the_purge_result_names_what_it_cleared_and_what_it_left():
+    client, _service, store, consent, tenant = _client_with_consent()
+    asyncio.run(store.update_facts(tenant.id, OWNER, {"name": "Dana"}))
+    asyncio.run(consent.record_opt_in(tenant.id, OWNER, source="sms", wording="HELP/STOP"))
+    response = post(
+        client,
+        "/admin/context/purge",
+        {"tenant_id": tenant.id, "phone": OWNER, "csrf": _csrf(TOKEN), "confirm": "DELETE"},
+    )
+    message = _message(response)
+    assert message.startswith(f"Cleared saved client memory for {OWNER}")
+    assert "Its consent row was removed." in message
+    assert "not a full erasure" in message
+    assert "Delete" not in message.replace("DELETE", "")
+
+
+def test_no_consent_row_is_reported_as_none_not_as_removed():
+    client, _service, store, _consent, tenant = _client_with_consent()
+    asyncio.run(store.update_facts(tenant.id, OWNER, {"name": "Dana"}))
+    response = post(
+        client,
+        "/admin/context/purge",
+        {"tenant_id": tenant.id, "phone": OWNER, "csrf": _csrf(TOKEN), "confirm": "DELETE"},
+    )
+    message = _message(response)
+    assert "No consent row was saved for that number." in message
+    assert "consent row was removed" not in message
+
+
+def test_a_consent_row_that_survives_is_not_reported_as_removed():
+    from app.sms_chat.consent import InMemoryConsentStore
+
+    class _StubbornConsent(InMemoryConsentStore):
+        async def purge(self, tenant_id: str, phone: str) -> None:
+            return None
+
+    admin_context_module._HITS.clear()
+    store = InMemoryContactMemoryStore()
+    consent = _StubbornConsent()
+    service = MemoryAdminService(store, InMemoryMemoryAdminStore(), consent)
+    tenant = shop()
+    app = FastAPI()
+    app.state.settings = settings(owner_dashboard_token=TOKEN)
+    app.state.tenants = InMemoryTenantRegistry([tenant])
+    app.state.unified_sms_store = store
+    app.state.sms_chat_admin = service
+    app.state.sms_chat_consent = consent
+    app.include_router(admin_context_router)
+    client = TestClient(app, follow_redirects=False)
+    client.cookies.set("admin_token", TOKEN)
+    asyncio.run(consent.record_opt_in(tenant.id, OWNER, source="sms", wording="HELP/STOP"))
+    response = post(
+        client,
+        "/admin/context/purge",
+        {"tenant_id": tenant.id, "phone": OWNER, "csrf": _csrf(TOKEN), "confirm": "DELETE"},
+    )
+    message = _message(response)
+    assert "could not be confirmed as removed" in message
+    assert asyncio.run(consent.get(tenant.id, OWNER)) is not None
+
+
+def test_a_message_pass_that_stops_early_says_messages_may_remain():
+    class _StubbornStore(InMemoryContactMemoryStore):
+        async def delete_event(self, tenant_id: str, event_id: str) -> bool:
+            return False
+
+    store = _StubbornStore()
+    consent = None
+    admin = MemoryAdminService(store, InMemoryMemoryAdminStore(), consent)
+    tenant = shop()
+    asyncio.run(
+        store.add_event(
+            tenant.id, OWNER, "stuck-1", "message", "sms", {"text": "hi"}, datetime.now(UTC)
+        )
+    )
+    removed = asyncio.run(admin.purge_contact(tenant.id, OWNER, actor="mani"))
+    assert removed["thread_clear"] == 0 and removed["messages"] == 0
+    message = admin_context_module._purge_summary(OWNER, removed)
+    assert "stopped before the thread was empty" in message
+    assert "may still be saved" in message
+
+
 def test_offline_dryrun_runs_without_network(capsys):
     from app.sms_chat import dryrun
 

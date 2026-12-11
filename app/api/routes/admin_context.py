@@ -492,15 +492,22 @@ def _consent_section(tenant: Tenant, rows: list[Any], csrf: str) -> str:
         f'<input type="text" name="note" placeholder="reason" maxlength="200">'
         f'<input type="text" name="confirm" placeholder="type DELETE" size="12">'
         f'<button class="danger" name="action" value="purge" type="submit">'
-        f"Delete client</button></form></td></tr>"
+        f"Clear saved memory</button></form></td></tr>"
         for row in rows
     )
     return (
-        '<h2>Consent ledger</h2><div class="card"><table>'
+        '<h2>Consent ledger</h2>'
+        '<p class="muted">Clear saved memory removes this number\'s saved facts, its text '
+        "thread, its consent row and this shop's change-log rows for that number. It does "
+        "not delete the person: saved call reports, job requests, the shared contact list "
+        "and anything the carrier holds are untouched, so it is not a full erasure.</p>"
+        '<div class="card"><table>'
         "<tr><th>Number</th><th>State</th><th>Opt-in source</th><th>Wording shown</th>"
-        f"<th>Opted in</th><th>Events</th><th>Delete</th></tr>{body}</table>"
-        '<p class="muted">Kept five years, as the record-keeping rule requires. Deleting a '
-        "client removes facts, thread, consent row and change-log rows together.</p></div>"
+        f"<th>Opted in</th><th>Events</th><th>Clear</th></tr>{body}</table>"
+        '<p class="muted">Kept five years, as the record-keeping rule requires. Clearing '
+        "saved memory removes the facts, the thread, the consent row and the change-log rows "
+        "for that number together, and says so when the store cannot confirm one of them. "
+        "The client is not deleted.</p></div>"
     )
 
 
@@ -944,16 +951,40 @@ async def admin_context_settings(request: Request) -> RedirectResponse:
     return await _handle(request, action)
 
 
+def _purge_summary(phone: str, removed: dict[str, int]) -> str:
+    """What was cleared, what could not be confirmed, and what was never in scope."""
+    parts = [
+        f"Cleared saved client memory for {phone}: {removed['facts']} facts, "
+        f"{removed['messages']} messages and {removed['log']} change-log rows removed."
+    ]
+    if removed.get("consent"):
+        parts.append("Its consent row was removed.")
+    elif removed.get("consent_present"):
+        parts.append(
+            "The consent row could not be confirmed as removed. Check the consent ledger."
+        )
+    else:
+        parts.append("No consent row was saved for that number.")
+    if not removed.get("thread_clear", 1):
+        parts.append(
+            "The message pass stopped before the thread was empty, so messages may still be "
+            "saved. Run it again and check the thread before telling anyone it is gone."
+        )
+    parts.append(
+        "The client's other records are untouched: saved call reports, job requests, the "
+        "shared contact list and anything the carrier holds are not deleted, so this is "
+        "not a full erasure."
+    )
+    return " ".join(parts)
+
+
 @router.post("/admin/context/purge", include_in_schema=False)
 async def admin_context_purge(request: Request) -> RedirectResponse:
     async def action(tenant, form, service, actor, note):
         _require_confirm(form)
         phone = form.get("phone", "")
         removed = await service.purge_contact(tenant.id, phone, actor=actor, note=note)
-        return (
-            f"Deleted {phone}: {removed['facts']} facts, {removed['messages']} messages, "
-            f"consent row, {removed['log']} log rows."
-        )
+        return _purge_summary(phone, removed)
 
     return await _handle(request, action)
 
