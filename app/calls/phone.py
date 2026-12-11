@@ -1060,7 +1060,25 @@ class PhoneCallService:
                 await asyncio.wait_for(running.stop.wait(), delay)
             if running.stop.is_set():
                 return
-        await running.greeting_delivered.wait()
+        if running.session_started.is_set():
+            # The greeting is on its way: in fixture mode the fixture watcher
+            # opens this gate even when `fixture.played` is lost, so the wait
+            # is already bounded by the clip length.
+            await running.greeting_delivered.wait()
+        else:
+            # Nothing has made the assistant speak yet. A session that never
+            # reports `session.started` sends no greeting at all, so an
+            # unbounded wait here would hold the wrap-up until the hard cap and
+            # cut the caller off with no goodbye. Bound it and say so.
+            limit = self._settings.phone_stalled_log_seconds or 15.0
+            try:
+                await asyncio.wait_for(running.greeting_delivered.wait(), limit)
+            except TimeoutError:
+                logger.warning(
+                    "No greeting before the wrap-up window for %s; sending the "
+                    "wrap-up anyway so the call is not cut off mid-conversation",
+                    running.session_id,
+                )
         if running.wrap_up_sent or running.stop.is_set():
             return
         try:

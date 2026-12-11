@@ -1362,6 +1362,37 @@ async def test_wrap_up_instruction_after_greeting_when_window_exceeds_cap() -> N
     await service.aclose()
 
 
+async def test_wrap_up_still_fires_when_no_session_started_ever_arrives() -> None:
+    """A missing hello must not swallow the goodbye.
+
+    The wrap-up waits for the greeting so it never lands first. If the session
+    never reports `session.started` no greeting is sent at all, so an unbounded
+    wait would hold the wrap-up until the hard cap and cut the call off with no
+    goodbye. The wait is bounded instead.
+    """
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=3.0,
+        phone_min_viable_call_seconds=0.0,
+        phone_wrap_up_seconds=60.0,  # window larger than the budget: fires at once
+        phone_stalled_log_seconds=0.1,
+    )
+    body = incoming_payload("live_nostart")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_nostart"]
+    # No `session.started`, ever: the greeting gate can never open.
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while not voice.instructions:
+        assert asyncio.get_running_loop().time() < deadline, "wrap-up never fired"
+        await asyncio.sleep(0.01)
+    assert voice.instructions == [WRAP_UP_INSTRUCTION]
+    assert voice.greetings == []  # nothing greeted, and the wrap-up still went out
+    service._closing = True
+    await service.aclose()
+
+
 async def test_wrap_up_disabled_when_zero() -> None:
     service, provider = make_service(
         [make_tenant("default")],

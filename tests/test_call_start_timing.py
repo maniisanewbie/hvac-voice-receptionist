@@ -6,6 +6,7 @@ the contact-memory read does not sit in series with the sideband connect.
 
 import asyncio
 
+from app.latency_report import summarize
 from app.voice.session import SessionEvent
 from tests.test_phone_calls import (
     FakeVoice,
@@ -129,3 +130,16 @@ async def test_contact_memory_does_not_hold_the_sideband_connect() -> None:
     preloads = [s for s in service._timing.samples if s["phase"] == "memory_preload"]
     assert len(preloads) == 1, "the read ran once, before the greeting"
     assert store.started.is_set(), "the connect ran while the read was pending"
+
+
+async def test_the_logged_phases_aggregate_offline(caplog) -> None:
+    """The lines a live call leaves behind are what `app.latency_report` reads."""
+    caplog.set_level("INFO")
+    await _run_call("live_timing_report", store=EmptyStore())
+
+    lines = "\n".join(r.getMessage() for r in caplog.records if "call_timing" in r.getMessage())
+    summary = summarize(lines)
+    for phase in ("accept", "attach", "first_event", "answer_to_greeting"):
+        assert phase in summary, phase
+        assert summary[phase]["count"] >= 1
+        assert summary[phase]["p50_ms"] >= 0
