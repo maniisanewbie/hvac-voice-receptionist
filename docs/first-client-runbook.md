@@ -303,6 +303,15 @@ call.
   never freed by a restart, so nothing is ordered twice. The shop page lists
   recent order attempts with their references and statuses; `unconfirmed` means
   the outcome is genuinely unknown, and it is reconciled in Telnyx by reference.
+- **The checklist row after a purchase.** Writing the step is a second write
+  after the carrier has already answered, so a restart in between leaves a
+  confirmed order with the step still reading not done. The page reads the
+  checklist together with the order rows: a confirmed order shows the step as
+  done, labelled as coming from the carrier order record with its reference. The
+  step is not rewritten by that page view, so the record keeps saying where the
+  state came from. A number with any recorded order attempt also comes back from
+  a search without a buy form, so the only path to a second order for it is a
+  person ignoring the reference.
 - **Price quotes.** Held in process memory for ten minutes. After a restart the
   buy form says nothing was bought and asks for a fresh search. That is the
   intended failure: a quote this process cannot vouch for must not authorise a

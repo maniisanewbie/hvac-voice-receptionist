@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from datetime import UTC, datetime
@@ -406,6 +407,70 @@ async def _trial_card(request: Request, tenant: Tenant) -> str:
     )
 
 
+_ORDER_LABELS = {
+    "unconfirmed": "outcome unknown",
+    "pending": "pending with Telnyx",
+    "confirmed": "confirmed by Telnyx",
+    "failed": "Telnyx reports failure",
+}
+
+
+def _bought_number(detail: str) -> str:
+    """The number out of a checklist detail like "+13175550142 (1.00 USD upfront ...)".
+
+    The detail carries the quote in brackets, so comparing the whole string to the
+    shop's number reported a mismatch after every successful purchase.
+    """
+    match = re.match(r"\s*(\+\d{7,15})", detail or "")
+    return match.group(1) if match else ""
+
+
+def _order_label(status: str) -> str:
+    return _ORDER_LABELS.get(status, "outcome unknown")
+
+
+def _reconciled_rows(
+    rows: list[dict[str, Any]], orders: list[tuple[str, str, str, str]]
+) -> tuple[list[dict[str, Any]], str]:
+    """Read the checklist with the durable order rows, so a lost step write shows.
+
+    The buy flow writes the order row, then the checklist step. A restart in
+    between leaves a confirmed purchase the checklist still calls not done, and
+    an operator reading only the checklist could search and try to buy the same
+    number again. The step is shown as done from the order row, and the page
+    says where that state came from instead of pretending the step was written.
+    """
+    bought = next((row for row in rows if row["key"] == "number_bought"), None)
+    if bought is None or bought["done"]:
+        return rows, ""
+    confirmed = [order for order in orders if order[2] == "confirmed"]
+    if not confirmed:
+        return rows, ""
+    number, reference, _status, _provider = confirmed[0]
+    reconciled = []
+    for row in rows:
+        if row["key"] != "number_bought":
+            reconciled.append(row)
+            continue
+        reconciled.append(
+            {
+                **row,
+                "done": True,
+                "status": "done",
+                "detail": f"{number} (from the carrier order record, reference {reference})",
+                "actor": "Telnyx order record",
+                "at": "",
+            }
+        )
+    note = (
+        f"The checklist step for the number purchase had not been written, but Telnyx "
+        f"confirms order {reference} for {number}. That is what a restart between the "
+        "carrier's answer and the checklist write leaves behind. The step is shown as done "
+        "from the order record; search again only if the order is wrong."
+    )
+    return reconciled, note
+
+
 async def _shop_page(
     request: Request,
     tenant_id: str,
@@ -426,6 +491,7 @@ async def _shop_page(
         rows = checklist(ShopSetup(tenant_id=tenant.id))
         message = message or "The setup checklist could not be loaded."
     orders_html = ""
+    orders: list[tuple[str, str, str, str]] = []
     history_store = _order_store(request)
     if history_store is not None:
         try:
@@ -434,6 +500,13 @@ async def _shop_page(
             store = None
             orders_html = '<p class="muted">Saved order status could not be loaded.</p>'
         else:
+            # The order row is durable and is written before the checklist step.
+            # A restart between the carrier's confirmation and that second write
+            # leaves a bought number the checklist does not know about, so the
+            # checklist is read together with the order rows, never alone.
+            rows, reconciled = _reconciled_rows(rows, orders)
+            if reconciled:
+                note = " ".join(filter(None, (note, reconciled)))
             labels = {
                 "unconfirmed": "Outcome unknown", "pending": "Pending with Telnyx",
                 "confirmed": "Confirmed by Telnyx", "failed": "Telnyx reports failure",
@@ -456,8 +529,20 @@ async def _shop_page(
         if not choices:
             numbers = '<p class="muted">No numbers came back for that search.</p>'
         cards = ""
+        attempted = {number: (ref, status) for number, ref, status, _p in orders}
         for choice in choices:
             terms = _quote_terms(choice)
+            held = attempted.get(choice["number"])
+            if held is not None:
+                cards += (
+                    f'<li class="card"><strong>{_e(choice["number"])}</strong><br>'
+                    f'<span class="muted">An order attempt for this number is already '
+                    f'recorded ({_e(_order_label(held[1]))}, reference '
+                    f'<code>{_e(held[0])}</code>). No second order can be sent for it. '
+                    "Check Telnyx Number Orders by reference before doing anything "
+                    "else.</span></li>"
+                )
+                continue
             if not terms:
                 cards += (
                     f'<li class="card"><strong>{_e(choice["number"])}</strong><br>'
@@ -482,9 +567,11 @@ async def _shop_page(
         if cards:
             numbers += f'<ul class="list">{cards}</ul>'
     live_number = tenant.owner_sms.number or "no number yet"
-    bought = next(
-        (row["detail"] for row in rows if row["key"] == "number_bought" and row["detail"]),
-        "",
+    bought = _bought_number(
+        next(
+            (row["detail"] for row in rows if row["key"] == "number_bought" and row["detail"]),
+            "",
+        )
     )
     number_note = ""
     if bought and tenant.owner_sms.number and bought != tenant.owner_sms.number:

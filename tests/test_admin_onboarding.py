@@ -804,3 +804,90 @@ async def test_purchase_rechecks_exact_number_and_every_term(monkeypatch, field,
     assert "No order was sent" in post.text
     assert "confirm the current upfront and monthly prices" in post.text
     assert not app.state.setup_store.orders
+
+
+async def test_a_confirmed_order_the_checklist_lost_still_reads_as_bought():
+    """A restart between the carrier's answer and the checklist write leaves the step undone."""
+    app, tenant = build()
+    app.state.setup_store.orders["+13175550142"] = (
+        tenant.id,
+        "servicering-abc123",
+        "confirmed",
+        "order-9",
+    )
+    async with client_for(app) as client:
+        page = await client.get(f"/admin/shops/{tenant.id}")
+
+    assert page.status_code == 200
+    assert "from the carrier order record, reference servicering-abc123" in page.text
+    assert "restart between the carrier" in page.text and "the checklist write leaves" in page.text
+    assert "Number bought</strong> &middot; not done" not in page.text
+
+
+async def test_the_checklist_step_is_not_called_done_without_a_confirmed_order():
+    app, tenant = build()
+    app.state.setup_store.orders["+13175550142"] = (
+        tenant.id,
+        "servicering-abc123",
+        "unconfirmed",
+        "",
+    )
+    async with client_for(app) as client:
+        page = await client.get(f"/admin/shops/{tenant.id}")
+
+    assert "Number bought</strong> &middot; not done" in page.text
+    assert "from the carrier order record" not in page.text
+
+
+async def test_a_number_with_a_recorded_order_attempt_offers_no_buy_form(monkeypatch):
+    app, tenant = build()
+    app.state.setup_store.orders["+13175550142"] = (
+        tenant.id,
+        "servicering-abc123",
+        "unconfirmed",
+        "",
+    )
+
+    async def fake_search(key, **kwargs):
+        return Result(
+            ok=True,
+            data={"phone_numbers": [{"phone_number": "+13175550142", "cost_information": COSTS}]},
+        )
+
+    monkeypatch.setattr(admin_onboarding.provisioning, "search_numbers", fake_search)
+    async with client_for(app) as client:
+        page = await client.get(f"/admin/shops/{tenant.id}?area_code=317")
+
+    assert "An order attempt for this number is already recorded" in page.text
+    assert "servicering-abc123" in page.text
+    assert "Buy this number" not in page.text
+
+
+async def test_a_bought_number_that_matches_the_shop_raises_no_mismatch():
+    """The step detail carries the quote in brackets; only the number is compared."""
+    app, tenant = build()
+    await app.state.setup_store.checklist.record(
+        tenant.id,
+        "number_bought",
+        "done",
+        detail="+13175587752 (1.00 USD upfront + 1.00 USD per month)",
+    )
+    async with client_for(app) as client:
+        page = await client.get(f"/admin/shops/{tenant.id}")
+
+    assert "The setup record says the number bought was" not in page.text
+
+
+async def test_a_different_bought_number_is_still_flagged():
+    app, tenant = build()
+    await app.state.setup_store.checklist.record(
+        tenant.id,
+        "number_bought",
+        "done",
+        detail="+13175550999 (1.00 USD upfront + 1.00 USD per month)",
+    )
+    async with client_for(app) as client:
+        page = await client.get(f"/admin/shops/{tenant.id}")
+
+    assert "The setup record says the number bought was +13175550999" in page.text
+    assert "configured for +13175587752" in page.text
