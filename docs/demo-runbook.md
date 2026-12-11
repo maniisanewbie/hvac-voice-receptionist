@@ -49,7 +49,7 @@ Onboarding a real shop (buy the number through acceptance): see
 ## B. Trial on the client tenant (LIVE since Dec 4 12:54 IST, user OK 12:53)
 - 30 total trial minutes (tenant-wide, all callers, counted from Dec 4 07:24 UTC), 5-min per-call cap, window ends Dec 6 07:24 UTC.
 - Cost ceiling: 30 min x $0.067/min = $2.01 (toll-free rate incl. OpenAI).
-- New calls after the cap/window hear: "Thanks for calling. This line's trial period has ended."
+- New calls after the cap/window hear: "Thanks for calling. We cannot take calls on this line right now. Please contact the shop directly." The caller is the shop's customer, so the message never mentions the trial, the cap or a bill; the trial state is on the portal for the shop.
 - To extend or end a trial: edit the trial block (started_at/ends_at/max_minutes), push to main, redeploy.
 
 ## C. Rollback

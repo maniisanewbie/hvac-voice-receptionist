@@ -157,6 +157,14 @@ class TestTrialConfig:
     def test_default_ended_message(self):
         assert make_trial().ended_message == DEFAULT_TRIAL_ENDED_MESSAGE
 
+    def test_the_caller_is_not_told_about_the_shops_trial(self):
+        """The caller is the shop's customer; the trial is the shop's business."""
+        message = make_trial().ended_message.lower()
+
+        assert "trial" not in message
+        assert "shop" in message
+        assert "cannot take calls" in message
+
 
 class TestUsageLookup:
     async def test_durable_tenant_window_includes_both_channels(self, monkeypatch):

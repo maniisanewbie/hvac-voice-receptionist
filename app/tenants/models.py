@@ -129,9 +129,13 @@ CalendarConfig = Annotated[LocalCalendarConfig | GoogleCalendarConfig, Field(dis
 """The tenant's work calendar for appointment requests: `local` or `google`."""
 
 
+# What a caller hears when the trial is over. The caller is the shop's customer,
+# not a party to the trial: the message says the line cannot take the call and
+# sends them to the shop, and never mentions a trial, a bill or a cap. The shop
+# owner sees the trial state on the portal, not here.
 DEFAULT_TRIAL_ENDED_MESSAGE = (
-    "Thanks for calling. This line's trial period has ended. "
-    "Please contact the shop owner directly."
+    "Thanks for calling. We cannot take calls on this line right now. "
+    "Please contact the shop directly."
 )
 
 
