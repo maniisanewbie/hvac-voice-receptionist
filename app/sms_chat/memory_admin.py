@@ -801,8 +801,9 @@ class MemoryAdminService:
         The thread it clears is the stored conversational memory for that
         number, not the separate outbound SMS log: the send log keeps the
         body and delivery status of every text the shop sent. This is not a
-        full erasure: call reports, job requests, that send log, the shared
-        contact list and anything the carrier holds are outside it. The counts
+        full erasure: call reports, job requests, that send log, any pending
+        outbound draft (unified_outbound_drafts), the shared contact list and
+        anything the carrier holds are outside it. The counts
         it returns are only what this store could confirm, and consent_checked
         says whether a consent store was consulted at all.
         """

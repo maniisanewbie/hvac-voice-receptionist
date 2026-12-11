@@ -815,6 +815,7 @@ def test_the_purge_control_says_it_clears_memory_not_the_client():
     assert "not a full erasure" in page.text
     assert "Saved call reports, job requests" in page.text
     assert "not the separate outbound SMS log" in page.text
+    assert "any pending outbound draft" in page.text
 
 
 def test_the_purge_result_names_what_it_cleared_and_what_it_left():
@@ -831,6 +832,7 @@ def test_the_purge_result_names_what_it_cleared_and_what_it_left():
     assert "Its consent row was removed." in message
     assert "the stored conversational memory, not the separate outbound SMS log" in message
     assert "the outbound SMS log and each text's delivery status" in message
+    assert "any pending outbound draft" in message
     assert "not a full erasure" in message
     assert "Delete" not in message.replace("DELETE", "")
 
@@ -851,6 +853,19 @@ def test_clearing_memory_keeps_the_outbound_text_the_shop_sent():
     since = datetime.now(UTC) - timedelta(days=1)
     assert asyncio.run(store.customer_texts_since(tenant.id, since)) == 1
     assert asyncio.run(store.timeline(tenant.id, OWNER)) == []
+
+
+def test_clearing_memory_keeps_a_pending_outbound_draft():
+    client, _service, store, _consent, tenant = _client_with_consent()
+    draft = asyncio.run(store.create_draft(tenant.id, OWNER, "we can come Thursday at nine"))
+    post(
+        client,
+        "/admin/context/purge",
+        {"tenant_id": tenant.id, "phone": OWNER, "csrf": _csrf(TOKEN), "confirm": "DELETE"},
+    )
+
+    kept = asyncio.run(store.draft(tenant.id, draft.code))
+    assert kept is not None and kept.body == "we can come Thursday at nine"
 
 
 def test_without_a_consent_store_the_result_says_consent_was_not_checked():

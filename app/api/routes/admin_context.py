@@ -501,8 +501,8 @@ def _consent_section(tenant: Tenant, rows: list[Any], csrf: str) -> str:
         "text thread (the conversational memory, not the separate outbound SMS log), its "
         "consent row and this shop's change-log rows for that number. It does not delete "
         "the person. Saved call reports, job requests, the outbound SMS log with each "
-        "text's delivery status, the shared contact list and anything the carrier holds are "
-        "untouched, so it is not a full erasure.</p>"
+        "text's delivery status, any pending outbound draft, the shared contact list and "
+        "anything the carrier holds are untouched, so it is not a full erasure.</p>"
         '<div class="card"><table>'
         "<tr><th>Number</th><th>State</th><th>Opt-in source</th><th>Wording shown</th>"
         f"<th>Opted in</th><th>Events</th><th>Clear</th></tr>{body}</table>"
@@ -510,7 +510,7 @@ def _consent_section(tenant: Tenant, rows: list[Any], csrf: str) -> str:
         "saved memory removes the facts, the thread, the consent row and the change-log rows "
         "for that number together, and says so when the store cannot confirm one of them. "
         "The client is not deleted, and the separate outbound SMS log keeps the texts the "
-        "shop sent.</p></div>"
+        "shop sent, including drafts it has not sent yet.</p></div>"
     )
 
 
@@ -981,8 +981,9 @@ def _purge_summary(phone: str, removed: dict[str, int]) -> str:
     parts.append(
         "The cleared thread is the stored conversational memory, not the separate outbound "
         "SMS log. The client's other records are untouched: saved call reports, job "
-        "requests, the outbound SMS log and each text's delivery status, the shared contact "
-        "list and anything the carrier holds are not deleted, so this is not a full erasure."
+        "requests, the outbound SMS log and each text's delivery status, any pending "
+        "outbound draft, the shared contact list and anything the carrier holds are not "
+        "deleted, so this is not a full erasure."
     )
     return " ".join(parts)
 
