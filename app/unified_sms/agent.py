@@ -689,7 +689,7 @@ class UnifiedSmsAgent:
             )
         payload = {
             "direction": "outbound",
-            "from": tenant.owner_sms.number,
+            "from": tenant.owner_sms.sms_number,
             "to": contact.phone,
             "text": reply,
             "status": status,

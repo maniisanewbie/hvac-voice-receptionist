@@ -103,8 +103,9 @@ async def _owners(request: Request) -> dict[str, str]:
     try:
         for tenant in await request.app.state.tenants.list_tenants():
             numbers = list(tenant.phone_numbers)
-            if tenant.owner_sms.number and tenant.owner_sms.number not in numbers:
-                numbers.append(tenant.owner_sms.number)
+            for sms_number in (tenant.owner_sms.number, tenant.owner_sms.text_number):
+                if sms_number and sms_number not in numbers:
+                    numbers.append(sms_number)
             for number in numbers:
                 owners[number] = tenant.id
     except Exception as exc:

@@ -217,7 +217,7 @@ class SmsChatAgent:
                 {
                     "direction": "inbound",
                     "from": phone,
-                    "to": tenant.owner_sms.number,
+                    "to": tenant.owner_sms.sms_number,
                     "text": body,
                 },
                 occurred_at or datetime.now(UTC),
@@ -387,7 +387,7 @@ class SmsChatAgent:
             "sms",
             {
                 "direction": "outbound",
-                "from": tenant.owner_sms.number,
+                "from": tenant.owner_sms.sms_number,
                 "to": phone,
                 "text": reply,
                 "status": status,

@@ -236,7 +236,8 @@ async def test_the_call_issue_is_shown_whole(tmp_path) -> None:
 async def test_the_live_number_is_the_one_the_page_names(tmp_path) -> None:
     app = build(tmp_path, Store())
     body = (await page(app)).text
-    assert "Calls and texts come in on +13175587752" in body
+    assert "Calls come in on +13175587752" in body
+    assert "Texts come in on +13175587752" in body
     assert "The setup record says the number bought was" not in body
 
 

@@ -79,12 +79,12 @@ async def _sms_tenants(request: Request) -> list[Tenant]:
     return [
         tenant
         for tenant in tenants
-        if tenant.enabled and tenant.owner_sms.enabled and tenant.owner_sms.number
+        if tenant.enabled and tenant.owner_sms.enabled and tenant.owner_sms.sms_number
     ]
 
 
 def _tenant_for_destination(tenants: list[Tenant], destination: str) -> Tenant | None:
-    matches = [tenant for tenant in tenants if tenant.owner_sms.number == destination]
+    matches = [tenant for tenant in tenants if tenant.owner_sms.sms_number == destination]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -179,7 +179,9 @@ async def state(request: Request) -> Response:
                 {
                     "id": item.id,
                     "business_name": item.business.name,
-                    "sms_number": item.owner_sms.number,
+                    "sms_number": item.owner_sms.sms_number,
+                    "text_number": item.owner_sms.text_number,
+                    "voice_number": item.owner_sms.number,
                     "owner_number": item.owner_sms.owner_number,
                     "customer_number": settings.unified_sms_test_customer_number,
                 }
@@ -215,7 +217,7 @@ async def mock_message(request: Request) -> Response:
         raise HTTPException(422) from None
     tenants = await _sms_tenants(request)
     tenant = next((item for item in tenants if item.id == tenant_id), None)
-    if tenant is None or tenant.owner_sms.number != destination:
+    if tenant is None or tenant.owner_sms.sms_number != destination:
         raise HTTPException(404)
     if not _allowed_source(request, tenant, source):
         return JSONResponse({"ok": True, "skipped": "not_in_two_number_test"})

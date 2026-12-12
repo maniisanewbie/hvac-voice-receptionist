@@ -81,6 +81,7 @@ def tenant(address="owner@riverside.example", enabled=True, alerts=True, also=()
         ),
         owner_sms=SimpleNamespace(
             enabled=False, owner_number="+13175550000", number="+13175550001",
+            text_number=None, sms_number="+13175550001",
             summaries=True, chat=False,
         ),
     )

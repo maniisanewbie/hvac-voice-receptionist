@@ -143,7 +143,7 @@ class SmsCallReporter:
         self.tenant, self.settings = tenant, settings
         # Included in the existing immutable report-audience fingerprint.
         self._to = tenant.owner_sms.owner_number
-        self._sender = tenant.owner_sms.number
+        self._sender = tenant.owner_sms.sms_number
         self._dry_run = settings.owner_sms_dry_run
 
     async def _recording_link(self, report) -> str | None:

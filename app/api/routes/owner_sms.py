@@ -77,7 +77,7 @@ async def owner_sms_webhook(request: Request):
         for t in tenants
         if t.enabled
         and t.owner_sms.enabled
-        and t.owner_sms.number == destination
+        and t.owner_sms.sms_number == destination
         and t.owner_sms.owner_number == source
     ]
     if len(matches) != 1:

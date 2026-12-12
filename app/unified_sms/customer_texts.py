@@ -359,7 +359,7 @@ async def notify(
         "sms",
         {
             "direction": "outbound",
-            "from": tenant.owner_sms.number,
+            "from": tenant.owner_sms.sms_number,
             "to": request.phone,
             "text": body,
             "status": status,

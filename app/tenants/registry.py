@@ -81,7 +81,7 @@ class InMemoryTenantRegistry:
                 if profile in sms_profiles:
                     raise TenantConfigError("Owner SMS messaging profiles must be shop-isolated")
                 sms_profiles.add(profile)
-            number = tenant.owner_sms.number
+            number = tenant.owner_sms.sms_number
             if not number:
                 continue
             if number in sms_numbers:

@@ -48,7 +48,8 @@ FIELDS = (
         "Greeting the assistant opens with",
         "Hi, you have reached River City Heating and Air.",
     ),
-    ("shop_number", "The shop's phone number", "+15125550142"),
+    ("shop_number", "The shop's phone number (calls ring here)", "+15125550142"),
+    ("text_number", "The number texts arrive on (optional, blank uses the phone number)", ""),
     ("owner_number", "The owner's own mobile", "+15125550199"),
     ("messaging_profile_id", "Telnyx messaging profile id (optional)", ""),
 )
@@ -181,6 +182,15 @@ def _build(values: dict[str, str]) -> Tenant:
         "number": shop_number,
         "owner_number": owner_number,
     }
+    raw_text = values.get("text_number", "").strip()
+    if raw_text:
+        text_number = normalize_e164(raw_text)
+        if text_number is None:
+            raise ValueError("The texting number must be a full international number.")
+        if text_number == owner_number:
+            raise ValueError("The owner's mobile cannot be the shop texting number.")
+        if text_number != shop_number:
+            owner_sms["text_number"] = text_number
     profile = values.get("messaging_profile_id", "").strip()
     if profile:
         owner_sms["messaging_profile_id"] = profile
@@ -286,9 +296,15 @@ async def admin_shops_create(request: Request) -> Response:
         taken = set(other.phone_numbers)
         if other.owner_sms.number:
             taken.add(other.owner_sms.number)
+        if other.owner_sms.text_number:
+            taken.add(other.owner_sms.text_number)
         if other.owner_sms.owner_number:
             taken.add(other.owner_sms.owner_number)
-        clash = taken & {tenant.phone_numbers[0], tenant.owner_sms.owner_number or ""}
+        clash = taken & {
+            tenant.phone_numbers[0],
+            tenant.owner_sms.owner_number or "",
+            tenant.owner_sms.text_number or "",
+        }
         if clash:
             number = sorted(clash)[0]
             return HTMLResponse(
@@ -340,7 +356,13 @@ EDIT_FIELDS = (
         "textarea",
     ),
     ("voice", "Voice", "cedar", "text"),
-    ("shop_number", "The shop's phone number", "+15125550142", "text"),
+    ("shop_number", "The shop's phone number (calls ring here)", "+15125550142", "text"),
+    (
+        "text_number",
+        "The number texts arrive on (blank means the phone number above)",
+        "+18776900871",
+        "text",
+    ),
     ("owner_number", "The owner's own mobile", "+15125550199", "text"),
 )
 
@@ -368,6 +390,7 @@ def _values_of(tenant: Tenant) -> dict[str, str]:
         "instructions": tenant.instructions,
         "voice": tenant.voice or "",
         "shop_number": tenant.phone_numbers[0] if tenant.phone_numbers else "",
+        "text_number": tenant.owner_sms.text_number or "",
         "owner_number": tenant.owner_sms.owner_number or "",
     }
 
@@ -479,6 +502,8 @@ def _duplicate_number(tenant_id: str, number: str, others: list[Tenant]) -> str 
         taken = set(other.phone_numbers)
         if other.owner_sms.number:
             taken.add(other.owner_sms.number)
+        if other.owner_sms.text_number:
+            taken.add(other.owner_sms.text_number)
         if other.owner_sms.owner_number:
             taken.add(other.owner_sms.owner_number)
         if number in taken:
@@ -536,6 +561,21 @@ def _edit_patch(tenant: Tenant, form: dict[str, str], others: list[Tenant]) -> d
         # step so a call and a text never land on different lines.
         if tenant.owner_sms.number != shop_number:
             owner_sms["number"] = shop_number
+
+    raw_text = form.get("text_number", "").strip()
+    if raw_text:
+        text_number = normalize_e164(raw_text)
+        if text_number is None:
+            raise ValueError("The texting number must be a full international number.")
+        if text_number != (tenant.owner_sms.text_number or ""):
+            clash = _duplicate_number(tenant.id, text_number, others)
+            if clash is not None:
+                raise ValueError(f"{text_number} is already used by the shop {clash}.")
+            if text_number == shop_number:
+                raise ValueError(
+                    "The texting number is the same as the phone number; leave it blank."
+                )
+            owner_sms["text_number"] = text_number
 
     raw_owner = form.get("owner_number", "").strip()
     if raw_owner:

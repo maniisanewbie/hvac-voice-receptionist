@@ -455,7 +455,7 @@ class OwnerSmsStore(PostgresCallStateStore):
                     event_id,
                     binding_for(tenant),
                     tenant.owner_sms.owner_number,
-                    tenant.owner_sms.number,
+                    tenant.owner_sms.sms_number,
                     "START" if subscribed else "STOP",
                 ),
             )
@@ -484,7 +484,7 @@ class OwnerSmsStore(PostgresCallStateStore):
                         event_id + ":ack",
                         binding_for(tenant),
                         tenant.owner_sms.owner_number,
-                        tenant.owner_sms.number,
+                        tenant.owner_sms.sms_number,
                     ),
                 )
             return updated

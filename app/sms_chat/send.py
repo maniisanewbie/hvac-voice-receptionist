@@ -52,7 +52,7 @@ async def send_chat_sms(
     )
     shared_number = getattr(settings, "sms_shared_number", None)
     shared_profile = getattr(settings, "sms_shared_profile_id", None)
-    from_number = shared_number or (tenant.owner_sms.number if tenant else None)
+    from_number = shared_number or (tenant.owner_sms.sms_number if tenant else None)
     profile = shared_profile or (tenant.owner_sms.messaging_profile_id if tenant else None)
     if api_key is None or not profile or not from_number:
         return "held_configuration", ""

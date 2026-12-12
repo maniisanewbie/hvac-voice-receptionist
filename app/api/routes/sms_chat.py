@@ -32,7 +32,7 @@ _TASKS: set[asyncio.Task] = set()
 def _tenant_for(app, tenants, number: str | None):
     if not number:
         return None
-    matches = [item for item in tenants if item.owner_sms.number == number]
+    matches = [item for item in tenants if item.owner_sms.sms_number == number]
     return matches[0] if len(matches) == 1 else None
 
 
