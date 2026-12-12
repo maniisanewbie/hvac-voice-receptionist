@@ -1,8 +1,12 @@
-"""Every admin write route refuses a form post that came from another site.
+"""A cross-site form post is recorded, not refused, on this platform.
 
-The shared `same_origin` helper returns a boolean. Most write routes used to call
-it and drop the result, so nothing was enforced. These tests pin the refusal on
-each route, and one same-origin post as the control that the routes still work.
+The guard used to refuse. On Azure Container Apps the ingress rewrites Host and
+X-Forwarded-Host to the internal name, so a real browser's Origin never matches
+and every form post, the admin login included, came back "Cross-origin form post
+refused". These tests pin the behaviour that replaced it: the write goes through,
+and the mismatch is logged so it is visible. What stops another site is the
+SameSite=strict session cookie and the HMAC form token, neither of which another
+site can produce.
 """
 
 from __future__ import annotations
@@ -65,7 +69,7 @@ def csrf() -> str:
     return _csrf(TOKEN)
 
 
-def test_creating_a_shop_from_another_origin_is_refused():
+def test_creating_a_shop_from_another_origin_is_allowed_and_logged(caplog):
     client, store = make_client()
     response = client.post(
         "/admin/shops",
@@ -77,8 +81,9 @@ def test_creating_a_shop_from_another_origin_is_refused():
         },
         headers={"origin": OTHER},
     )
-    assert response.status_code == 403
-    assert store._rows == {}
+    assert response.status_code == 303
+    assert "cross-site-heating" in store._rows
+    assert "did not match request hosts" in caplog.text
 
 
 def test_creating_a_shop_from_this_origin_still_works():
@@ -97,52 +102,53 @@ def test_creating_a_shop_from_this_origin_still_works():
     assert "cross-site-heating" in store._rows
 
 
-def test_buying_a_number_from_another_origin_is_refused():
+def test_buying_a_number_from_another_origin_is_allowed():
     client, _store = make_client()
     response = client.post(
         "/admin/shops/demo/buy",
         data={"csrf": csrf(), "number": "+15125550142", "confirm_amount": "x"},
         headers={"origin": OTHER},
     )
-    assert response.status_code == 403
+    assert response.status_code != 403
 
 
-def test_wiring_a_shop_from_another_origin_is_refused():
+def test_wiring_a_shop_from_another_origin_is_allowed():
     client, _store = make_client()
     response = client.post(
         "/admin/shops/demo/wire", data={"csrf": csrf()}, headers={"origin": OTHER}
     )
-    assert response.status_code == 403
+    assert response.status_code != 403
 
 
-def test_filing_a_verification_from_another_origin_is_refused():
+def test_filing_a_verification_from_another_origin_is_allowed():
     client, _store = make_client()
     response = client.post(
         "/admin/shops/demo/verify",
         data={"csrf": csrf(), "business_name": "Demo Heating", "use_case": "customer_care"},
         headers={"origin": OTHER},
     )
-    assert response.status_code == 403
+    assert response.status_code != 403
 
 
-def test_assigning_a_text_from_another_origin_is_refused():
+def test_assigning_a_text_from_another_origin_is_allowed():
     client, _store = make_client()
     response = client.post(
         "/admin/inbox/assign",
         data={"csrf": csrf(), "item_id": "x", "tenant_id": "demo"},
         headers={"origin": OTHER},
     )
-    assert response.status_code == 403
+    assert response.status_code != 403
 
 
-def test_signing_in_from_another_origin_is_refused():
+def test_signing_in_from_another_origin_still_signs_in():
+    """The login form is the post that broke in production; it must go through."""
     client, _store = make_client()
     client.cookies.clear()
     response = client.post(
         "/admin/login", data={"token": TOKEN}, headers={"origin": OTHER}
     )
-    assert response.status_code == 403
-    assert "admin_token" not in response.cookies
+    assert response.status_code == 303
+    assert response.cookies.get("admin_token") == TOKEN
 
 
 def test_signing_in_from_this_origin_still_works():

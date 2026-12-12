@@ -140,21 +140,27 @@ def _same_origin(request: Request) -> bool:
 
 
 def refuse_other_origins(request: Request) -> None:
-    """Refuse a form post that came from another site.
+    """Record a form post whose Origin does not match the request's hosts.
 
-    `same_origin` returns a boolean, and most write routes used to call it and
-    drop the result, which enforced nothing. This is the version that acts on
-    it. The refusal logs what it compared, because the ingress rewrites Host and
-    X-Forwarded-Host on some platforms and a legitimate post would then be
-    refused with no other trace.
+    This used to refuse the post. On Azure Container Apps the ingress rewrites
+    both Host and X-Forwarded-Host to the internal name, so the browser's Origin
+    never matches and every real form post was refused: the admin login itself
+    returned "Cross-origin form post refused" on the first deploy of this guard.
+    The comparison cannot be relied on to tell a real post from a forged one on
+    this platform, so it records what it saw and lets the write through.
+
+    What actually protects these writes is unchanged: the session cookie is
+    SameSite=strict, so another site's form carries no cookie at all, and the
+    form token is an HMAC of that session cookie, so another site cannot forge
+    one. Re-enabling a refusal needs the app to know its own public hostname
+    rather than reading it from a header the ingress rewrites.
     """
     if not same_origin(request):
         logger.warning(
-            "admin write refused: origin %s did not match request hosts %s",
+            "admin write: origin %s did not match request hosts %s",
             request.headers.get("origin", ""),
             sorted(request_hosts(request)),
         )
-        raise HTTPException(status_code=403, detail="Cross-origin form post refused")
 
 
 def _session(request: Request) -> tuple[str, str]:
