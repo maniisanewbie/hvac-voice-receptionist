@@ -115,6 +115,37 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 type(exc).__name__,
             )
     app.state.setup_store = setup_store
+    # The panel's own password: a scrypt hash in the database, so it survives a
+    # revision and can be changed from the panel without a redeploy. The deploy
+    # token stays the initial password and the fallback until one is stored.
+    from app.admin.panel_password import (
+        InMemoryPanelStore,
+        PanelPassword,
+        PostgresPanelStore,
+    )
+
+    panel_store: object = InMemoryPanelStore()
+    if settings.call_state_database_url is not None:
+        panel_candidate = PostgresPanelStore(
+            settings.call_state_database_url.get_secret_value()
+        )
+        try:
+            async with asyncio.timeout(settings.call_state_timeout_seconds):
+                await panel_candidate.initialize()
+            panel_store = panel_candidate
+        except Exception as exc:
+            logger.error(
+                "Panel settings unavailable (%s); a password change will not survive a restart",
+                type(exc).__name__,
+            )
+    def _deploy_token() -> str | None:
+        live = getattr(app.state, "settings", None) or settings
+        token = live.owner_dashboard_token
+        return token.get_secret_value() if token is not None else None
+
+    panel = PanelPassword(panel_store, deploy_token=_deploy_token)
+    await panel.initialize()
+    app.state.panel_password = panel
     app.state.sms_inbox = None
     app.state.unified_sms_store = None
     app.state.unified_sms_agent = None

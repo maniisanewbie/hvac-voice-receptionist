@@ -29,7 +29,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from app.admin.ui import admin_shell
 from app.admin.ui import banner as ui_banner
 from app.api.origin import request_hosts, same_origin
-from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated
+from app.api.routes.admin import COOKIE_NAME, _expected_token, _is_authenticated, session_token
 from app.requests_feed import feed
 from app.sms_chat.agent import ESCALATION_RE
 from app.sms_chat.memory_admin import (
@@ -171,12 +171,8 @@ def _session(request: Request) -> tuple[str, str]:
     if not _is_authenticated(request, expected):
         logger.warning("memory admin refused: no valid session cookie")
         raise HTTPException(status_code=403)
-    token = request.cookies.get(COOKIE_NAME) or ""
+    token = session_token(request)
     if not token:
-        authorization = request.headers.get("authorization", "")
-        if authorization.lower().startswith("bearer "):
-            token = authorization[7:].strip()
-    if not hmac.compare_digest(token, expected):
         logger.warning("memory admin refused: token mismatch")
         raise HTTPException(status_code=403)
     return token, _csrf(token)

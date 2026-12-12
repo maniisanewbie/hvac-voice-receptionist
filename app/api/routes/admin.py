@@ -29,6 +29,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import ValidationError
 
+from app.admin.panel_password import SESSION_TTL_SECONDS
 from app.admin.screens import (
     build_queue,
     render_calls,
@@ -64,13 +65,45 @@ def _expected_token(request: Request) -> str | None:
     return expected.get_secret_value() if expected is not None else None
 
 
-def _is_authenticated(request: Request, expected: str) -> bool:
+def _panel(request: Request):
+    return getattr(request.app.state, "panel_password", None)
+
+
+def session_token(request: Request) -> str:
+    """The credential that authenticated this request, or "" when none did.
+
+    Two things authenticate: a signed session cookie issued at sign-in, and,
+    only while no password has been stored in the database, the deployment's
+    own token. Once the owner sets a password from the panel, the deploy token
+    stops being a way in, so a rotated password really does end the old one.
+    """
     provided = request.cookies.get(COOKIE_NAME)
     if provided is None:
         authorization = request.headers.get("authorization", "")
         if authorization.lower().startswith("bearer "):
             provided = authorization[7:].strip() or None
-    return provided is not None and hmac.compare_digest(provided, expected)
+    if not provided:
+        return ""
+    panel = _panel(request)
+    if panel is not None:
+        if panel.accepts(provided):
+            return provided
+        expected = _expected_token(request)
+        if (
+            expected is not None
+            and panel.uses_deploy_token()
+            and hmac.compare_digest(provided, expected)
+        ):
+            return provided
+        return ""
+    expected = _expected_token(request)
+    if expected is not None and hmac.compare_digest(provided, expected):
+        return provided
+    return ""
+
+
+def _is_authenticated(request: Request, expected: str) -> bool:
+    return session_token(request) != ""
 
 
 async def _load_calls(settings: Settings) -> tuple[list[CallReport], str]:
@@ -612,6 +645,7 @@ body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 24rem;
   padding: 2rem 1rem; line-height: 1.45; }
 input, button { font: inherit; padding: 0.5rem; width: 100%; box-sizing: border-box; }
 button { margin-top: 0.75rem; }
+.note { color: #555; font-size: 0.9rem; }
 </style>
 </head>
 <body>
@@ -621,6 +655,8 @@ LOGIN_NOTICE
 <label>Password <input type="password" name="token" autocomplete="off" required></label>
 <button type="submit">Sign in</button>
 </form>
+<p class="note">There is no reset link and no email recovery. If you are
+locked out, whoever runs the deployment sets the password there.</p>
 </body>
 </html>""".replace("LOGIN_NOTICE", note)
 
@@ -655,19 +691,155 @@ async def admin_login(request: Request) -> HTMLResponse | RedirectResponse:
         value for key, value in parse_qsl(body.decode("utf-8", errors="replace")) if key == "token"
     ]
     provided = tokens[0] if len(tokens) == 1 else ""
-    if not hmac.compare_digest(provided.encode(), expected.encode()):
+    panel = _panel(request)
+    if panel is not None:
+        accepted = panel.verify(provided)
+    else:
+        accepted = bool(provided) and hmac.compare_digest(provided.encode(), expected.encode())
+    if not accepted:
+        logger.warning("admin sign-in refused: password did not match")
         return HTMLResponse(
             _login_page("That password did not match. Try again."),
             status_code=403,
             headers={"Cache-Control": "no-store"},
         )
+    issued = panel.issue() if panel is not None else provided
     response = RedirectResponse(url="/admin", status_code=303)
-    response.set_cookie(COOKIE_NAME, provided, httponly=True, secure=True, samesite="strict")
+    response.set_cookie(
+        COOKIE_NAME,
+        issued,
+        httponly=True,
+        secure=True,
+        samesite="strict",
+        max_age=SESSION_TTL_SECONDS,
+    )
+    return response
+
+
+_PASSWORD_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Panel password</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 26rem;
+  padding: 1.5rem 1rem 3rem; line-height: 1.45; }
+label { display: block; margin-top: 0.9rem; }
+input, button { font: inherit; padding: 0.5rem; width: 100%; box-sizing: border-box; }
+button { margin-top: 1rem; }
+.note { color: #555; font-size: 0.9rem; }
+.bad { color: #a11; }
+.ok { color: #1a6; }
+</style>
+</head>
+<body>
+<p><a href="/admin">Back to Shops</a></p>
+<h1>Panel password</h1>
+MESSAGE
+<p>Signing in with this password keeps you in for 30 days. Sign out from the
+button at the top of any page.</p>
+<form method="post" action="/admin/password">
+<input type="hidden" name="csrf" value="CSRF">
+<label>Current password
+<input type="password" name="current" autocomplete="current-password" required></label>
+<label>New password
+<input type="password" name="new" autocomplete="new-password" required></label>
+<label>Repeat the new password
+<input type="password" name="confirm" autocomplete="new-password" required></label>
+<button type="submit">Change the password</button>
+</form>
+<p class="note">A password is 12 to 256 characters. There is no reset link and
+no email recovery: if you are locked out, whoever runs the deployment sets the
+password there, and the deployment's own token works again until you change it
+here.</p>
+<p class="note">Changing the password signs out every other browser. This one
+stays signed in.</p>
+</body>
+</html>"""
+
+
+def _password_page(csrf: str, *, message: str = "", kind: str = "ok") -> str:
+    note = f'<p class="{kind}">{escape(message)}</p>' if message else ""
+    return _PASSWORD_PAGE.replace("MESSAGE", note).replace("CSRF", escape(csrf))
+
+
+@router.get("/admin/password", include_in_schema=False)
+@router.get("/admin/account", include_in_schema=False)
+async def admin_password_form(request: Request) -> HTMLResponse:
+    from app.api.routes.admin_context import _csrf
+
+    token = session_token(request)
+    if not token:
+        return RedirectResponse(url="/admin/login", status_code=303)
+    saved = request.query_params.get("saved") == "1"
+    return HTMLResponse(
+        _password_page(
+            _csrf(token), message="The new password is saved." if saved else ""
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/admin/password", include_in_schema=False, response_model=None)
+async def admin_password_change(request: Request) -> HTMLResponse | RedirectResponse:
+    from app.api.routes.admin_context import (
+        WRITE_LIMIT,
+        _client,
+        _csrf,
+        _csrf_ok,
+        _form,
+        _rate_ok,
+        refuse_other_origins,
+    )
+
+    token = session_token(request)
+    if not token:
+        return RedirectResponse(url="/admin/login", status_code=303)
+    if not _rate_ok(f"write:{_client(request)}", WRITE_LIMIT):
+        raise HTTPException(status_code=429, detail="Too many changes; wait a minute")
+    form = await _form(request)
+    if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
+        raise HTTPException(status_code=403, detail="Stale or missing form token")
+    refuse_other_origins(request)
+    panel = _panel(request)
+    if panel is None:
+        raise HTTPException(status_code=404)
+    try:
+        await panel.change(
+            form.get("current", ""), form.get("new", ""), form.get("confirm", "")
+        )
+    except ValueError as exc:
+        return HTMLResponse(
+            _password_page(_csrf(token), message=str(exc), kind="bad"),
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
+    # The browser that changed the password stays signed in: a fresh cookie on
+    # the same signing key, so nothing else about this session changes.
+    response = RedirectResponse(url="/admin/password?saved=1", status_code=303)
+    response.set_cookie(
+        COOKIE_NAME,
+        panel.issue(),
+        httponly=True,
+        secure=True,
+        samesite="strict",
+        max_age=SESSION_TTL_SECONDS,
+    )
     return response
 
 
 @router.post("/admin/logout", include_in_schema=False)
-async def admin_logout() -> RedirectResponse:
+async def admin_logout(request: Request) -> RedirectResponse:
+    """Sign out for real: clear the cookie and end the sessions signed so far.
+
+    A signed cookie cannot be taken back one at a time without a session list,
+    so signing out bumps the stored epoch and every browser has to sign in
+    again. On a panel with one operator that is the honest trade.
+    """
+    panel = _panel(request)
+    if panel is not None and session_token(request):
+        await panel.end_sessions()
     response = RedirectResponse(url="/admin/login", status_code=303)
     response.delete_cookie(COOKIE_NAME)
     return response

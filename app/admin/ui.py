@@ -30,6 +30,9 @@ a:hover, a:focus { text-decoration:underline; }
 .topbar .brand { display:flex; flex-wrap:wrap; align-items:baseline; gap:.1rem .6rem;
   padding:.6rem 1rem .4rem; font-size:.95rem; font-weight:600; }
 .topbar .brand .shop { color:var(--dim); font-weight:400; font-size:.8rem; }
+.topbar .actions { margin-left:auto; display:flex; align-items:center; gap:.35rem; }
+.topbar .actions form { margin:0; }
+.topbar .actions button { background:none; font:inherit; cursor:pointer; }
 .tabs { display:flex; flex-wrap:wrap; gap:.25rem; padding:0 .6rem .5rem; }
 .tab { flex:0 0 auto; padding:.35rem .6rem; border-radius:999px;
   border:1px solid var(--line); color:var(--dim); font-size:.85rem; white-space:nowrap; }
@@ -138,22 +141,35 @@ def shell(
     subtitle: str = "",
     tabs: tuple[tuple[str, str, str], ...] = (),
     tenant_id: str | None = None,
+    actions: str = "",
 ) -> str:
     """A full page: the shared head, the top bar, the tab row, then the body."""
     sub = f'<span class="shop">{escape(subtitle)}</span>' if subtitle else ""
     nav = _tabs(tabs, active, tenant_id) if tabs else ""
+    tools = f'<span class="actions">{actions}</span>' if actions else ""
     return (
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"<title>{escape(title)}</title>\n<style>{CSS}</style>\n</head>\n<body>\n"
-        f'<div class="topbar"><div class="brand">{escape(brand)}{sub}</div>{nav}</div>\n'
+        f'<div class="topbar"><div class="brand">{escape(brand)}{sub}{tools}</div>{nav}</div>\n'
         f'<main class="wrap">\n{body}\n</main>\n</body>\n</html>'
     )
 
 
+# The panel's own account controls. Not tabs: the one nav item stays the shop
+# list, and these two live at the far end of the top bar.
+ADMIN_ACTIONS = (
+    '<a class="tab" href="/admin/password">Password</a>'
+    '<form method="post" action="/admin/logout">'
+    '<button class="tab" type="submit">Sign out</button></form>'
+)
+
+
 def admin_shell(title: str, body: str, *, active: str = "", subtitle: str = "") -> str:
     """The admin chrome: the shop list, then every view of a shop below it."""
-    page = shell(title, body, active=active, subtitle=subtitle, tabs=ADMIN_TABS)
+    page = shell(
+        title, body, active=active, subtitle=subtitle, tabs=ADMIN_TABS, actions=ADMIN_ACTIONS
+    )
     if not ADMIN_UTILITY_TABS:
         return page
     utility = _tabs(ADMIN_UTILITY_TABS, active, None).replace(
