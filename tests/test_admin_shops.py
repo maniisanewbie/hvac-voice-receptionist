@@ -258,3 +258,40 @@ def test_the_shops_list_does_not_offer_a_form_it_cannot_save():
     page = client.get("/admin/shops")
     assert "Add a shop</a>" not in page.text
     assert "cannot be added here" in page.text
+
+
+def test_the_shop_row_opens_the_shop_not_the_memory_editor():
+    """The shop is the destination; the memory editor is one link inside it."""
+    client, _store, _app = make_client()
+    page = client.get("/admin/shops")
+    assert page.status_code == 200
+    assert 'href="/admin/shops/demo"' in page.text
+    assert 'href="/admin/context?tenant_id=demo"' not in page.text
+
+
+def test_the_shop_row_names_the_voice_number_and_the_texting_number_separately():
+    """A shop with a voice number must not read "no shop number".
+
+    The two numbers are different in this shop, so a row that prints only the
+    texting number fails here.
+    """
+    from app.api.routes.admin_shops import _shop_rows
+
+    base = shop()
+    tenant = base.model_copy(
+        update={
+            "phone_numbers": ["+15125550100"],
+            "owner_sms": base.owner_sms.model_copy(update={"number": "+15125550177"}),
+        }
+    )
+    rows = _shop_rows([tenant])
+    assert "+15125550100" in rows
+    assert "+15125550177" in rows
+    assert "no voice number" not in rows
+
+
+def test_a_shop_with_no_number_at_all_says_so():
+    from app.api.routes.admin_shops import _shop_rows
+
+    rows = _shop_rows([shop().model_copy(update={"phone_numbers": []})])
+    assert "no voice number" in rows

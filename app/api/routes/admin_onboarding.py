@@ -629,7 +629,9 @@ webhook</button></form>
 <button type="submit">File the verification</button></form>
 <p class="muted">Telnyx and the carrier decide the outcome. The page shows their
 status; it cannot speed it up.</p></div>
-{await _readonly_sections(request, tenant)}"""
+{await _readonly_sections(request, tenant)}
+<p class="muted">Editable shop memory, with its old-and-new log:
+<a href="/admin/context?tenant_id={_e(tenant.id)}">contact memory for this shop</a>.</p>"""
     return HTMLResponse(_page(body), headers=dict(SECURITY_HEADERS))
 
 

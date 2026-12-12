@@ -96,12 +96,16 @@ def _shop_rows(tenants: list[Tenant], *, sms_allowed: bool = True) -> str:
     rows = []
     for tenant in tenants:
         route = tenant.owner_sms
+        # The shop name opens the shop. The memory editor is one link inside that
+        # page, not the first thing a shop row does.
+        voice = ", ".join(tenant.phone_numbers) or "no voice number"
         rows.append(
             f"""<tr>
-<td data-label="Shop"><a href="/admin/context?tenant_id={_e(tenant.id)}">
+<td data-label="Shop"><a href="/admin/shops/{_e(tenant.id)}">
 {_e(tenant.business.name)}</a>
 <br><span class="muted"><code>{_e(tenant.id)}</code></span></td>
-<td data-label="Numbers" class="muted">{_e(route.number or "no shop number")}
+<td data-label="Numbers" class="muted">{_e(voice)}
+<br>texts from {_e(route.number or "no texting number")}
 <br>owner {_e(route.owner_number or "not set")}</td>
 <td data-label="Texts" class="muted">{_texts_cell(route, sms_allowed)}</td>
 </tr>"""

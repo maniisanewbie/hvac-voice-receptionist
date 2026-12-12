@@ -420,8 +420,12 @@ def _lights(
         ("Newest call record", e(age)),
     ]
     return (
-        "<table><tbody>"
-        + "".join(f'<tr><td data-label="{e(k)}">{v}</td></tr>' for k, v in rows)
+        "<table><thead><tr><th>Check</th><th>State</th></tr></thead><tbody>"
+        + "".join(
+            f'<tr><td data-label="Check">{e(k)}</td>'
+            f'<td data-label="State">{v}</td></tr>'
+            for k, v in rows
+        )
         + "</tbody></table>"
     )
 
@@ -485,10 +489,14 @@ def render_today(
         'Calls can reach the carrier without a report.</p>'
     )
     if period_calls is not None:
+        # A header row, not only data-label: at desktop width the labels were
+        # hidden and the morning screen showed two bare amounts.
         money_block = (
-            '<table><tbody>'
-            f'<tr><td data-label="Today, voice estimate">{voice(calls_today)}</td></tr>'
-            f'<tr><td data-label="Month to date, voice estimate">{voice(period_calls)}</td></tr>'
+            '<table><thead><tr><th>Amount</th><th>Item</th></tr></thead><tbody>'
+            f'<tr><td data-label="Today, voice estimate">{voice(calls_today)}</td>'
+            '<td class="item">Today, voice estimate</td></tr>'
+            f'<tr><td data-label="Month to date, voice estimate">{voice(period_calls)}</td>'
+            '<td class="item">Month to date, voice estimate</td></tr>'
             '</tbody></table>'
         )
         shop_block = (
@@ -574,7 +582,7 @@ def render_queue(
         blocks.append("<p class='muted'>Nothing else is waiting.</p>")
     for kind, (label, count) in queue_counts(items).items():
         rows = "".join(
-            f'<tr><td data-label="Shop">{e(item.shop)}</td>'
+            f'<tr><td data-label="Shop"><code>{e(item.shop)}</code></td>'
             f'<td data-label="Waiting">{e(item.age(now))}</td>'
             f'<td data-label="What happened">{e(item.line)}<br>'
             f'<a href="{item.href}">Open</a></td></tr>'
@@ -673,7 +681,8 @@ def render_health(
             )
         )
     body = (
-        "<h1>Health</h1><p class='muted'>Read-only, as of page load.</p><table><tbody>"
+        "<h1>Health</h1><p class='muted'>Read-only, as of page load.</p>"
+        "<table><thead><tr><th>Check</th><th>State</th></tr></thead><tbody>"
         + "".join(
             f'<tr><td data-label="Check">{e(name)}</td><td data-label="State">'
             f"<span class='pill {'on' if ok else 'off'}'>{e(state)}</span></td></tr>"

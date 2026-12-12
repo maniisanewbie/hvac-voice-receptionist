@@ -108,3 +108,50 @@ def test_the_tab_row_wraps_instead_of_scrolling_out_of_view() -> None:
     rule = CSS.split(".tabs {", 1)[1].split("}", 1)[0]
     assert "flex-wrap:wrap" in rule.replace(" ", "")
     assert "overflow-x" not in rule
+
+
+def test_no_admin_table_is_rendered_without_a_header_row() -> None:
+    """Every table says what its columns are, at every width.
+
+    Today's money and lights blocks once carried their labels only as
+    data-label, which the narrow layout shows and the wide one hides, so on a
+    desktop the morning screen rendered bare amounts and bare pills.
+    """
+    from datetime import UTC, datetime
+
+    from app.admin.screens import (
+        QueueItem,
+        render_consoles,
+        render_health,
+        render_queue,
+        render_today,
+    )
+
+    now = datetime(2026, 12, 10, 15, 0, tzinfo=UTC)
+    item = QueueItem("missing_details", "Call missing a name or address", "shop-a",
+                     now, "no name captured on a 74s call", "/admin/calls")
+    pages = {
+        "today": render_today(
+            tenants=[], calls=[], items=[item], db_state="up", webhook_missing=[],
+            deploy_marker="?", changes=[], now=now, period_calls=[],
+            period_source="saved reports",
+        ),
+        "queue": render_queue([item], now=now),
+        "health": render_health(
+            tenants=[], calls=[], call_source="jsonl", db_state="up",
+            webhook_missing=[], deploy_marker="?", now=now,
+        ),
+        "consoles": render_consoles(
+            [], admin_url="https://example.com/admin", webhook_url="https://example.com/wh"
+        ),
+    }
+    for name, page in pages.items():
+        assert page.count("<table") == page.count("<thead>"), name
+    for name in ("today", "queue", "health"):
+        assert pages[name].count("<table") >= 1, name
+
+
+def test_a_table_header_and_a_shop_id_cannot_break_mid_word() -> None:
+    """Column headers and ids stay whole: "Waiti ng" and "river- city" read as errors."""
+    assert "th { color:var(--dim); font-weight:500; white-space:nowrap; }" in CSS
+    assert "td code { white-space:nowrap; overflow-wrap:normal; }" in CSS
