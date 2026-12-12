@@ -381,3 +381,21 @@ def test_the_shipped_prod_shops_file_loads() -> None:
     # so no call to it is answered as the demo shop.
     claimed = {number for tenant in tenants for number in tenant.phone_numbers}
     assert "+18776900871" not in claimed
+
+
+def test_two_shops_cannot_share_one_number() -> None:
+    """Sharing a number is refused when the shops load, before any readiness check.
+
+    That is the deliberate choice for a genuinely shared number: routing would
+    have two answers for one dialled number, so the file is rejected outright
+    rather than warned about.
+    """
+    first = Tenant(
+        id="a", business=BusinessProfile(name="A"), phone_numbers=("+15555550001",)
+    )
+    second = Tenant(
+        id="b", business=BusinessProfile(name="B"), phone_numbers=("+15555550001",)
+    )
+    with pytest.raises(TenantConfigError) as excinfo:
+        InMemoryTenantRegistry([first, second])
+    assert "assigned to both" in str(excinfo.value)

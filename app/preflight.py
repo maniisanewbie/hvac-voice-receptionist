@@ -68,11 +68,27 @@ def check_phone_configuration(
     enabled = [tenant for tenant in tenants if tenant.enabled]
     if not enabled:
         blockers.append("No enabled tenant")
+    # A line is answerable when a call can be attributed to a shop. A shop with a
+    # number of its own or its own OpenAI project id can always be found, and a
+    # single enabled shop answers every call by being the only one. A per-shop
+    # webhook path does not count: every shop has one by construction, so it says
+    # nothing about reachability. With several shops and no number or project id
+    # between them, nothing can tell them apart, and that is a dead line rather
+    # than a line with an extra record on it.
+    if len(enabled) > 1 and not any(t.phone_numbers or t.openai_project_id for t in enabled):
+        blockers.append(
+            "No enabled shop can receive a call: none carries a number of its own "
+            "or an OpenAI project id, so a call cannot be attributed to one shop"
+        )
+    # Ambiguity for a call that names no shop is refused per call by the router,
+    # which logs which shop it could not choose between. It is not a reason to
+    # call a working line unconfigured, so it is a warning here.
     if len(enabled) > 1 and not any(t.openai_project_id for t in enabled):
         if not any(t.owns_shared_line for t in enabled):
-            blockers.append(
+            warnings.append(
                 "Several shops share one webhook and no shop carries an OpenAI "
-                "project id or owns the shared line: every call would be refused"
+                "project id or owns the shared line: a call that names no shop is "
+                "refused rather than answered as another shop"
             )
     for owner in (t for t in enabled if t.owns_shared_line):
         if len(enabled) > 1 and owner.openai_project_id is None:

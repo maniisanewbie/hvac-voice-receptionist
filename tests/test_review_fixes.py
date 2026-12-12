@@ -198,13 +198,28 @@ def test_a_python_older_than_the_code_needs_is_a_blocker(monkeypatch) -> None:
     assert any("3.12" in blocker for blocker in readiness.blockers)
 
 
-def test_preflight_blocks_a_deployment_where_no_shop_can_be_told_apart() -> None:
+def test_preflight_warns_when_no_shop_can_be_told_apart() -> None:
+    """Each shop has its own number, so a call is resolved by the number dialled.
+
+    The ambiguity that is left - a call that names no shop at all - is refused
+    per call by the router, so it is a warning rather than a dead line.
+    """
     from app import preflight
 
     shops = [make_tenant("a", phone_numbers=("+15555550001",))]
     shops.append(make_tenant("b", phone_numbers=("+15555550002",)))
+    settings = Settings(realtime_voice_api_key="test", openai_webhook_secret="test")
+    readiness = preflight.check_phone_configuration(settings, shops)
+    assert readiness.configured, readiness.blockers
+    assert any("refused rather than answered as another shop" in w for w in readiness.warnings)
+
+
+def test_preflight_blocks_a_deployment_where_no_shop_can_receive_a_call() -> None:
+    from app import preflight
+
+    shops = [make_tenant("a"), make_tenant("b")]
     readiness = preflight.check_phone_configuration(Settings(), shops)
-    assert any("every call would be refused" in blocker for blocker in readiness.blockers)
+    assert any("No enabled shop can receive a call" in b for b in readiness.blockers)
 
 
 def test_preflight_is_quiet_when_one_shop_owns_the_shared_line() -> None:
@@ -215,7 +230,7 @@ def test_preflight_is_quiet_when_one_shop_owns_the_shared_line() -> None:
         make_tenant("b", phone_numbers=("+15555550002",), openai_project_id="proj_bbbb2222"),
     ]
     readiness = preflight.check_phone_configuration(Settings(), shops)
-    assert not any("every call would be refused" in b for b in readiness.blockers)
+    assert not any("No enabled shop can receive a call" in b for b in readiness.blockers)
     assert not any("nothing identifies this shop" in w for w in readiness.warnings)
 
 
