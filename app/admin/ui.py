@@ -34,6 +34,10 @@ a:hover, a:focus { text-decoration:underline; }
 .tab { flex:0 0 auto; padding:.35rem .6rem; border-radius:999px;
   border:1px solid var(--line); color:var(--dim); font-size:.85rem; white-space:nowrap; }
 .tab.on { background:#1b2430; border-color:#3a4757; color:var(--ink); }
+/* The shop list is the only primary tab; everything below it is a view of a shop. */
+.tabs.secondary { padding-top:0; }
+.tabs.secondary .tab { border-color:transparent; font-size:.8rem; padding:.25rem .5rem; }
+.tabs.secondary .tab.on { border-color:#3a4757; }
 .wrap { max-width:46rem; margin:0 auto; padding:1rem 1rem 4rem; }
 h1 { font-size:1.3rem; margin:0 0 .3rem; }
 h2 { font-size:1.05rem; margin:1.7rem 0 .5rem; border-bottom:1px solid var(--line);
@@ -55,6 +59,7 @@ label { display:block; color:var(--dim); font-size:.8rem; margin:.7rem 0 .25rem;
 input, textarea, select, button { font:inherit; background:#0b0f14; color:var(--ink);
   border:1px solid #2c343f; border-radius:.4rem; padding:.5rem .55rem; }
 input[type=text], input[type=password], input[type=search], textarea, select { width:100%; }
+input, textarea, select { max-width:100%; min-width:0; }
 textarea { min-height:4.5rem; }
 button { background:#1b2430; cursor:pointer; }
 button.primary { background:#1d3a5f; border-color:#2f5f96; }
@@ -83,6 +88,7 @@ ul.list { list-style:none; padding:0; margin:0; }
   tr { border-bottom:1px solid var(--line); padding:.5rem 0; }
   tr:last-child { border-bottom:0; }
   th { display:none; }
+  thead { display:none; }
   td { border:0; padding:.15rem 0; }
   td[data-label]::before { content:attr(data-label) ": "; color:var(--dim); }
   td.item { display:none; }
@@ -95,17 +101,18 @@ ul.list { list-style:none; padding:0; margin:0; }
 
 # Five screens, in the order a day uses them. Everything the old eleven-area
 # nav offered is reached from one of these, or from a shop.
+# The panel is built around shops: the shop list is the front door and the only
+# primary tab. Everything else is a view of a shop, so it sits on the second row.
 ADMIN_TABS: tuple[tuple[str, str, str], ...] = (
-    ("today", "Today", "/admin"),
-    ("queue", "Queue", "/admin/queue"),
-    ("shops", "Shops", "/admin/shops"),
-    ("money", "Money", "/admin/money"),
-    ("health", "Health", "/admin/health"),
+    ("shops", "Shops", "/admin"),
 )
 
-# Two utilities sit below the line: the external consoles with the ids to copy,
-# and the audit trail.
+# Every screen below the line still exists, but none of them is the landing page.
 ADMIN_UTILITY_TABS: tuple[tuple[str, str, str], ...] = (
+    ("today", "Today", "/admin/today"),
+    ("queue", "Queue", "/admin/queue"),
+    ("money", "Money", "/admin/money"),
+    ("health", "Health", "/admin/health"),
     ("consoles", "Consoles", "/admin/consoles"),
     ("log", "Change log", "/admin/changelog"),
 )
@@ -151,9 +158,11 @@ def shell(
 
 
 def admin_shell(title: str, body: str, *, active: str = "", subtitle: str = "") -> str:
-    """The admin chrome: the five screens, then the two utilities below them."""
+    """The admin chrome: the shop list, then every view of a shop below it."""
     page = shell(title, body, active=active, subtitle=subtitle, tabs=ADMIN_TABS)
-    utility = _tabs(ADMIN_UTILITY_TABS, active, None)
+    utility = _tabs(ADMIN_UTILITY_TABS, active, None).replace(
+        'class="tabs"', 'class="tabs secondary"', 1
+    )
     return page.replace("</nav>", "</nav>" + utility, 1)
 
 

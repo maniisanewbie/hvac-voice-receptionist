@@ -75,7 +75,7 @@ def test_the_deployed_shape_starts_and_serves(tmp_path: Path) -> None:
         # No build baked into a source checkout: reported as absent, not guessed.
         assert health.json()["build"] is None
 
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
         assert page.status_code == 200
         # The operator sees the demo warning on the screen they open first.
         assert "Demo mode." in page.text

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -83,35 +84,43 @@ def _page(body: str, *, title: str = "Shops") -> str:
     return admin_shell(title, body, active="shops")
 
 
-def _texts_cell(route: Any, allowed: bool) -> str:
-    """What texting looks like for this shop, switch included."""
-    if not route.enabled:
-        return "texts off for this shop"
-    if not allowed:
-        return "texts off: the platform switch is off"
-    return "texts on"
+def _trial_cell(tenant: Tenant, now: datetime) -> str:
+    """The trial in one phrase, so the list answers "is this shop live"."""
+    trial = tenant.trial
+    if trial is None:
+        return "no trial set"
+    if now >= trial.ends_at:
+        return f"ended {trial.ends_at:%d %b %Y}"
+    return f"{trial.max_minutes:g} min to {trial.ends_at:%d %b %Y}"
 
 
-def _shop_rows(tenants: list[Tenant], *, sms_allowed: bool = True) -> str:
+def _shop_rows(tenants: list[Tenant], *, now: datetime) -> str:
+    """One row per shop: the front door is the shop list, so this is the panel.
+
+    The setup checklist is deliberately absent: it is a manual tick list, not a
+    live state, and a row of "not done" against a working shop reads as broken.
+    """
     rows = []
     for tenant in tenants:
-        route = tenant.owner_sms
-        # The shop name opens the shop. The memory editor is one link inside that
-        # page, not the first thing a shop row does.
-        voice = ", ".join(tenant.phone_numbers) or "no voice number"
+        number = ", ".join(tenant.phone_numbers) or "no number"
+        enabled = (
+            '<span class="pill on">enabled</span>'
+            if tenant.enabled
+            else '<span class="pill off">disabled</span>'
+        )
         rows.append(
             f"""<tr>
 <td data-label="Shop"><a href="/admin/shops/{_e(tenant.id)}">
 {_e(tenant.business.name)}</a>
 <br><span class="muted"><code>{_e(tenant.id)}</code></span></td>
-<td data-label="Numbers" class="muted">{_e(voice)}
-<br>texts from {_e(route.number or "no texting number")}
-<br>owner {_e(route.owner_number or "not set")}</td>
-<td data-label="Texts" class="muted">{_texts_cell(route, sms_allowed)}</td>
+<td data-label="Number" class="muted">{_e(number)}</td>
+<td data-label="Enabled">{enabled}</td>
+<td data-label="Trial" class="muted">{_e(_trial_cell(tenant, now))}</td>
+<td><a href="/admin/shops/{_e(tenant.id)}/edit">Edit this shop</a></td>
 </tr>"""
         )
     if not rows:
-        rows.append('<tr><td colspan="3" class="muted">No shops yet.</td></tr>')
+        rows.append('<tr><td colspan="5" class="muted">No shops yet.</td></tr>')
     return "".join(rows)
 
 
@@ -184,11 +193,8 @@ def _build(values: dict[str, str]) -> Tenant:
 async def admin_shops_page(request: Request) -> HTMLResponse:
     _session(request)
     tenants = await request.app.state.tenants.list_tenants()
-    from app.core.sms_switch import sms_sending_allowed
-
-    allowed = sms_sending_allowed(request.app.state.settings)
     add_shop = (
-        '<p><a href="/admin/shops/new">Add a shop</a></p>'
+        '<p><a class="tab on" href="/admin/shops/new">+ Add a shop</a></p>'
         if getattr(request.app.state, "tenant_store", None) is not None
         else '<p class="muted">Shops are configured from the server file on this '
         "deployment, so they cannot be added here.</p>"
@@ -201,13 +207,14 @@ async def admin_shops_page(request: Request) -> HTMLResponse:
         else ""
     )
     body = f"""<h1>Shops</h1>
-<p class="muted"><a href="/admin/context">Memory admin</a> {inbox_link}</p>
+<p class="muted">Everything in this panel belongs to a shop. Open one to see its
+calls, its queue and its money. <a href="/admin/context">Memory admin</a> {inbox_link}</p>
+{add_shop}
 <div class="card"><table>
-<tr><th>Shop</th><th>Numbers</th><th>Texts</th></tr>
-{_shop_rows(tenants, sms_allowed=allowed)}</table>
+<thead><tr><th>Shop</th><th>Number</th><th>Enabled</th><th>Trial</th><th>Edit</th></tr></thead>
+<tbody>{_shop_rows(tenants, now=datetime.now(UTC))}</tbody></table>
 <p class="muted">Adding a shop gives it its own number, owner number, context, clients and
-jobs. It still needs its own carrier verification before it can text anyone.</p>
-{add_shop}</div>"""
+jobs. It still needs its own carrier verification before it can text anyone.</p></div>"""
     return HTMLResponse(_page(body), headers=dict(SECURITY_HEADERS))
 
 
@@ -362,7 +369,7 @@ def _locked_rows(tenant: Tenant) -> str:
         "Owns the shared line": "yes" if tenant.owns_shared_line else "no",
         "Enabled": "yes" if tenant.enabled else "no",
         "Trial": (
-            f"{tenant.trial.max_minutes} minutes, ends {tenant.trial.ends_at:%d %b %Y %H:%M} UTC"
+            f"{tenant.trial.max_minutes:g} minutes, ends {tenant.trial.ends_at:%d %b %Y %H:%M} UTC"
             if tenant.trial is not None
             else "none"
         ),

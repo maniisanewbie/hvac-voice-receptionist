@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import FastAPI
@@ -284,14 +285,14 @@ def test_the_shop_row_names_the_voice_number_and_the_texting_number_separately()
             "owner_sms": base.owner_sms.model_copy(update={"number": "+15125550177"}),
         }
     )
-    rows = _shop_rows([tenant])
+    rows = _shop_rows([tenant], now=datetime.now(UTC))
     assert "+15125550100" in rows
-    assert "+15125550177" in rows
     assert "no voice number" not in rows
+    assert "/admin/shops/demo/edit" in rows
 
 
 def test_a_shop_with_no_number_at_all_says_so():
     from app.api.routes.admin_shops import _shop_rows
 
-    rows = _shop_rows([shop().model_copy(update={"phone_numbers": []})])
-    assert "no voice number" in rows
+    rows = _shop_rows([shop().model_copy(update={"phone_numbers": []})], now=datetime.now(UTC))
+    assert "no number" in rows

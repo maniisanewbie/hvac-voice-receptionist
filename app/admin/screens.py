@@ -565,14 +565,20 @@ sign-ins are not logged here.</p>
 
 def render_queue(
     items: list[QueueItem], *, now: datetime, inbox_error: str = "", inbox_off: bool = False,
-    source: str = "",
+    source: str = "", scope_line: str = "",
 ) -> str:
-    """Everything waiting for a person, oldest first, grouped by kind."""
+    """Everything waiting for a person, oldest first, grouped by kind.
+
+    `scope_line` names the shop the page is scoped to, so a per-shop queue can
+    never be mistaken for the whole estate.
+    """
     source_note = f'<p class="muted">Report source: {e(source)}.</p>' if source else ""
     if not items and not inbox_error and not inbox_off:
         return admin_shell(
             "Queue",
-            "<h1>Queue</h1><p class='muted'>Nothing is waiting. Rows appear here on their own"
+            "<h1>Queue</h1>"
+            + scope_line
+            + "<p class='muted'>Nothing is waiting. Rows appear here on their own"
             " from recent saved reports, unassigned texts and unfinished requests."
             " This is not a carrier traffic check.</p>" + source_note,
             active="queue",
@@ -603,7 +609,8 @@ def render_queue(
             "deployment, so texts with no shop are not listed here.</p>",
         )
     body = (
-        "<h1>Queue</h1><p class='muted'>Call flags use saved reports, not carrier traffic."
+        "<h1>Queue</h1>" + scope_line + "<p class='muted'>Call flags use saved reports, "
+        "not carrier traffic."
         " Shop freshness uses the retained set only if there are at most 12 shops and at most "
         "50 reports for that shop. Otherwise it uses the recent list. Rows are derived from "
         "available records and"
@@ -728,8 +735,13 @@ def render_consoles(tenants: list[Any], *, admin_url: str, webhook_url: str) -> 
     return admin_shell("Consoles", body, active="consoles")
 
 
-def render_calls(calls: list[Any], *, source: str, now: datetime, focus: str = "") -> str:
-    """The global call log: the record read most, so it keeps its own page."""
+def render_calls(
+    calls: list[Any], *, source: str, now: datetime, focus: str = "", scope_line: str = ""
+) -> str:
+    """The call log: the record read most, so it keeps its own page.
+
+    `scope_line` names the shop when the page is scoped to one.
+    """
     rows = []
     for call in sorted(calls, key=lambda c: _call_when(c) or now, reverse=True)[:200]:
         when = _call_when(call)
@@ -759,7 +771,7 @@ def render_calls(calls: list[Any], *, source: str, now: datetime, focus: str = "
             f'<td data-label="Ended">{e(getattr(call, "end_reason", "") or "")}</td></tr>'
         )
     body = (
-        "<h1>Calls</h1><p class='muted'>Newest saved reports first. "
+        "<h1>Calls</h1>" + scope_line + "<p class='muted'>Newest saved reports first. "
         f"Report source: {e(source)}.</p>"
         + (
             "<table><thead><tr><th>When</th><th>Shop</th><th>Caller</th><th>Address</th>"

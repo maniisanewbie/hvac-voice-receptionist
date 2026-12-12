@@ -6,6 +6,7 @@ import pytest
 
 from app.admin.ui import (
     ADMIN_TABS,
+    ADMIN_UTILITY_TABS,
     CSS,
     admin_shell,
     banner,
@@ -23,7 +24,9 @@ def test_shell_carries_the_shared_styles_and_every_tab() -> None:
     assert 'name="viewport"' in page
     for _key, label, href in ADMIN_TABS:
         assert f'href="{href}"' in page, label
-    assert 'class="tab on" href="/admin/shops"' in page
+    for _key, label, href in ADMIN_UTILITY_TABS:
+        assert f'href="{href}"' in page, label
+    assert 'class="tab on" href="/admin"' in page
 
 
 def test_shell_marks_the_active_tab_once() -> None:

@@ -603,6 +603,9 @@ async def _shop_page(
 <p class="muted">Shop <code>{_e(tenant.id)}</code>. Everything below is a real carrier
 call; purchases require confirming both prices. <a href="/admin/shops/{_e(tenant.id)}/edit">Edit
 this shop</a>: its name, numbers, owner alerts and prompt.</p>
+<p class="muted"><a href="/admin/shops/{_e(tenant.id)}/calls">This shop's calls</a> &middot;
+<a href="/admin/shops/{_e(tenant.id)}/queue">its queue</a> &middot;
+<a href="/admin/shops/{_e(tenant.id)}/money">its money</a></p>
 {_banner(result, success)}
 {message_banner}
 {_note_line(note)}

@@ -432,8 +432,20 @@ def _authorised(request: Request) -> None:
 
 
 @router.get("/admin", include_in_schema=False)
+async def admin_home(request: Request) -> HTMLResponse:
+    """The front door is the shop list: everything else is a view of one shop."""
+    from app.api.routes.admin_shops import admin_shops_page
+
+    return await admin_shops_page(request)
+
+
+@router.get("/admin/today", include_in_schema=False)
 async def admin_today(request: Request) -> HTMLResponse:
-    """The morning screen: is anything broken, and what needs a person."""
+    """Every shop at once: is anything broken, and what needs a person.
+
+    Kept for the cross-shop view, but it is not the landing page: the panel is
+    built around shops.
+    """
     _authorised(request)
     settings: Settings = request.app.state.settings
     panel = await _gather(request, settings, queue_evidence=True)
@@ -522,6 +534,69 @@ async def admin_calls(request: Request) -> HTMLResponse:
         ),
         headers={"Cache-Control": "no-store"},
     )
+
+
+def _scope_line(tenant: Tenant) -> str:
+    """Say which shop the page belongs to, on every page scoped to one."""
+    return (
+        f'<p class="muted">Shop <strong>{escape(tenant.business.name)}</strong> '
+        f'<code>{escape(tenant.id)}</code>. '
+        "<a href=\"/admin\">All shops</a></p>"
+    )
+
+
+async def _one_shop(request: Request, tenant_id: str) -> Tenant:
+    tenants = await request.app.state.tenants.list_tenants()
+    tenant = next((item for item in tenants if item.id == tenant_id), None)
+    if tenant is None:
+        raise HTTPException(status_code=404)
+    return tenant
+
+
+@router.get("/admin/shops/{tenant_id}/queue", include_in_schema=False)
+async def shop_queue(request: Request, tenant_id: str) -> HTMLResponse:
+    _authorised(request)
+    tenant = await _one_shop(request, tenant_id)
+    panel = await _gather(request, request.app.state.settings, queue_evidence=True)
+    items = [item for item in panel.items if item.shop == tenant.id]
+    return HTMLResponse(
+        render_queue(
+            items,
+            now=panel.now,
+            inbox_error=panel.inbox_error,
+            inbox_off=panel.inbox_off,
+            source=panel.call_source,
+            scope_line=_scope_line(tenant),
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/admin/shops/{tenant_id}/calls", include_in_schema=False)
+async def shop_calls(request: Request, tenant_id: str) -> HTMLResponse:
+    _authorised(request)
+    tenant = await _one_shop(request, tenant_id)
+    panel = await _gather(request, request.app.state.settings)
+    calls = [call for call in panel.calls if getattr(call, "tenant_id", "") == tenant.id]
+    return HTMLResponse(
+        render_calls(
+            calls,
+            source=panel.call_source,
+            now=panel.now,
+            focus=request.query_params.get("call", ""),
+            scope_line=_scope_line(tenant),
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/admin/shops/{tenant_id}/money", include_in_schema=False)
+async def shop_money(request: Request, tenant_id: str) -> HTMLResponse:
+    _authorised(request)
+    await _one_shop(request, tenant_id)
+    from app.api.routes.admin_money import money_page
+
+    return await money_page(request, tenant_id)
 
 
 def _login_page(message: str = "") -> str:

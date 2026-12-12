@@ -121,12 +121,21 @@ async def money_page(request: Request, tenant_id: str = "") -> HTMLResponse:
         else ""
     )
     problem_banner = banner(f"Month-to-date report totals unavailable: {source}.", kind="err")
+    # A shop with nothing to bill says so in words. A table of zeroes reads as a
+    # broken page; a sentence reads as an answer.
+    nothing_note = (
+        '<p class="muted">No saved call reports for this shop this month, so there is '
+        "nothing to bill yet.</p>"
+        if scoped is not None and not scoped
+        else ""
+    )
     body = f"""<h1>Money</h1>
 <p class="muted">{_e(chosen.business.name)}. Month to date, UTC, based on saved reports.
 Calls missing from that source are not included. No combined spend total is available.
 The exact charges are on the Telnyx and OpenAI dashboards.</p>
 {switcher}
 {problem_banner if scoped is None else f'<p class="muted">Source: {_e(source)}.</p>'}
+{nothing_note}
 {_table(rows)}
 <p class="muted">Checked {_e(now.strftime("%d %b, %Y %I:%M %p UTC"))}.</p>"""
     return HTMLResponse(

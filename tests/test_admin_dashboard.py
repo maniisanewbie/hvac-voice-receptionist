@@ -90,15 +90,15 @@ def _pending_request(tenant_id: str = "demo") -> PendingAppointmentRequest:
 
 def test_admin_disabled_returns_404(tmp_path: Path) -> None:
     with _client(_settings(tmp_path, token=None)) as client:
-        assert client.get("/admin").status_code == 404
+        assert client.get("/admin/today").status_code == 404
         assert client.get("/admin/login").status_code == 404
 
 
 def test_admin_requires_cookie_or_bearer(tmp_path: Path) -> None:
     with _client(_settings(tmp_path)) as client:
-        assert client.get("/admin").status_code == 403
+        assert client.get("/admin/today").status_code == 403
         assert (
-            client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"}).status_code
+            client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"}).status_code
             == 200
         )
 
@@ -138,17 +138,17 @@ def test_admin_login_throttle_explains_the_wait(tmp_path, monkeypatch):
     assert "Wait five minutes" in response.text
 
 
-def test_today_is_the_landing_page_and_names_the_shops(tmp_path: Path) -> None:
+def test_today_names_the_shops_and_is_reachable_from_the_nav(tmp_path: Path) -> None:
     with _client(_settings(tmp_path)) as client:
-        response = client.get("/admin", headers=AUTH_COOKIE)
+        response = client.get("/admin/today", headers=AUTH_COOKIE)
         assert response.status_code == 200
         assert "<h1>Today</h1>" in response.text
         assert "2 shops" in response.text
         assert "call report totals unavailable" in response.text
         assert "without a report" in response.text
         assert "Reached a person" not in response.text
-        # The five-screen nav, and none of the retired eleven-area nav.
-        for href in ("/admin/queue", "/admin/shops", "/admin/money", "/admin/health"):
+        # The nav, and none of the retired eleven-area nav.
+        for href in ("/admin/queue", "/admin", "/admin/money", "/admin/health"):
             assert f'href="{href}"' in response.text
         for gone in ("/admin/verifications", "/admin/numbers", "/admin/clients"):
             assert f'href="{gone}"' not in response.text
@@ -197,7 +197,7 @@ def test_queue_carries_a_call_missing_an_address_from_today(tmp_path: Path) -> N
     with _client(settings) as client:
         response = client.get("/admin/queue", headers=AUTH_COOKIE)
         assert "Call missing a name or address" in response.text
-        today = client.get("/admin", headers=AUTH_COOKIE)
+        today = client.get("/admin/today", headers=AUTH_COOKIE)
         assert "needs you" in today.text
 
 
@@ -265,7 +265,7 @@ def test_the_queue_says_when_the_inbox_could_not_be_read(tmp_path: Path) -> None
         try:
             response = client.get("/admin/queue", headers=AUTH_COOKIE)
             assert "Could not read the inbox" in response.text
-            today = client.get("/admin", headers=AUTH_COOKIE)
+            today = client.get("/admin/today", headers=AUTH_COOKIE)
             assert "Could not read the inbox" in today.text
         finally:
             app.state.sms_inbox = None
@@ -314,7 +314,7 @@ def test_money_and_today_include_shop_outside_global_recent_sample(tmp_path, mon
         from pydantic import SecretStr
 
         app.state.settings.call_state_database_url = SecretStr("unused-local-stub")
-        today = client.get("/admin", headers=AUTH_COOKIE)
+        today = client.get("/admin/today", headers=AUTH_COOKIE)
         money = client.get("/admin/money?tenant_id=client", headers=AUTH_COOKIE)
     assert today.status_code == money.status_code == 200
     assert "52 call reports since midnight UTC" in today.text
@@ -335,7 +335,7 @@ def test_today_suppresses_period_totals_over_safe_limit(tmp_path, monkeypatch):
     _write_calls(settings.call_log_path, template, template.model_copy(update={"call_id": "other"}))
     monkeypatch.setattr(admin, "_PERIOD_LIMIT", 1)
     with _client(settings) as client:
-        page = client.get("/admin", headers=AUTH_COOKIE)
+        page = client.get("/admin/today", headers=AUTH_COOKIE)
     assert page.status_code == 200
     assert "the period exceeds the safe reporting limit" in page.text
     assert "Period estimates unavailable" in page.text
@@ -477,7 +477,7 @@ def test_today_has_pilot_gate_and_excess_trials_collapse_to_one_notice(tmp_path)
             Tenant(id=f"shop-{i}", business={"name": f"Test {i}"}, trial=trial)
             for i in range(5)
         ])
-        today = client.get("/admin", headers=AUTH_COOKIE)
+        today = client.get("/admin/today", headers=AUTH_COOKIE)
         queue = client.get("/admin/queue", headers=AUTH_COOKIE)
     assert "Do not start a capped pilot yet" in today.text
     assert "not enforced across phone and browser" in today.text
@@ -506,7 +506,7 @@ def test_recent_keeps_valid_rows_but_period_totals_reject_mixed_reports(tmp_path
         app.state.settings.call_state_database_url = SecretStr("offline-stub")
         calls = client.get("/admin/calls", headers=AUTH_COOKIE)
         queue = client.get("/admin/queue", headers=AUTH_COOKIE)
-        today = client.get("/admin", headers=AUTH_COOKIE)
+        today = client.get("/admin/today", headers=AUTH_COOKIE)
         money = client.get("/admin/money?tenant_id=demo", headers=AUTH_COOKIE)
     assert calls.status_code == queue.status_code == today.status_code == money.status_code == 200
     assert "Jordan" in calls.text
@@ -532,7 +532,7 @@ def test_queue_and_today_name_an_emergency_whose_alert_never_left(tmp_path: Path
     _write_calls(settings.call_log_path, call)
     with _client(settings) as client:
         queue = client.get("/admin/queue", headers=AUTH_COOKIE)
-        today = client.get("/admin", headers=AUTH_COOKIE)
+        today = client.get("/admin/today", headers=AUTH_COOKIE)
         calls = client.get("/admin/calls", headers=AUTH_COOKIE)
     assert queue.status_code == 200
     assert "Emergency call, owner alert not confirmed sent" in queue.text
@@ -563,7 +563,7 @@ def test_an_accepted_alert_is_not_flagged_but_still_not_called_delivered(
 
 def test_today_says_plainly_when_the_deploy_marker_is_not_set(tmp_path: Path) -> None:
     with _client(_settings(tmp_path)) as client:
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
 
     assert page.status_code == 200
     assert "DEPLOY_BUMP=?" not in page.text
@@ -573,7 +573,7 @@ def test_today_says_plainly_when_the_deploy_marker_is_not_set(tmp_path: Path) ->
 def test_today_shows_the_deploy_marker_when_it_is_set(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DEPLOY_BUMP", "abc123")
     with _client(_settings(tmp_path)) as client:
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
 
     assert "DEPLOY_BUMP=abc123" in page.text
     assert "not set on this build" not in page.text
@@ -583,7 +583,7 @@ def test_today_says_when_callers_are_being_told_it_is_a_demo(tmp_path: Path) -> 
     """Demo mode changes what a caller hears, so it is on the first screen."""
     settings = _settings(tmp_path).model_copy(update={"prompt_mode": "demo"})
     with _client(settings) as client:
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
 
     assert "Demo mode." in page.text
     assert "asked to role-play a customer" in page.text
@@ -593,7 +593,7 @@ def test_today_says_when_callers_are_being_told_it_is_a_demo(tmp_path: Path) -> 
 def test_today_says_nothing_about_demo_mode_for_a_real_line(tmp_path: Path) -> None:
     settings = _settings(tmp_path).model_copy(update={"prompt_mode": "product"})
     with _client(settings) as client:
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
 
     assert "Demo mode." not in page.text
     assert "role-play" not in page.text
@@ -603,7 +603,7 @@ def test_today_names_the_commit_the_image_was_built_from(tmp_path: Path) -> None
     """So nobody has to open the cloud console to find out what is deployed."""
     settings = _settings(tmp_path).model_copy(update={"build_commit": "9015f60"})
     with _client(settings) as client:
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
 
     assert "Built from commit <code>9015f60</code>" in page.text
 
@@ -611,7 +611,7 @@ def test_today_names_the_commit_the_image_was_built_from(tmp_path: Path) -> None
 def test_today_says_when_no_build_commit_was_baked_in(tmp_path: Path) -> None:
     settings = _settings(tmp_path).model_copy(update={"build_commit": ""})
     with _client(settings) as client:
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
 
     assert "no build commit was baked in" in page.text
     assert "Built from commit" not in page.text
@@ -630,7 +630,7 @@ def test_today_names_a_shop_whose_greeting_was_held_back(tmp_path: Path) -> None
                 )
             ]
         )
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
 
     assert page.status_code == 200
     assert "Greeting held back for Held Back Heating." in page.text
@@ -652,7 +652,7 @@ def test_today_says_nothing_about_held_greetings_when_there_are_none(tmp_path: P
                 )
             ]
         )
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
 
     assert page.status_code == 200
     assert "Greeting held back" not in page.text
@@ -672,7 +672,7 @@ def test_today_does_not_warn_about_a_greeting_a_recorded_clip_replaces(tmp_path:
                 )
             ]
         )
-        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+        page = client.get("/admin/today", headers={"Authorization": f"Bearer {TOKEN}"})
 
     assert page.status_code == 200
     assert "Greeting held back" not in page.text
