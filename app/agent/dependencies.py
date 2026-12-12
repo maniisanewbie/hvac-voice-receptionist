@@ -69,6 +69,9 @@ class AgentDependencies:
     tenant: Tenant | None = None
     # Bounded SMS/voice history for the caller, loaded once at call start.
     unified_memory: str = ""
+    # Bounded history of this shop's own open requests and flagged calls,
+    # loaded once at call start. Empty means the shop has nothing recorded.
+    shop_history: str = ""
     conversation: ConversationState = field(default_factory=ConversationState)
     emergency_routing: EmergencyRouting = field(default_factory=EmergencyRouting)
     intake: CallIntake = field(default_factory=CallIntake)

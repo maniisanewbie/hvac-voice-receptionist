@@ -10,7 +10,6 @@ from httpx import AsyncClient
 
 from app.core.sms_switch import sms_sending_allowed
 from app.owner_sms_store import OwnerSmsStore, binding_for
-from app.reporting.email import alert_email, send_owner_email
 from app.reporting.recordings import get_index, index_for
 from app.reporting.sms_text import (
     SUMMARY_SMS_LIMIT,
@@ -188,12 +187,6 @@ class SmsCallReporter:
             self.settings, self.tenant, "summary:" + report.call_id, text
         )
         report.delivery_status["sms"] = status
-        # The same alert goes by email when the shop turned that channel on. Each
-        # attempt is recorded on the call, so the admin sees both results side by side.
-        subject, body = alert_email(report, link)
-        report.delivery_status["email"] = await send_owner_email(
-            self.settings, self.tenant, "summary:" + report.call_id, subject, body
-        )
         if status == "accepted":
             try:
                 async with asyncio.timeout(self.settings.call_state_timeout_seconds):

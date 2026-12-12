@@ -23,8 +23,7 @@ from app.reporting.email import (
     alert_email,
     send_owner_email,
 )
-from app.reporting.report import CallReport
-from app.reporting.sms import SmsCallReporter
+from app.reporting.report import CallReport, reporter_for
 
 LINK = "https://shop.example.test/r/abc12345"
 
@@ -67,20 +66,28 @@ def settings(tmp_path, **overrides):
         "smtp_password": None,
         "smtp_from": None,
         "call_state_timeout_seconds": 5,
+        # The platform sinks are off in these tests; only the shop's own
+        # channels should fire.
+        "report_email_to": None,
+        "report_webhook_url": None,
+        "call_report_path": None,
     }
     base.update(overrides)
     return SimpleNamespace(**base)
 
 
-def tenant(address="owner@riverside.example", enabled=True, alerts=True, also=()):
+def tenant(address="owner@riverside.example", enabled=True, alerts=True, also=(), sms=False):
     return SimpleNamespace(
         id="shop-a",
         enabled=True,
+        reporting=None,
+        calendar=None,
         owner_email=OwnerEmailRoute(
             enabled=enabled, address=address, alerts=alerts, also_send_to=list(also)
         ),
         owner_sms=SimpleNamespace(
-            enabled=False, owner_number="+13175550000", number="+13175550001",
+            enabled=sms, owner_number="+13175550000", number="+13175550001",
+            messaging_profile_id="profile-a" if sms else None,
             summaries=True, chat=False,
         ),
     )
@@ -195,15 +202,42 @@ async def test_the_call_records_both_attempts_side_by_side(tmp_path, monkeypatch
     """The admin sees the text result and the email result on the same call."""
     config = settings(tmp_path, owner_sms_enabled=False, owner_sms_dry_run=True,
                       recording_enabled=False, public_base_url=None)
-    tenant_obj = tenant()
-    reporter = SmsCallReporter(tenant_obj, config)
+    tenant_obj = tenant(sms=True)
+    reporter = reporter_for(tenant_obj, config)
     call = report()
-    status = await reporter.report(call)
-    assert status  # the text result is unchanged
+    await reporter.report(call)
     assert call.delivery_status["sms"]
     assert call.delivery_status["email"] == DRY_RUN
     rows = [json.loads(line) for line in open(config.owner_email_sink_path)]
     assert rows[-1]["key"] == "summary:call-1"
+
+
+async def test_email_reaches_the_owner_with_texting_switched_off(tmp_path) -> None:
+    """A shop still waiting on carrier approval must still hear about a call."""
+    config = settings(tmp_path, owner_sms_dry_run=True, recording_enabled=False,
+                      public_base_url=None)
+    shop = tenant()  # texting not yet approved for this shop
+    reporter = reporter_for(shop, config)
+    call = report()
+
+    await reporter.report(call)
+
+    assert "sms" not in call.delivery_status
+    assert call.delivery_status["email"] == DRY_RUN
+    rows = [json.loads(line) for line in open(config.owner_email_sink_path)]
+    assert rows[-1]["key"] == "summary:call-1"
+
+
+async def test_one_call_sends_one_email_even_with_both_channels_on(tmp_path) -> None:
+    config = settings(tmp_path, owner_sms_dry_run=True, recording_enabled=False,
+                      public_base_url=None)
+    reporter = reporter_for(tenant(sms=True), config)
+    call = report()
+
+    await reporter.report(call)
+
+    rows = [json.loads(line) for line in open(config.owner_email_sink_path)]
+    assert len([row for row in rows if row["key"] == "summary:call-1"]) == 1
 
 
 async def test_a_second_address_keeps_the_alert_alive_when_one_bounces(

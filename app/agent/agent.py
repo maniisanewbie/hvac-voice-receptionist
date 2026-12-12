@@ -4,7 +4,7 @@ import logging
 
 import httpx
 from openai import AsyncOpenAI
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -12,7 +12,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
 from app.agent.dependencies import AgentDependencies
-from app.agent.prompts import call_context_instructions, instructions_for
+from app.agent.prompts import call_context_instructions, shop_instructions
 from app.agent.speech_style import clean_spoken_reply
 from app.agent.tools import RECEPTIONIST_TOOLS
 from app.core.config import Settings
@@ -61,15 +61,26 @@ def _build_model(settings: Settings) -> tuple[Model, ModelSettings]:
 def create_agent(settings: Settings) -> Agent[AgentDependencies, str]:
     """Build the HVAC receptionist agent on the OpenAI reasoning model."""
     model, model_settings = _build_model(settings)
-    return Agent(
+    agent: Agent[AgentDependencies, str] = Agent(
         model,
         name="hvac_receptionist_agent",
-        instructions=instructions_for(settings.prompt_mode),
         deps_type=AgentDependencies,
         output_type=str,
         tools=RECEPTIONIST_TOOLS,
         model_settings=model_settings,
     )
+
+    @agent.instructions
+    def _shop_instructions(ctx: RunContext[AgentDependencies]) -> str:
+        """This shop's instructions, resolved per call.
+
+        The agent is shared by every shop on the deployment, so the mode cannot
+        be baked in at construction: a real shop and a demo line run on the
+        same process.
+        """
+        return shop_instructions(ctx.deps.tenant, ctx.deps.settings)
+
+    return agent
 
 
 def _starts_turn(message: ModelMessage) -> bool:

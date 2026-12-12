@@ -46,6 +46,7 @@ from app.telephony.openai_sip import (
 from app.telephony.sip import called_number, caller_number, sip_project_id
 from app.tenants.models import Tenant, openai_webhook_secret_for
 from app.tenants.registry import TenantRegistry
+from app.unified_sms.shop_history import apply_shop_history
 from app.unified_sms.voice_context import apply_shared_memory
 from app.voice.notice import notice_seconds, resolve_recording_notice
 from app.voice.openai_live import (
@@ -713,6 +714,10 @@ class PhoneCallService:
                         tenant.id,
                         caller,
                         deps.intake,
+                    )
+                    deps.shop_history = await apply_shop_history(
+                        self._unified_store,
+                        tenant.id,
                     )
         except Exception as exc:
             logger.warning("Unified contact memory preload failed (%s)", type(exc).__name__)
