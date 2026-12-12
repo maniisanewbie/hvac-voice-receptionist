@@ -518,3 +518,29 @@ the ones that get forgotten.
 
 Rollback: set `RECORDING_ENABLED=false` and turn the number setting off. Existing
 links then answer with a plain "switched off" page instead of a dead link.
+
+## Deploying a new image, and rolling it back (learned the hard way, 12 Dec 2026)
+
+Point the container app at a commit tag and save: Container App `servicering-hvac3`
+(Resource group `servicering-rg`) -> Containers -> Image tag -> the seven-character
+commit tag that `azure-build` wrote -> Save as a new revision. Nothing else on that
+blade is changed by a deploy.
+
+**Rollback is by image tag, never by re-activating an older revision.** This app uses
+a fixed revision suffix, so every save replaces the revision named
+`servicering-hvac3--latest` instead of adding a second one. There is no older revision
+left to switch back to. To roll back, set the image tag to the previous tag (for
+example `9015f60`) and save again; that creates a fresh revision on the old image.
+
+Verify from outside after either direction: `/health` and `/ready` must answer 200.
+While a new revision has no ready replica the ingress answers 503
+`{"error":"App replicas are not ready"}` on every route, including `/health`, so a 503
+is "not up yet", not "route missing".
+
+On 12 Dec the first attempt at this died in startup with
+`ModuleNotFoundError: No module named 'asyncpg'`: `app/sms_inbox.py` and
+`app/tenants/store.py` import asyncpg lazily, the image did not contain it, and the
+tests could not see it because the dev venv had the package. The Dockerfile now runs
+`scripts/check_runtime_imports.py` during the build, which walks every import in
+`app/` (function bodies included) and fails the build if this image cannot import one.
+If that check fails, the fix belongs in `pyproject.toml`, not in the app.

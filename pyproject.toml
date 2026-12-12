@@ -5,6 +5,7 @@ description = "Realtime voice AI agent: FastAPI adapter, PydanticAI orchestratio
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "asyncpg>=0.30",
     "cryptography>=42",
     "fastapi>=0.142.2",
     "google-auth>=2.40.0",
