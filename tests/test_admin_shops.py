@@ -52,10 +52,12 @@ def form_values(**overrides: str) -> dict[str, str]:
         "hours": "Mon-Sat 8-6",
         "timezone": "America/Chicago",
         "services": "AC repair, furnace repair",
-        "greeting": "Hi, you have reached River City Heating.",
+        "greeting": "Thanks for calling River City Heating. This is Ava, the virtual assistant.",
         "shop_number": "+15125550142",
         "owner_number": "+15125550143",
         "messaging_profile_id": "",
+        "owner_email": "owner@rivercity.example",
+        "instructions": "We cover north Austin.",
     }
     values.update(overrides)
     return values
@@ -296,3 +298,69 @@ def test_a_shop_with_no_number_at_all_says_so():
 
     rows = _shop_rows([shop().model_copy(update={"phone_numbers": []})], now=datetime.now(UTC))
     assert "no number" in rows
+
+
+
+def test_a_new_shop_arrives_with_a_trial_cap_and_owner_alerts():
+    """An added shop must not be able to burn minutes with nothing to stop it."""
+    client, store, _app = make_client()
+    response = post(client, {**form_values(), "csrf": csrf_of(client)})
+    assert response.status_code == 303
+
+    created = Tenant.model_validate(asyncio.run(store.list())[0])
+
+    assert created.mode == "product"
+    assert created.trial is not None
+    assert created.trial.max_minutes == 30
+    assert created.trial.max_call_seconds == 300
+    assert (created.trial.ends_at - created.trial.started_at).days == 2
+    assert created.emergency_alerts.enabled
+    assert created.emergency_alerts.default_to == "+15125550143"
+    assert created.owner_email.enabled
+    assert created.owner_email.address == "owner@rivercity.example"
+    assert created.instructions == "We cover north Austin."
+
+
+def test_the_trial_can_be_set_on_the_form():
+    client, store, _app = make_client()
+    response = post(
+        client,
+        {
+            **form_values(trial_days="7", trial_minutes="120", trial_call_minutes="10"),
+            "csrf": csrf_of(client),
+        },
+    )
+    assert response.status_code == 303
+
+    created = Tenant.model_validate(asyncio.run(store.list())[0])
+
+    assert created.trial is not None
+    assert created.trial.max_minutes == 120
+    assert created.trial.max_call_seconds == 600
+    assert (created.trial.ends_at - created.trial.started_at).days == 7
+
+
+def test_a_nonsense_trial_is_refused_and_nothing_is_written():
+    client, store, _app = make_client()
+    response = post(
+        client, {**form_values(trial_days="soon"), "csrf": csrf_of(client)}
+    )
+    assert response.status_code == 400
+    assert "trial days must be a number" in response.text
+    assert asyncio.run(store.list()) == []
+
+
+def test_a_greeting_that_hides_the_assistant_is_refused_with_the_fix():
+    """A greeting that sounds like a person is not saved, and the form says why."""
+    client, store, _app = make_client()
+    response = post(
+        client,
+        {
+            **form_values(greeting="Hi, you have reached River City Heating."),
+            "csrf": csrf_of(client),
+        },
+    )
+
+    assert response.status_code == 400
+    assert "virtual assistant" in response.text
+    assert asyncio.run(store.list()) == []

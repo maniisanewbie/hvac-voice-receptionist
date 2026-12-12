@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -30,12 +30,20 @@ from app.api.routes.admin_context import (
 )
 from app.core.phone import normalize_e164
 from app.tenants.models import Tenant
+from app.voice.openai_live import greeting_discloses
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 WRITE_LIMIT = 20
 SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+# A new shop is a trial until someone says otherwise: without a cap, one added
+# shop can burn minutes with nothing to stop it. These are the pilot numbers the
+# shop offer already uses (two days, thirty minutes, five minutes a call).
+DEFAULT_TRIAL_DAYS = "2"
+DEFAULT_TRIAL_MINUTES = "30"
+DEFAULT_TRIAL_CALL_MINUTES = "5"
 
 FIELDS = (
     ("name", "Business name", "River City Heating & Air"),
@@ -51,8 +59,18 @@ FIELDS = (
     ("shop_number", "The shop's phone number (calls ring here)", "+15125550142"),
     ("text_number", "The number texts arrive on (optional, blank uses the phone number)", ""),
     ("owner_number", "The owner's own mobile", "+15125550199"),
+    ("owner_email", "The owner's email for call alerts (optional)", "owner@shop.com"),
+    (
+        "instructions",
+        "This shop's own instructions for the assistant (optional)",
+        "We cover north Austin. Ask for the gate code on gated communities.",
+    ),
+    ("trial_days", "Trial length in days", DEFAULT_TRIAL_DAYS),
+    ("trial_minutes", "Trial minutes in total", DEFAULT_TRIAL_MINUTES),
+    ("trial_call_minutes", "Longest single call in the trial, minutes", DEFAULT_TRIAL_CALL_MINUTES),
     ("messaging_profile_id", "Telnyx messaging profile id (optional)", ""),
 )
+
 
 
 def _slug(name: str) -> str:
@@ -177,6 +195,13 @@ def _build(values: dict[str, str]) -> Tenant:
     if owner_number == shop_number:
         raise ValueError("The owner's mobile cannot be the shop's own number.")
     services = [item.strip() for item in values.get("services", "").split(",") if item.strip()]
+    greeting = values.get("greeting", "").strip()
+    if greeting and not greeting_discloses(greeting):
+        raise ValueError(
+            "The greeting has to tell the caller they are speaking with the virtual "
+            'assistant, or it will not be used. Add a line such as "this is Ava, the '
+            'virtual assistant" and save again.'
+        )
     owner_sms: dict[str, Any] = {
         "enabled": False,
         "number": shop_number,
@@ -194,21 +219,55 @@ def _build(values: dict[str, str]) -> Tenant:
     profile = values.get("messaging_profile_id", "").strip()
     if profile:
         owner_sms["messaging_profile_id"] = profile
-    return Tenant.model_validate(
-        {
-            "id": _slug(name),
-            "business": {
-                "name": name,
-                "service_area": values.get("service_area", "").strip(),
-                "hours": values.get("hours", "").strip(),
-                "timezone": values.get("timezone", "").strip() or "America/Chicago",
-                "services": services,
-            },
-            "greeting": values.get("greeting", "").strip(),
-            "phone_numbers": [shop_number],
-            "owner_sms": owner_sms,
-        }
+    shop: dict[str, Any] = {
+        "id": _slug(name),
+        "mode": "product",
+        "business": {
+            "name": name,
+            "service_area": values.get("service_area", "").strip(),
+            "hours": values.get("hours", "").strip(),
+            "timezone": values.get("timezone", "").strip() or "America/Chicago",
+            "services": services,
+        },
+        "greeting": greeting,
+        "phone_numbers": [shop_number],
+        "owner_sms": owner_sms,
+        # Every new shop hears about its own calls from day one. Texting stays
+        # off until the carrier approves it, so the email is the route that
+        # actually works, and the emergency route is armed for when it does.
+        "emergency_alerts": {"enabled": True, "default_to": owner_number},
+    }
+    instructions = values.get("instructions", "").strip()
+    if instructions:
+        shop["instructions"] = instructions
+    owner_email = values.get("owner_email", "").strip().lower()
+    if owner_email:
+        shop["owner_email"] = {"enabled": True, "address": owner_email}
+    days = _number(values.get("trial_days"), DEFAULT_TRIAL_DAYS, "trial days", 1, 90)
+    minutes = _number(values.get("trial_minutes"), DEFAULT_TRIAL_MINUTES, "trial minutes", 1, 10000)
+    per_call = _number(
+        values.get("trial_call_minutes"), DEFAULT_TRIAL_CALL_MINUTES, "minutes per call", 1, 120
     )
+    started = datetime.now(UTC)
+    shop["trial"] = {
+        "started_at": started.isoformat(),
+        "ends_at": (started + timedelta(days=days)).isoformat(),
+        "max_minutes": minutes,
+        "max_call_seconds": per_call * 60,
+    }
+    return Tenant.model_validate(shop)
+
+
+def _number(value: str | None, default: str, label: str, low: float, high: float) -> float:
+    """A positive number from the form, or the default when it is left blank."""
+    text = (value or "").strip() or default
+    try:
+        number = float(text)
+    except ValueError as exc:
+        raise ValueError(f"The {label} must be a number.") from exc
+    if not low <= number <= high:
+        raise ValueError(f"The {label} must be between {low:g} and {high:g}.")
+    return number
 
 
 @router.get("/admin/shops", include_in_schema=False)
