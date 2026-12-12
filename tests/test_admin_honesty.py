@@ -91,3 +91,17 @@ async def test_the_health_route_shows_a_held_alert(tmp_path) -> None:
     assert page.status_code == 200
     assert "3175550100@txt.att.net" in page.text
     assert "Owner alerts held" in page.text
+
+
+def test_the_headline_count_says_which_midnight_it_counts_from() -> None:
+    """The first number on the page is a UTC-day count, and must say so.
+
+    A shop west of UTC has yesterday evening's calls inside a UTC day, so an
+    unqualified "since midnight" would read as the shop's own day and be wrong.
+    """
+    today = render_today(
+        tenants=[], calls=[], items=[], db_state="up", webhook_missing=[],
+        deploy_marker="?", changes=[], now=NOW, period_calls=[], period_source="saved reports",
+    )
+    assert "0 call reports since midnight UTC" in today
+    assert "Since midnight UTC, by shop" in today

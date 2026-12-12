@@ -283,8 +283,11 @@ def queue_counts(items: Iterable[QueueItem]) -> dict[str, tuple[str, int]]:
 def _verdict(tenants: int, calls_today: int | None, items: list[QueueItem], db_state: str) -> str:
     shop_word = "shop" if tenants == 1 else "shops"
     report_word = "report" if calls_today == 1 else "reports"
-    reports = (f"{calls_today} call {report_word} since midnight" if calls_today is not None
-               else "call report totals unavailable")
+    # The count is a UTC day, not the shop's day: name it, because the operator
+    # reads this line first and a shop west of UTC has calls from yesterday
+    # evening inside it.
+    reports = (f"{calls_today} call {report_word} since midnight UTC"
+               if calls_today is not None else "call report totals unavailable")
     snapshot = f"{tenants} {shop_word}, {reports}"
     if db_state == "down":
         return (
@@ -533,7 +536,7 @@ only if there are at most 12 shops and at most 50 reports for that shop. Otherwi
 recent list.</p>
 {f'<p class="muted">Recent report source: {e(recent_source)}.</p>' if recent_source else ""}
 {queue_block}
-<h2>Since midnight, by shop</h2>
+<h2>Since midnight UTC, by shop</h2>
 {shop_block}
 <h2>Money now</h2>
 {money_block}

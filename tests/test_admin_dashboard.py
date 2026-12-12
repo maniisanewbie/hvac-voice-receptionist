@@ -317,7 +317,7 @@ def test_money_and_today_include_shop_outside_global_recent_sample(tmp_path, mon
         today = client.get("/admin", headers=AUTH_COOKIE)
         money = client.get("/admin/money?tenant_id=client", headers=AUTH_COOKIE)
     assert today.status_code == money.status_code == 200
-    assert "52 call reports since midnight" in today.text
+    assert "52 call reports since midnight UTC" in today.text
     assert '$2.53' in today.text  # 51 x 42 s and 120 s, voice only at $0.067/min
     assert "Recording is switched off now" in today.text
     assert 'data-label="Saved call reports"><strong>1</strong>' in money.text
