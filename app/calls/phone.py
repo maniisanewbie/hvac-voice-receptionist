@@ -49,7 +49,7 @@ from app.tenants.registry import TenantRegistry
 from app.unified_sms.voice_context import apply_shared_memory
 from app.voice.notice import notice_seconds, resolve_recording_notice
 from app.voice.openai_live import (
-    build_greeting,
+    greeting_instruction,
     resolve_greeting_fixture,
     trial_ended_session,
 )
@@ -175,6 +175,9 @@ class _RunningCall:
         # When the sideband finished connecting; `first_event` is measured
         # from here.
         self.attached_at: float | None = None
+        # Set when a hang-up attempt failed, so teardown tries once more
+        # instead of leaving the line off the hook and billing.
+        self.hang_up_failed = False
         # The first server event proves the sideband session is live; the
         # greeting gate opens on `session.started`, which may arrive later.
         self.first_event_seen = False
@@ -640,7 +643,7 @@ class PhoneCallService:
                 if end_reason == "accept_unknown":
                     await self._reject(tenant, session_id, SIP_TEMPORARILY_UNAVAILABLE)
                 end_reason = "attach_failed"
-                await self._fallback(control)
+                await self._fallback(control, running)
                 return
 
             running.attached_at = time.monotonic()
@@ -681,7 +684,7 @@ class PhoneCallService:
             if end_reason == "remote":
                 running.remote_ended = True
             elif end_reason == "sideband_lost":
-                await self._fallback(control)
+                await self._fallback(control, running)
         except asyncio.CancelledError:
             if end_reason not in ("not_owner", "accept_failed"):
                 end_reason = "shutdown"
@@ -758,7 +761,10 @@ class PhoneCallService:
                         else None
                     )
                     notice_playing = False
-                    if notice_b64 is not None and fixture_b64 is not None:
+                    # The notice is required inside the recording whether or not
+                    # the shop also has a pre-recorded greeting: recording on
+                    # with no notice is a caller recorded in silence.
+                    if notice_b64 is not None:
                         try:
                             await voice.send_greeting_fixture(
                                 notice_b64,
@@ -817,6 +823,7 @@ class PhoneCallService:
         )
         progress_task = asyncio.create_task(self._watch_stalled_progress(running, progress))
         fixture_task = asyncio.create_task(self._watch_greeting_fixture(running))
+        greeting_sent_task = asyncio.create_task(self._watch_greeting_sent(running))
         stalled_task = asyncio.create_task(stalled.wait())
         try:
             max_seconds = running.max_call_seconds or self._settings.phone_max_call_seconds
@@ -855,6 +862,7 @@ class PhoneCallService:
                 no_start_task,
                 progress_task,
                 fixture_task,
+                greeting_sent_task,
                 stalled_task,
             ):
                 task.cancel()
@@ -866,6 +874,7 @@ class PhoneCallService:
                     no_start_task,
                     progress_task,
                     fixture_task,
+                    greeting_sent_task,
                     stalled_task,
                     return_exceptions=True,
                 )
@@ -954,8 +963,7 @@ class PhoneCallService:
         if not running.greeting_sent:
             try:
                 await voice.send_greeting(
-                    running.tenant.greeting
-                    or build_greeting(deps.business, self._settings.prompt_mode),
+                    greeting_instruction(running.tenant, self._settings),
                     event_id=f"greeting_{running.session_id}",
                 )
             except Exception:
@@ -1019,6 +1027,27 @@ class PhoneCallService:
                 running.session_id,
             )
             running.greeting_delivered.set()
+
+    async def _watch_greeting_sent(self, running: _RunningCall) -> None:
+        """Say so when no greeting went out at all.
+
+        The greeting nudge gates on `session.started`. If the server never sends
+        that event on a sideband, nothing greets the caller and, until this
+        watcher, nothing said so either. It does not change what the caller
+        hears: it makes the silence visible in the log on the first call.
+        """
+        limit = self._settings.phone_stalled_log_seconds or 15.0
+        try:
+            await asyncio.wait_for(running.greeting_delivered.wait(), limit)
+        except TimeoutError:
+            if running.greeting_sent or running.fixture_sent.is_set():
+                return
+            logger.warning(
+                "No greeting went out in the first %.0fs of call %s: session.started "
+                "never arrived, so the caller heard no greeting from us",
+                limit,
+                running.session_id,
+            )
 
     async def _watch_stalled_progress(self, running: _RunningCall, progress: asyncio.Event) -> None:
         """Warn once when a started session shows no voice progress.
@@ -1092,13 +1121,37 @@ class PhoneCallService:
         else:
             running.wrap_up_sent = True
 
-    async def _fallback(self, control: SipCallControl) -> None:
-        """Voice path is gone: transfer to staff if possible, else hang up."""
+    async def _fallback(
+        self, control: SipCallControl, running: _RunningCall | None = None
+    ) -> None:
+        """Voice path is gone: transfer to staff if possible, else hang up.
+
+        A failed hang-up here must not be the end of it: teardown skips its own
+        hang-up on the reasons that reach this path, so the flag it sets is what
+        gets the line released on a second attempt.
+        """
         if control.can_transfer:
-            state = await control.transfer_now()
+            try:
+                state = await control.transfer_now()
+            except Exception:
+                # A transfer that raised did not happen. Fall through to the
+                # hang-up rather than leaving the line up because of it.
+                logger.exception(
+                    "Fallback transfer failed%s; hanging up instead",
+                    f" for {running.session_id}" if running is not None else "",
+                )
+                state = "failed"
             if state != "failed":
                 return
-        await control.hang_up()
+        try:
+            await control.hang_up()
+        except Exception:
+            if running is not None:
+                running.hang_up_failed = True
+            logger.exception(
+                "Fallback hang-up failed%s; the carrier may still hold the line",
+                f" for {running.session_id}" if running is not None else "",
+            )
 
     async def _run_trial_ended(
         self, running: _RunningCall, call: IncomingSipCall, message: str
@@ -1125,6 +1178,26 @@ class PhoneCallService:
             )
             voice = self._provider.attach(tenant, session_id)
             await voice.start()
+            # A trial-ended call is still a recorded call when recording is on,
+            # so the notice has to be inside it before the sentence.
+            notice_b64 = (
+                resolve_recording_notice(self._settings)
+                if self._settings.recording_enabled
+                else None
+            )
+            if notice_b64 is not None:
+                try:
+                    await voice.send_greeting_fixture(
+                        notice_b64, event_id=f"notice_{session_id}"
+                    )
+                except Exception:
+                    logger.warning(
+                        "Recording notice play failed for trial-ended call %s", session_id
+                    )
+                else:
+                    await self._let_clip_play(
+                        running, notice_seconds(self._settings, notice_b64)
+                    )
             await voice.send_greeting(message, event_id=f"trial-ended-{session_id}")
             await self._let_message_play(running, message)
         except TimeoutError:
@@ -1134,18 +1207,37 @@ class PhoneCallService:
                 "Trial-ended call %s failed (%s)", session_id, type(exc).__name__
             )
         finally:
+            # A failed release must be visible: silence here reads as a clean
+            # call while the line may still be up and billing.
             if running.control is not None:
-                with contextlib.suppress(Exception):
+                try:
                     await running.control.hang_up()
+                except Exception as exc:
+                    logger.warning(
+                        "Trial-ended hang-up failed for %s (%s); the carrier may "
+                        "still hold the line",
+                        session_id,
+                        type(exc).__name__,
+                    )
             if voice is not None:
-                with contextlib.suppress(Exception):
+                try:
                     await voice.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Trial-ended sideband close failed for %s (%s)",
+                        session_id,
+                        type(exc).__name__,
+                    )
             self._active.pop(session_id, None)
             logger.info("Trial-ended call %s released", session_id)
 
     async def _let_message_play(self, running: _RunningCall, message: str) -> None:
         """Wait out the spoken sentence, bounded, so the caller is not cut off."""
-        deadline = time.monotonic() + trial_message_seconds(message)
+        await self._let_clip_play(running, trial_message_seconds(message))
+
+    async def _let_clip_play(self, running: _RunningCall, seconds: float) -> None:
+        """Wait out a clip already playing, bounded, so the caller is not cut off."""
+        deadline = time.monotonic() + max(0.0, seconds)
         while time.monotonic() < deadline:
             if running.stop.is_set():
                 return
@@ -1201,8 +1293,17 @@ class PhoneCallService:
                 and end_reason
                 not in ("not_owner", "accept_failed", "attach_failed", "sideband_lost")
                 and control.transfer_state not in ("requested", "unknown")
-            ):
-                await control.hang_up()
+            ) or running.hang_up_failed:
+                try:
+                    await control.hang_up()
+                except Exception:
+                    # The line may still be up and billing. Say so loudly, and
+                    # carry on: the sideband still has to close and the report
+                    # still has to be written, or the owner sees nothing at all.
+                    logger.exception(
+                        "Hang-up failed for %s; the carrier may still hold the line",
+                        running.session_id,
+                    )
         if voice is not None:
             try:
                 await voice.close()

@@ -1735,3 +1735,169 @@ async def test_a_missing_notice_clip_still_greets(tmp_path) -> None:
     await voice.queue.put(SessionEvent(kind="fixture_played"))
     await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
     await wait_call(service, "live_notice_missing")
+
+
+async def test_a_failed_hang_up_still_closes_and_reports(caplog) -> None:
+    """The worst moment to lose the report is when the line may still be up."""
+    caplog.set_level("INFO")
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_max_call_seconds=0.3,
+        phone_min_viable_call_seconds=0.0,
+    )
+
+    async def hang_up_raises(self) -> None:
+        self.hang_ups += 1
+        raise OSError("carrier refused")
+
+    original = FakeControl.hang_up
+    FakeControl.hang_up = hang_up_raises
+    try:
+        body = incoming_payload("live_hangup_fail")
+        await service.receive_webhook(body, sign(body))
+        await wait_call(service, "live_hangup_fail")
+    finally:
+        FakeControl.hang_up = original
+
+    voice = provider.voices["live_hangup_fail"]
+    assert provider.controls["live_hangup_fail"].hang_ups == 1  # it was attempted
+    assert voice.closed, "the sideband is still closed after a failed hang-up"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("Hang-up failed" in m for m in messages), messages
+    assert any(m.startswith("Call live_hangup_fail ended") for m in messages), messages
+    assert any(m.startswith("Phone call ended") for m in messages), messages
+    assert service.active_calls() == 0
+
+
+async def test_a_failed_fallback_hang_up_is_retried_once_at_teardown(caplog) -> None:
+    """A line left off the hook bills. One failed hang-up must not be the end of it."""
+    caplog.set_level("INFO")
+    service, provider = make_service([make_tenant("default")], default_tenant_id="default")
+    attempts: list[int] = []
+
+    async def hang_up_first_time_raises(self) -> None:
+        self.hang_ups += 1
+        attempts.append(self.hang_ups)
+        if self.hang_ups == 1:
+            raise OSError("carrier refused")
+
+    original = FakeControl.hang_up
+    FakeControl.hang_up = hang_up_first_time_raises
+    try:
+        service._provider.attach = lambda tenant, session_id: (_ for _ in ()).throw(
+            OSError("sideband unavailable")
+        )
+        body = incoming_payload("live_retry_hangup")
+        await service.receive_webhook(body, sign(body))
+        await wait_call(service, "live_retry_hangup")
+    finally:
+        FakeControl.hang_up = original
+
+    control = provider.controls["live_retry_hangup"]
+    assert control.hang_ups == 2, "the hang-up was retried once after it failed"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("Fallback hang-up failed" in m for m in messages), messages
+    assert service.active_calls() == 0
+
+
+async def test_a_shop_greeting_without_the_disclosure_never_reaches_the_caller() -> None:
+    tenant = make_tenant("default", greeting="Thanks for calling! How can I help?")
+    service, provider = make_service([tenant], default_tenant_id="default")
+    body = incoming_payload("live_greeting_disclosure")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_greeting_disclosure"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert len(voice.greetings) == 1
+    said, _ = voice.greetings[0]
+    assert "virtual assistant" in said
+    assert "How can I help?" not in said
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_greeting_disclosure")
+
+
+async def test_the_notice_plays_even_when_no_greeting_clip_is_configured(tmp_path) -> None:
+    """Recording without the notice is a caller recorded in silence."""
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x03\x04" * 4800)  # 0.2 s of PCM16
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        recording_enabled=True,
+        recording_notice_file=str(notice),
+        # No greeting fixture: the model greeting follows the notice.
+    )
+    body = incoming_payload("live_notice_only")
+    assert (await service.receive_webhook(body, sign(body))).status == "accepted"
+
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_notice_only"]
+    await voice.queue.put(SessionEvent(kind="started"))
+    await asyncio.sleep(0.1)
+
+    assert [event for _clip, event in voice.fixture_plays] == ["notice_live_notice_only"]
+    assert voice.greetings == []  # the greeting waits for the notice to finish
+    await voice.queue.put(SessionEvent(kind="fixture_played"))
+    await asyncio.sleep(0.2)
+    assert len(voice.greetings) == 1
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_notice_only")
+
+
+async def test_a_transfer_that_raises_still_releases_the_line(caplog) -> None:
+    """A failed transfer must not be the reason a call is left off the hook."""
+    caplog.set_level("INFO")
+    tenant = make_tenant("default", transfer_target_uri="tel:+15555550100")
+    service, provider = make_service([tenant], default_tenant_id="default")
+
+    async def transfer_raises(self):
+        self.transfer_calls += 1
+        raise OSError("carrier refused")
+
+    original = FakeControl.transfer_now
+    FakeControl.transfer_now = transfer_raises
+    try:
+        service._provider.attach = lambda tenant, session_id: (_ for _ in ()).throw(
+            OSError("sideband unavailable")
+        )
+        body = incoming_payload("live_transfer_raises")
+        await service.receive_webhook(body, sign(body))
+        await wait_call(service, "live_transfer_raises")
+    finally:
+        FakeControl.transfer_now = original
+
+    control = provider.controls["live_transfer_raises"]
+    assert control.transfer_calls == 1  # it was attempted
+    assert control.hang_ups == 1, "the line was released after the transfer failed"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("Fallback transfer failed" in m for m in messages), messages
+    assert service.active_calls() == 0
+
+
+async def test_a_call_that_never_greets_says_so_in_the_log(caplog) -> None:
+    """If session.started never arrives, the silence must not pass unreported."""
+    caplog.set_level("INFO")
+    service, provider = make_service(
+        [make_tenant("default")],
+        default_tenant_id="default",
+        phone_stalled_log_seconds=0.2,
+        phone_max_call_seconds=2.0,
+        phone_min_viable_call_seconds=0.0,
+    )
+    body = incoming_payload("live_no_greeting")
+    await service.receive_webhook(body, sign(body))
+    await asyncio.sleep(0.05)
+    voice = provider.voices["live_no_greeting"]
+    # A server event arrives, so the session is alive, but never `started`.
+    await voice.queue.put(TranscriptEvent(role="user", text="Hello?"))
+    await asyncio.sleep(0.5)
+
+    warnings = [r.getMessage() for r in caplog.records if "No greeting went out" in r.getMessage()]
+    assert warnings, [r.getMessage() for r in caplog.records]
+    assert voice.greetings == []  # nothing was said, which is the point
+
+    await voice.queue.put(SessionEvent(kind="ended", detail="hangup"))
+    await wait_call(service, "live_no_greeting")

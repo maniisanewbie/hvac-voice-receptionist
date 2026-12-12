@@ -240,6 +240,22 @@ class Settings(BaseSettings):
     # lets it explain itself to a prospective shop owner. Same code, one env var.
     prompt_mode: Literal["product", "demo"] = "product"
 
+    # Which commit this image was built from, set by the build (BUILD_COMMIT).
+    # Empty on a source checkout, which is honest: it means "not baked in".
+    build_commit: str = ""
+
+    @field_validator("build_commit", mode="before")
+    @classmethod
+    def _unset_build_commit_is_empty(cls, value: object) -> object:
+        """The Dockerfile default is "unknown"; that is not a commit, so it is empty.
+
+        Every reader of this field treats empty as "not recorded"; letting
+        "unknown" through would make the health check report it as a build.
+        """
+        if isinstance(value, str) and value.strip().lower() in ("", "unknown", "none", "null"):
+            return ""
+        return value
+
     # Platform-level Google Calendar for pending appointment requests
     # (per-tenant "calendar" blocks override). A broken credential logs and
     # falls back so calls keep answering; preflight --env flags it.

@@ -9,11 +9,17 @@ router = APIRouter()
 
 class HealthResponse(BaseModel):
     status: str
+    # The commit this image was built from, so a live container can say what it
+    # is running without anyone opening the cloud console. None when the build
+    # did not bake one in.
+    build: str | None = None
 
 
 @router.get("/health")
-async def health() -> HealthResponse:
-    return HealthResponse(status="ok")
+async def health(request: Request) -> HealthResponse:
+    settings = getattr(request.app.state, "settings", None)
+    build = getattr(settings, "build_commit", "") or None
+    return HealthResponse(status="ok", build=build)
 
 
 @router.get("/ready")

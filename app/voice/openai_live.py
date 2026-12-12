@@ -22,7 +22,7 @@ import logging
 from collections import deque
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from openai import AsyncOpenAI
@@ -185,6 +185,47 @@ def build_greeting(business: BusinessProfile, mode: str = "product") -> str:
         "Add nothing else: no second question, no list of services, no promise to check "
         "anything before the caller answers."
     )
+
+
+# Ways a greeting can say the caller is talking to a machine. A shop's own
+# greeting is only used when it says one of these: the disclosure is what stops
+# the assistant sounding like a person, so it is not optional.
+DISCLOSURE_MARKERS = (
+    "virtual assistant",
+    "virtual receptionist",
+    "ai assistant",
+    "ai receptionist",
+    "automated assistant",
+    "automated receptionist",
+    "digital assistant",
+)
+
+
+def greeting_discloses(text: str) -> bool:
+    """Whether a greeting tells the caller they are speaking with a machine."""
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in DISCLOSURE_MARKERS)
+
+
+def greeting_instruction(tenant: Any, settings: Any) -> str:
+    """The greeting the model is told to say, with the AI disclosure kept.
+
+    A shop's own greeting wins over the standard one, but only when it still
+    tells the caller they are speaking with a virtual assistant. A greeting
+    that drops that line would have the assistant answer as a person, so it is
+    not used: the standard greeting plays instead and the miss is logged by
+    shop id, so an operator can see why their wording did not take effect.
+    """
+    custom = (getattr(tenant, "greeting", "") or "").strip()
+    if custom:
+        if greeting_discloses(custom):
+            return custom
+        logger.warning(
+            "Shop %s has a custom greeting that does not say the caller is speaking "
+            "with a virtual assistant; using the standard greeting instead",
+            getattr(tenant, "id", "?"),
+        )
+    return build_greeting(tenant.business, getattr(settings, "prompt_mode", "product"))
 
 
 def build_greeting_played_notice(business: BusinessProfile) -> str:

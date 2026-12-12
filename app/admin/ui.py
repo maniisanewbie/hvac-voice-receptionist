@@ -48,7 +48,9 @@ p { margin:.5rem 0; }
 table { border-collapse:collapse; width:100%; }
 td, th { border-bottom:1px solid var(--line); padding:.4rem .45rem; text-align:left;
   font-size:.85rem; vertical-align:top; overflow-wrap:anywhere; }
-th { color:var(--dim); font-weight:500; }
+th { color:var(--dim); font-weight:500; white-space:nowrap; }
+/* Ids and codes stay whole: a shop id broken across two lines reads as two shops. */
+td code { white-space:nowrap; overflow-wrap:normal; }
 label { display:block; color:var(--dim); font-size:.8rem; margin:.7rem 0 .25rem; }
 input, textarea, select, button { font:inherit; background:#0b0f14; color:var(--ink);
   border:1px solid #2c343f; border-radius:.4rem; padding:.5rem .55rem; }

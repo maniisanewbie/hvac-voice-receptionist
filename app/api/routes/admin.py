@@ -406,6 +406,23 @@ async def _gather(request: Request, settings: Settings, *, queue_evidence: bool 
     )
 
 
+def held_greeting_shops(tenants: list) -> list[str]:
+    """Shops whose own greeting will not be used because it drops the disclosure."""
+    from app.voice.openai_live import greeting_discloses
+
+    held: list[str] = []
+    for tenant in tenants:
+        if getattr(tenant, "greeting_fixture_file", None):
+            # A recorded clip is what plays for this shop, so its greeting text
+            # is not used either way and there is nothing to warn about.
+            continue
+        greeting = (getattr(tenant, "greeting", "") or "").strip()
+        if greeting and not greeting_discloses(greeting):
+            business = getattr(tenant, "business", None)
+            held.append(business.name if business is not None else tenant.id)
+    return held
+
+
 def _authorised(request: Request) -> None:
     expected = _expected_token(request)
     if expected is None:
@@ -438,6 +455,9 @@ async def admin_today(request: Request) -> HTMLResponse:
             period_source=period_source,
             recent_source=panel.call_source,
             recording_on=settings.recording_enabled,
+            prompt_mode=settings.prompt_mode,
+            build_commit=settings.build_commit,
+            held_greetings=held_greeting_shops(panel.tenants),
         ),
         headers={"Cache-Control": "no-store"},
     )

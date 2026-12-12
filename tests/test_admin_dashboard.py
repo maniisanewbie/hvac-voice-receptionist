@@ -317,7 +317,7 @@ def test_money_and_today_include_shop_outside_global_recent_sample(tmp_path, mon
         today = client.get("/admin", headers=AUTH_COOKIE)
         money = client.get("/admin/money?tenant_id=client", headers=AUTH_COOKIE)
     assert today.status_code == money.status_code == 200
-    assert "52 call reports since midnight" in today.text
+    assert "52 call reports since midnight UTC" in today.text
     assert '$2.53' in today.text  # 51 x 42 s and 120 s, voice only at $0.067/min
     assert "Recording is switched off now" in today.text
     assert 'data-label="Saved call reports"><strong>1</strong>' in money.text
@@ -577,3 +577,102 @@ def test_today_shows_the_deploy_marker_when_it_is_set(tmp_path: Path, monkeypatc
 
     assert "DEPLOY_BUMP=abc123" in page.text
     assert "not set on this build" not in page.text
+
+
+def test_today_says_when_callers_are_being_told_it_is_a_demo(tmp_path: Path) -> None:
+    """Demo mode changes what a caller hears, so it is on the first screen."""
+    settings = _settings(tmp_path).model_copy(update={"prompt_mode": "demo"})
+    with _client(settings) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert "Demo mode." in page.text
+    assert "asked to role-play a customer" in page.text
+    assert "PROMPT_MODE=product" in page.text
+
+
+def test_today_says_nothing_about_demo_mode_for_a_real_line(tmp_path: Path) -> None:
+    settings = _settings(tmp_path).model_copy(update={"prompt_mode": "product"})
+    with _client(settings) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert "Demo mode." not in page.text
+    assert "role-play" not in page.text
+
+
+def test_today_names_the_commit_the_image_was_built_from(tmp_path: Path) -> None:
+    """So nobody has to open the cloud console to find out what is deployed."""
+    settings = _settings(tmp_path).model_copy(update={"build_commit": "9015f60"})
+    with _client(settings) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert "Built from commit <code>9015f60</code>" in page.text
+
+
+def test_today_says_when_no_build_commit_was_baked_in(tmp_path: Path) -> None:
+    settings = _settings(tmp_path).model_copy(update={"build_commit": ""})
+    with _client(settings) as client:
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert "no build commit was baked in" in page.text
+    assert "Built from commit" not in page.text
+
+
+def test_today_names_a_shop_whose_greeting_was_held_back(tmp_path: Path) -> None:
+    """An operator should not have to read logs to learn their greeting did not take."""
+    with _client(_settings(tmp_path)) as client:
+        app.state.tenants = InMemoryTenantRegistry(
+            [
+                Tenant(
+                    id="held",
+                    business={"name": "Held Back Heating"},
+                    phone_numbers=("+13175580001",),
+                    greeting="Thanks for calling! How can I help?",
+                )
+            ]
+        )
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert page.status_code == 200
+    assert "Greeting held back for Held Back Heating." in page.text
+    assert "does not say the caller is speaking with a virtual assistant" in page.text
+
+
+def test_today_says_nothing_about_held_greetings_when_there_are_none(tmp_path: Path) -> None:
+    with _client(_settings(tmp_path)) as client:
+        app.state.tenants = InMemoryTenantRegistry(
+            [
+                Tenant(
+                    id="fine",
+                    business={"name": "Fine Heating"},
+                    phone_numbers=("+13175580002",),
+                    greeting=(
+                        "Thanks for calling Fine Heating, this is the virtual "
+                        "assistant. What's going on?"
+                    ),
+                )
+            ]
+        )
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert page.status_code == 200
+    assert "Greeting held back" not in page.text
+
+
+def test_today_does_not_warn_about_a_greeting_a_recorded_clip_replaces(tmp_path: Path) -> None:
+    """A shop with its own clip never uses the greeting text, so there is nothing held back."""
+    with _client(_settings(tmp_path)) as client:
+        app.state.tenants = InMemoryTenantRegistry(
+            [
+                Tenant(
+                    id="clipped",
+                    business={"name": "Clipped Heating"},
+                    phone_numbers=("+13175580003",),
+                    greeting="Thanks for calling! How can I help?",
+                    greeting_fixture_file="assets/examples/greeting-acme-en.pcm",
+                )
+            ]
+        )
+        page = client.get("/admin", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert page.status_code == 200
+    assert "Greeting held back" not in page.text

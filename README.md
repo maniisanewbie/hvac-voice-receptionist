@@ -52,7 +52,10 @@ uv run python -m app.preflight --live
 ```
 
 The first command validates local phone configuration and reports missing
-keys/secrets without printing their values. `--auth` adds a free
+keys/secrets without printing their values. It also states the three settings that
+decide what a caller actually gets, so they cannot be missed before a deploy: whether
+call recording is on, whether outbound texting is on, and whether the prompts are in
+`product` or `demo` mode. `--auth` adds a free
 `GET /v1/models` check per enabled tenant's OpenAI key, catching expired or
 revoked keys (reported as `failed:<status>:<code>`), plus `reasoning_access`:
 that the reasoning model is available to `REALTIME_VOICE_API_KEY`. The optional `--live` command
@@ -70,7 +73,10 @@ fix the reported failure and rerun. A `401 invalid_api_key` requires replacing
 `REALTIME_VOICE_API_KEY` (or the selected tenant's key) with a valid key from the
 same OpenAI project as the SIP destination and webhook.
 
-`GET /health` is a liveness check. `GET /ready` returns 200 with
+`GET /health` is a liveness check that also reports `build`: the short commit the
+image was built from, baked in by the build (`BUILD_COMMIT`). It is `null` on a source
+checkout and on any image built without it, so a missing value means "not recorded",
+never a guessed commit. `GET /ready` returns 200 with
 `status=configured` only when the phone service is running and every enabled
 tenant has the required keys and webhook secret; otherwise 503. It exposes no
 tenant details and checks configuration only, not carrier routing or API access.
@@ -377,3 +383,8 @@ One codebase, two system-prompt sets, chosen by `PROMPT_MODE` (default `product`
 - `demo`: same agent, same safety, truthfulness and tool rules, plus a demo layer. It says once that this is a demo line and no technician will be sent, runs a normal intake for whatever scenario the caller plays, and explains the product only with the listed true facts. It greets live instead of playing the recorded product greeting.
 
 Set it per deployment (an env var, no code change). An unknown value fails at startup. Tests: `tests/test_prompt_modes.py`.
+
+Demo mode is not silent: it changes what a caller hears, so a deployment running it
+logs a warning at startup and shows "Demo mode" on the admin Today page. A shop's real
+line must run `PROMPT_MODE=product`; leaving it on `demo` means every caller is told
+this is a demo line and asked to role-play a customer.

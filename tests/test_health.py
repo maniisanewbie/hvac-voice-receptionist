@@ -13,7 +13,25 @@ async def test_health() -> None:
         response = await client.get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    body = response.json()
+    assert body["status"] == "ok"
+    # A source checkout has no baked-in commit, and that reads as null rather
+    # than a guessed build.
+    assert body.get("build") in (None, "")
+
+
+async def test_health_reports_the_build_the_image_was_made_from() -> None:
+    """One request tells an operator which commit a live container is running."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    with TestClient(app) as client:
+        app.state.settings = SimpleNamespace(build_commit="9015f60")
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "build": "9015f60"}
 
 
 def test_ready_missing_config_is_503_without_secrets() -> None:
@@ -47,3 +65,13 @@ def test_ready_checks_enabled_tenants_and_shutdown() -> None:
         app.state.phone_calls.closing = True
         assert client.get("/ready").status_code == 503
 
+
+
+def test_a_build_that_could_not_name_its_commit_reports_nothing() -> None:
+    """The Dockerfile's "unknown" default is not a build, so it must not be reported as one."""
+    from app.core.config import Settings
+
+    settings = Settings(build_commit="unknown")
+    assert settings.build_commit == ""
+    assert Settings(build_commit="  ").build_commit == ""
+    assert Settings(build_commit="9015f60").build_commit == "9015f60"

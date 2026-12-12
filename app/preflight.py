@@ -20,8 +20,10 @@ from typing import get_args
 from openai.types.live.built_in_voice import BuiltInVoice
 
 from app.core.config import DEFAULT_BUSINESS_NAME, Settings
+from app.core.sms_switch import sms_sending_allowed
 from app.tenants.models import Tenant, openai_api_key_for, openai_webhook_secret_for
 from app.tenants.registry import TenantConfigError, load_tenant_registry
+from app.voice.notice import resolve_recording_notice
 
 AUTH_CHECK_TIMEOUT_SECONDS = 15.0
 # The dashboard and the durable stores use Python 3.12 (pyproject, Dockerfile
@@ -227,6 +229,33 @@ def check_environment(settings: Settings) -> EnvContractReport:
         problems.append(f"TENANTS_FILE {settings.tenants_file} does not exist")
     if settings.webhook_only:
         notes.append("WEBHOOK_ONLY is on — only the webhook routes are exposed")
+    # The three settings that change what a caller experiences, said plainly.
+    # Recording is a decision, so it is a note; recording with no notice is not a
+    # decision anyone can defend, so that one is a problem.
+    if settings.recording_enabled:
+        if resolve_recording_notice(settings) is None:
+            problems.append(
+                "RECORDING_ENABLED is on but no readable RECORDING_NOTICE_FILE is "
+                "configured: callers would be recorded with no notice. Add the clip "
+                "or switch recording off."
+            )
+        else:
+            notes.append(
+                "call recording is ON: calls are recorded and the notice plays before "
+                "the greeting"
+            )
+    else:
+        notes.append("call recording is off")
+    notes.append(
+        "outbound texting is ON: a message can reach a real phone"
+        if sms_sending_allowed(settings)
+        else "outbound texting is off: nothing can be texted"
+    )
+    notes.append(
+        "PROMPT_MODE=demo: callers are told this is a demo line and asked to role-play a customer"
+        if settings.prompt_mode == "demo"
+        else "PROMPT_MODE=product: callers hear the shop's real receptionist"
+    )
     return EnvContractReport(not problems, problems, notes)
 
 

@@ -891,3 +891,12 @@ async def test_a_different_bought_number_is_still_flagged():
 
     assert "The setup record says the number bought was +13175550999" in page.text
     assert "configured for +13175587752" in page.text
+
+
+async def test_the_shop_page_links_to_its_own_memory_editor():
+    """The editor stays reachable, from the shop it belongs to."""
+    app, tenant = build()
+    async with client_for(app) as client:
+        page = await client.get(f"/admin/shops/{tenant.id}")
+    assert page.status_code == 200
+    assert f'href="/admin/context?tenant_id={tenant.id}"' in page.text

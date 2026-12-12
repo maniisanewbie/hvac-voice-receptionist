@@ -53,6 +53,12 @@ STATIC_DIR = Path(__file__).parent / "static"
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     app.state.settings = settings
+    if settings.prompt_mode == "demo":
+        # Demo mode is not a silent test flag: it changes what a caller hears.
+        logger.warning(
+            "PROMPT_MODE=demo: every caller is told this is the demo line and asked to "
+            "role-play a customer. Set PROMPT_MODE=product for a shop's real line."
+        )
     if settings.call_state_required and settings.call_state_database_url is None:
         raise RuntimeError("CALL_STATE_REQUIRED needs CALL_STATE_DATABASE_URL")
     if settings.call_state_database_url is not None:

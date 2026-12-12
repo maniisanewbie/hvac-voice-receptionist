@@ -393,3 +393,47 @@ async def test_reasoning_probe_requires_real_intake_updates_and_correction(monke
     assert result == {"reasoning": "passed", "voice_greeting": "missing_key"}
     assert turns == 2
 
+
+
+def test_env_check_says_what_a_caller_would_get() -> None:
+    """Recording, texting and prompt mode decide what a caller hears. Say all three."""
+    settings = Settings(realtime_voice_api_key="k", openai_webhook_secret="s")
+    report = check_environment(settings)
+    notes = " | ".join(report.notes)
+    assert "call recording is off" in notes
+    assert "outbound texting is off" in notes
+    assert "PROMPT_MODE=product" in notes
+    # Off by default is a note, never a problem: these are choices, not faults.
+    assert report.ok
+
+
+def test_env_check_warns_plainly_when_the_risky_settings_are_on(tmp_path) -> None:
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x03\x04" * 4800)
+    settings = Settings(
+        realtime_voice_api_key="k",
+        openai_webhook_secret="s",
+        recording_enabled=True,
+        recording_notice_file=str(notice),
+        sms_outbound_enabled=True,
+        prompt_mode="demo",
+    )
+    report = check_environment(settings)
+    notes = " | ".join(report.notes)
+    assert "call recording is ON" in notes
+    assert "outbound texting is ON" in notes
+    assert "PROMPT_MODE=demo" in notes
+    assert "role-play a customer" in notes
+
+
+def test_env_check_refuses_recording_with_no_notice_clip() -> None:
+    """Recording without the notice is a caller recorded in silence."""
+    settings = Settings(
+        realtime_voice_api_key="k",
+        openai_webhook_secret="s",
+        recording_enabled=True,
+    )
+    report = check_environment(settings)
+    assert not report.ok
+    assert any("RECORDING_NOTICE_FILE" in problem for problem in report.problems)
+    assert "call recording is ON" not in " | ".join(report.notes)

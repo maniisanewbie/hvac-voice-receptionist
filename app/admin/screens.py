@@ -283,8 +283,11 @@ def queue_counts(items: Iterable[QueueItem]) -> dict[str, tuple[str, int]]:
 def _verdict(tenants: int, calls_today: int | None, items: list[QueueItem], db_state: str) -> str:
     shop_word = "shop" if tenants == 1 else "shops"
     report_word = "report" if calls_today == 1 else "reports"
-    reports = (f"{calls_today} call {report_word} since midnight" if calls_today is not None
-               else "call report totals unavailable")
+    # The count is a UTC day, not the shop's day: name it, because the operator
+    # reads this line first and a shop west of UTC has calls from yesterday
+    # evening inside it.
+    reports = (f"{calls_today} call {report_word} since midnight UTC"
+               if calls_today is not None else "call report totals unavailable")
     snapshot = f"{tenants} {shop_word}, {reports}"
     if db_state == "down":
         return (
@@ -338,11 +341,54 @@ def _today_by_shop(tenants: list[Any], calls: list[Any], now: datetime) -> str:
     )
 
 
-def _deploy_marker_line(deploy_marker: str) -> str:
-    """One line an operator can act on: the value when set, plain words when not."""
-    if deploy_marker in ("", "?"):
-        return "Deploy marker not set on this build: this page cannot say which build it is."
-    return f"Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>."
+def _deploy_marker_line(deploy_marker: str, build_commit: str = "") -> str:
+    """One line an operator can act on: the value when set, plain words when not.
+
+    The build commit answers "which build is this" when the deploy marker does
+    not, so the wording never claims the page cannot say and then says it.
+    """
+    marker_set = deploy_marker not in ("", "?")
+    if build_commit:
+        built = f"Built from commit <code>{e(build_commit)}</code>."
+        if marker_set:
+            return f"Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>. {built}"
+        return f"{built} Deploy marker not set on this build."
+    if marker_set:
+        return (
+            f"Deploy marker <code>DEPLOY_BUMP={e(deploy_marker)}</code>. "
+            "Build commit not baked into this image."
+        )
+    return (
+        "Deploy marker not set on this build, and no build commit was baked in: "
+        "this page cannot say which build it is."
+    )
+
+
+def _held_greeting_line(shops: list[str]) -> str:
+    """Name the shops whose own greeting was held back, on the page they open."""
+    if not shops:
+        return ""
+    names = ", ".join(e(shop) for shop in shops)
+    return (
+        f"<strong>Greeting held back for {names}.</strong> The shop's own greeting "
+        "does not say the caller is speaking with a virtual assistant, so the "
+        "standard greeting plays instead."
+    )
+
+
+def _prompt_mode_line(prompt_mode: str) -> str:
+    """Say it plainly when every caller is being told this is a demo line.
+
+    Demo mode is not a test flag with no effect: it changes what the caller
+    hears, so it belongs on the screen an operator opens first.
+    """
+    if prompt_mode != "demo":
+        return ""
+    return (
+        "<strong>Demo mode.</strong> Every caller is told this is the demo line and "
+        "asked to role-play a customer. Set <code>PROMPT_MODE=product</code> for a "
+        "shop's real line."
+    )
 
 
 def _lights(
@@ -374,8 +420,12 @@ def _lights(
         ("Newest call record", e(age)),
     ]
     return (
-        "<table><tbody>"
-        + "".join(f'<tr><td data-label="{e(k)}">{v}</td></tr>' for k, v in rows)
+        "<table><thead><tr><th>Check</th><th>State</th></tr></thead><tbody>"
+        + "".join(
+            f'<tr><td data-label="Check">{e(k)}</td>'
+            f'<td data-label="State">{v}</td></tr>'
+            for k, v in rows
+        )
         + "</tbody></table>"
     )
 
@@ -396,6 +446,9 @@ def render_today(
     period_source: str = "source unavailable",
     recent_source: str = "",
     recording_on: bool = False,
+    prompt_mode: str = "product",
+    build_commit: str = "",
+    held_greetings: list[str] | None = None,
 ) -> str:
     """The morning screen: one page, six blocks, read in about twenty seconds."""
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -436,10 +489,14 @@ def render_today(
         'Calls can reach the carrier without a report.</p>'
     )
     if period_calls is not None:
+        # A header row, not only data-label: at desktop width the labels were
+        # hidden and the morning screen showed two bare amounts.
         money_block = (
-            '<table><tbody>'
-            f'<tr><td data-label="Today, voice estimate">{voice(calls_today)}</td></tr>'
-            f'<tr><td data-label="Month to date, voice estimate">{voice(period_calls)}</td></tr>'
+            '<table><thead><tr><th>Amount</th><th>Item</th></tr></thead><tbody>'
+            f'<tr><td data-label="Today, voice estimate">{voice(calls_today)}</td>'
+            '<td class="item">Today, voice estimate</td></tr>'
+            f'<tr><td data-label="Month to date, voice estimate">{voice(period_calls)}</td>'
+            '<td class="item">Month to date, voice estimate</td></tr>'
             '</tbody></table>'
         )
         shop_block = (
@@ -474,6 +531,8 @@ def render_today(
         )
     if any(item.shop == "All shops" and item.kind == "trial_usage_unavailable" for item in items):
         trial_note += '<p class="muted">Too many active trials to check on this page.</p>'
+    prompt_mode_line = _prompt_mode_line(prompt_mode)
+    held_greeting_line = _held_greeting_line(held_greetings or [])
     body = f"""
 <h1>Today</h1>
 <p class="muted">{e(now.strftime("%A %d %B, %H:%M"))} UTC. Read-only, as of page load.</p>
@@ -485,13 +544,15 @@ only if there are at most 12 shops and at most 50 reports for that shop. Otherwi
 recent list.</p>
 {f'<p class="muted">Recent report source: {e(recent_source)}.</p>' if recent_source else ""}
 {queue_block}
-<h2>Since midnight, by shop</h2>
+<h2>Since midnight UTC, by shop</h2>
 {shop_block}
 <h2>Money now</h2>
 {money_block}
 <h2>Lights</h2>
 {_lights(db_state, webhook_missing, last_call, now)}
-<p class="muted">{_deploy_marker_line(deploy_marker)}
+<p class="muted">{_deploy_marker_line(deploy_marker, build_commit)}
+{prompt_mode_line}
+{held_greeting_line}
 Detail behind the lights: <a href="/admin/health">Health</a>.
 The full call log: <a href="/admin/calls">Calls</a>.</p>
 <h2>Memory changes in the last 24 hours</h2>
@@ -521,7 +582,7 @@ def render_queue(
         blocks.append("<p class='muted'>Nothing else is waiting.</p>")
     for kind, (label, count) in queue_counts(items).items():
         rows = "".join(
-            f'<tr><td data-label="Shop">{e(item.shop)}</td>'
+            f'<tr><td data-label="Shop"><code>{e(item.shop)}</code></td>'
             f'<td data-label="Waiting">{e(item.age(now))}</td>'
             f'<td data-label="What happened">{e(item.line)}<br>'
             f'<a href="{item.href}">Open</a></td></tr>'
@@ -620,7 +681,8 @@ def render_health(
             )
         )
     body = (
-        "<h1>Health</h1><p class='muted'>Read-only, as of page load.</p><table><tbody>"
+        "<h1>Health</h1><p class='muted'>Read-only, as of page load.</p>"
+        "<table><thead><tr><th>Check</th><th>State</th></tr></thead><tbody>"
         + "".join(
             f'<tr><td data-label="Check">{e(name)}</td><td data-label="State">'
             f"<span class='pill {'on' if ok else 'off'}'>{e(state)}</span></td></tr>"
