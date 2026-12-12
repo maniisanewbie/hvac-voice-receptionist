@@ -32,6 +32,12 @@ COPY app ./app
 # Prepared greeting assets are inert until an approved fixture path selects one.
 COPY assets/greetings ./assets/greetings
 
+# Fail the build, not the deploy, if this image cannot import something app/
+# imports. Lazy imports inside functions count: that is how a missing asyncpg
+# once took the live line down at startup while every test stayed green.
+COPY scripts ./scripts
+RUN python scripts/check_runtime_imports.py app
+
 # The app writes JSONL state (call log, reports, appointment queue) under
 # reports/ by default; mount a volume there to survive container restarts.
 RUN useradd --system --uid 10001 --home /app appuser \
