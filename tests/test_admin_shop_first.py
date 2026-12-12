@@ -73,6 +73,50 @@ def test_the_shop_row_carries_number_enabled_and_trial(tmp_path: Path) -> None:
         assert "no number" in body  # the client shop has none
 
 
+def test_a_shop_that_cannot_answer_says_so_instead_of_enabled(tmp_path: Path) -> None:
+    """The pill has to answer "will a caller get anything", not "is a flag set"."""
+    with _client(_settings(tmp_path)) as client:
+        body = client.get("/admin", headers=AUTH_COOKIE).text
+        # The client shop is enabled, has no number and no trial.
+        assert "enabled, no number" in body
+        # The demo shop has a number and no trial end, so it answers.
+        assert "answering calls" in body
+
+
+def test_an_ended_trial_is_named_on_the_row(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    with TestClient(app) as client:
+        app.state.settings = _settings(tmp_path)
+        app.state.tenants = InMemoryTenantRegistry(
+            [
+                Tenant(
+                    id="demo",
+                    business={"name": "River City Heating & Air"},
+                    phone_numbers=("+13175587752",),
+                    trial={
+                        "started_at": datetime.now(UTC) - timedelta(days=40),
+                        "ends_at": datetime.now(UTC) - timedelta(days=5),
+                        "max_minutes": 30,
+                        "max_call_seconds": 300,
+                    },
+                )
+            ]
+        )
+        body = client.get("/admin", headers=AUTH_COOKIE).text
+        assert "enabled, trial ended" in body
+        assert "answering calls" not in body
+
+
+def test_memory_admin_sits_in_the_nav_not_in_the_intro_sentence(tmp_path: Path) -> None:
+    with _client(_settings(tmp_path)) as client:
+        body = client.get("/admin", headers=AUTH_COOKIE).text
+        assert 'href="/admin/context"' in body
+        assert body.index('href="/admin"') < body.index('href="/admin/context"')
+        # Not glued to the end of the sentence that introduces the list.
+        assert 'its queue and its money. <a href="/admin/context"' not in body
+
+
 def test_the_shop_list_keeps_the_setup_ticks_out(tmp_path: Path) -> None:
     """A manual tick list reads as "broken shop" on a page about which shops exist."""
     with _client(_settings(tmp_path)) as client:

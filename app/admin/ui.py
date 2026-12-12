@@ -115,6 +115,7 @@ ADMIN_UTILITY_TABS: tuple[tuple[str, str, str], ...] = (
     ("health", "Health", "/admin/health"),
     ("consoles", "Consoles", "/admin/consoles"),
     ("log", "Change log", "/admin/changelog"),
+    ("memory", "Memory admin", "/admin/context"),
 )
 
 

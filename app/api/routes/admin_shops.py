@@ -84,6 +84,22 @@ def _page(body: str, *, title: str = "Shops") -> str:
     return admin_shell(title, body, active="shops")
 
 
+def _state_cell(tenant: Tenant, now: datetime) -> str:
+    """Whether this shop can actually answer a call, in words.
+
+    "Enabled" is a config flag and reads as fine even when the shop has no
+    number or its trial has ended, and either of those means a caller gets
+    nothing useful. The row says the state a caller would meet.
+    """
+    if not tenant.enabled:
+        return '<span class="pill off">disabled</span>'
+    if not tenant.phone_numbers:
+        return '<span class="pill off">enabled, no number</span>'
+    if tenant.trial is not None and now >= tenant.trial.ends_at:
+        return '<span class="pill off">enabled, trial ended</span>'
+    return '<span class="pill on">answering calls</span>'
+
+
 def _trial_cell(tenant: Tenant, now: datetime) -> str:
     """The trial in one phrase, so the list answers "is this shop live"."""
     trial = tenant.trial
@@ -103,18 +119,14 @@ def _shop_rows(tenants: list[Tenant], *, now: datetime) -> str:
     rows = []
     for tenant in tenants:
         number = ", ".join(tenant.phone_numbers) or "no number"
-        enabled = (
-            '<span class="pill on">enabled</span>'
-            if tenant.enabled
-            else '<span class="pill off">disabled</span>'
-        )
+        enabled = _state_cell(tenant, now)
         rows.append(
             f"""<tr>
 <td data-label="Shop"><a href="/admin/shops/{_e(tenant.id)}">
 {_e(tenant.business.name)}</a>
 <br><span class="muted"><code>{_e(tenant.id)}</code></span></td>
 <td data-label="Number" class="muted">{_e(number)}</td>
-<td data-label="Enabled">{enabled}</td>
+<td data-label="State">{enabled}</td>
 <td data-label="Trial" class="muted">{_e(_trial_cell(tenant, now))}</td>
 <td><a href="/admin/shops/{_e(tenant.id)}/edit">Edit this shop</a></td>
 </tr>"""
@@ -208,13 +220,14 @@ async def admin_shops_page(request: Request) -> HTMLResponse:
     )
     body = f"""<h1>Shops</h1>
 <p class="muted">Everything in this panel belongs to a shop. Open one to see its
-calls, its queue and its money. <a href="/admin/context">Memory admin</a> {inbox_link}</p>
+calls, its queue and its money.</p>
 {add_shop}
 <div class="card"><table>
-<thead><tr><th>Shop</th><th>Number</th><th>Enabled</th><th>Trial</th><th>Edit</th></tr></thead>
+<thead><tr><th>Shop</th><th>Number</th><th>State</th><th>Trial</th><th>Edit</th></tr></thead>
 <tbody>{_shop_rows(tenants, now=datetime.now(UTC))}</tbody></table>
 <p class="muted">Adding a shop gives it its own number, owner number, context, clients and
-jobs. It still needs its own carrier verification before it can text anyone.</p></div>"""
+jobs. It still needs its own carrier verification before it can text anyone.</p>
+{inbox_link}</div>"""
     return HTMLResponse(_page(body), headers=dict(SECURITY_HEADERS))
 
 
