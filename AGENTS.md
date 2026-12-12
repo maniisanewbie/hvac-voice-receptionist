@@ -96,6 +96,53 @@ returns 200 immediately. In a background task: `live.sessions.accept` ->
 `live.sideband.connect(session_id=...)` -> the same `VoiceAgentBridge` + agent
 over the sideband -> `live.sessions.refer` (transfer) / `.hangup` (end).
 
+### Prompt mode is per shop
+
+`PROMPT_MODE` is the deployment default, not the last word: a tenant may carry
+`mode` (`"product"` for a real line, `"demo"` for a pitch line), and the shop's
+own value wins (`app/agent/prompts.py: prompt_mode_for`). Both the voice
+instructions and the reasoning agent's instructions resolve it per call, so one
+deployment can host a real shop and a demo line at once. The reasoning agent is
+built once per process, so its instructions come from a per-run callable
+(`app/agent/agent.py`), never from the constructor.
+
+A shop's `greeting` is used only when it names a virtual assistant; on every
+channel, including the phone path, a greeting that drops that line is replaced
+by the standard one and the miss is logged by shop id. The same rule is enforced
+when a shop is created from the admin page, which refuses the greeting and says
+what to add instead of silently playing a different one.
+
+### What the assistant already knows at call start
+
+Two bounded blocks ride in the per-turn call state (`app/agent/prompts.py`), both
+loaded once at call start and both silent when there is nothing to say:
+
+- **The caller's own memory** (`app/unified_sms/voice_context.py`): facts and a
+  short timeline for that number, shared across SMS and calls. Empty facts are
+  hydrated into the intake before the first turn.
+- **The shop's own history** (`app/unified_sms/shop_history.py`): open staff
+  requests (reference, issue, urgency, age, any unconfirmed held time) and calls
+  flagged for the owner in the last day. Capped at 5 requests, 6 flags and 1200
+  characters. Another caller's name, number and address stay out of it on
+  purpose: the model needs the job, not the other customer's contact details.
+
+Every read is filtered by `tenant_id`, so one shop's records can never surface
+on another shop's line.
+
+### Owner alerts are one channel each
+
+The owner's text and the owner's email are resolved separately in
+`reporter_for` (`app/reporting/report.py`): a shop waiting on carrier approval
+for texting still gets its alerts by email, a shop with both gets one text and
+one email, and a shop with neither still gets the plain call report. Neither
+channel sends the other's message, so a call can never email the owner twice.
+Texting stays behind `SMS_OUTBOUND_ENABLED`, which is off in the image.
+
+A shop created from the admin page arrives with a trial cap (2 days, 30 minutes,
+5 minutes a call by default, editable on the form), emergency alerts armed to the
+owner's mobile, and an owner email when one is entered: a shop nobody capped can
+burn minutes with nothing to stop it.
+
 ### Tenant routing and multitenancy
 
 - `TENANTS_FILE` unset: one implicit tenant (`DEFAULT_TENANT_ID` or "default")
