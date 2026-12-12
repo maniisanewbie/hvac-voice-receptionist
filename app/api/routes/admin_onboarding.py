@@ -29,8 +29,8 @@ from app.api.routes.admin_context import (
     _e,
     _form,
     _rate_ok,
-    _same_origin,
     _session,
+    refuse_other_origins,
 )
 from app.core.phone import normalize_e164
 from app.telephony import provisioning
@@ -641,7 +641,7 @@ def _guard(request: Request, token: str, form: dict[str, str]) -> None:
         raise HTTPException(status_code=429, detail="Too many edits; wait a minute")
     if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
         raise HTTPException(status_code=403, detail="Stale or missing form token")
-    _same_origin(request)
+    refuse_other_origins(request)
 
 
 @router.get("/admin/shops/{tenant_id}", include_in_schema=False)

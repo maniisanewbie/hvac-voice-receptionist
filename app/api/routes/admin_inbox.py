@@ -23,8 +23,8 @@ from app.api.routes.admin_context import (
     _e,
     _form,
     _rate_ok,
-    _same_origin,
     _session,
+    refuse_other_origins,
 )
 from app.sms_inbox import AMBIGUOUS, UNASSIGNED
 
@@ -158,7 +158,7 @@ async def admin_inbox_assign(request: Request) -> Response:
     form = await _form(request)
     if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
         raise HTTPException(status_code=403, detail="Stale or missing form token")
-    _same_origin(request)
+    refuse_other_origins(request)
     inbox = _inbox(request)
     item_id = form.get("item_id", "")
     tenant_id = form.get("tenant_id", "")

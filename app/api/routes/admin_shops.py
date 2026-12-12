@@ -24,8 +24,8 @@ from app.api.routes.admin_context import (
     _e,
     _form,
     _rate_ok,
-    _same_origin,
     _session,
+    refuse_other_origins,
 )
 from app.core.phone import normalize_e164
 from app.tenants.models import Tenant
@@ -227,7 +227,7 @@ async def admin_shops_create(request: Request) -> Response:
     form = await _form(request)
     if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
         raise HTTPException(status_code=403, detail="Stale or missing form token")
-    _same_origin(request)
+    refuse_other_origins(request)
     if getattr(request.app.state, "tenant_store", None) is None:
         return _no_store_page()
     store = _store(request)
@@ -291,17 +291,6 @@ async def admin_shops_create(request: Request) -> Response:
         headers=dict(SECURITY_HEADERS),
     )
 
-
-
-def _refuse_other_origins(request: Request) -> None:
-    """Refuse a form post that came from another site.
-
-    The shared `_same_origin` helper returns a boolean; every other admin write
-    route calls it and drops the result, which enforces nothing. The edit and
-    delete routes check it.
-    """
-    if not _same_origin(request):
-        raise HTTPException(status_code=403, detail="Cross-origin form post refused")
 
 
 # ------------------------------------------------------------------ edit a shop
@@ -562,7 +551,7 @@ async def admin_shops_edit(request: Request, tenant_id: str) -> Response:
     form = await _form(request)
     if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
         raise HTTPException(status_code=403, detail="Stale or missing form token")
-    _refuse_other_origins(request)
+    refuse_other_origins(request)
     if getattr(request.app.state, "tenant_store", None) is None:
         return _no_store_page()
     store = _store(request)
@@ -630,7 +619,7 @@ async def admin_shops_delete(request: Request, tenant_id: str) -> Response:
     form = await _form(request)
     if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
         raise HTTPException(status_code=403, detail="Stale or missing form token")
-    _refuse_other_origins(request)
+    refuse_other_origins(request)
     if getattr(request.app.state, "tenant_store", None) is None:
         return _no_store_page()
     store = _store(request)

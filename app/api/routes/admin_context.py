@@ -139,6 +139,24 @@ def _same_origin(request: Request) -> bool:
     return same_origin(request)
 
 
+def refuse_other_origins(request: Request) -> None:
+    """Refuse a form post that came from another site.
+
+    `same_origin` returns a boolean, and most write routes used to call it and
+    drop the result, which enforced nothing. This is the version that acts on
+    it. The refusal logs what it compared, because the ingress rewrites Host and
+    X-Forwarded-Host on some platforms and a legitimate post would then be
+    refused with no other trace.
+    """
+    if not same_origin(request):
+        logger.warning(
+            "admin write refused: origin %s did not match request hosts %s",
+            request.headers.get("origin", ""),
+            sorted(request_hosts(request)),
+        )
+        raise HTTPException(status_code=403, detail="Cross-origin form post refused")
+
+
 def _session(request: Request) -> tuple[str, str]:
     """Return (token, csrf) or raise the right HTTP error."""
     expected = _expected_token(request)

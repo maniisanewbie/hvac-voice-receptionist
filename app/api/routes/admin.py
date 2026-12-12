@@ -562,9 +562,9 @@ async def admin_login(request: Request) -> HTMLResponse | RedirectResponse:
     expected = _expected_token(request)
     if expected is None:
         raise HTTPException(status_code=404)
-    from app.api.routes.admin_context import _client, _same_origin
+    from app.api.routes.admin_context import _client, refuse_other_origins
 
-    _same_origin(request)
+    refuse_other_origins(request)
     if not _ADMIN_LOGIN_LIMIT.allow_login("admin", _client(request)):
         return HTMLResponse(
             _login_page("Too many attempts. Wait five minutes and try again."),
