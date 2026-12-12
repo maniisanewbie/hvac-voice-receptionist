@@ -28,10 +28,7 @@
       },
       "owner_email": {
         "enabled": true,
-        "address": "mani@mail.manikandanl.me",
-        "also_send_to": [
-          "itsmemanikandan25@gmail.com"
-        ]
+        "address": "mani@mail.manikandanl.me"
       },
       "emergency_alerts": {
         "enabled": true,
