@@ -566,7 +566,14 @@ async def _shop_page(
         if cards:
             numbers += f'<ul class="list">{cards}</ul>'
     live_number = tenant.owner_sms.number or "no number yet"
-    text_number = tenant.owner_sms.sms_number or "no number yet"
+    shared = normalize_e164(getattr(request.app.state.settings, "sms_shared_number", None) or "")
+    text_number = shared or tenant.owner_sms.sms_number or "no number yet"
+    shared_note = (
+        " &mdash; the same number for every shop; a text is matched to a shop by "
+        "who sent it, never by the number it was sent to"
+        if shared
+        else ""
+    )
     bought = _bought_number(
         next(
             (row["detail"] for row in rows if row["key"] == "number_bought" and row["detail"]),
@@ -662,7 +669,7 @@ system has to point at the new number, and no API can do that for them.</p></div
 <button type="submit">Attach the voice connection, set the profile and wire the
 webhook</button></form>
 <p><strong>Calls come in on {_e(live_number)}</strong></p>
-<p><strong>Texts come in on {_e(text_number)}</strong></p>
+<p><strong>Texts come in on {_e(text_number)}</strong>{shared_note}</p>
 <p class="muted">Messaging profile: {_e(tenant.owner_sms.messaging_profile_id or "none")}</p>
 {number_note}</div>
 <div class="card"><h2>Toll-free verification</h2>

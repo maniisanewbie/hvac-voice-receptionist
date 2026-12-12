@@ -9,6 +9,7 @@ outbound texts leave from the texting number.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -157,3 +158,121 @@ def test_the_owner_may_not_be_the_texting_number():
 
     with pytest.raises(ValidationError):
         shop(text_number=OWNER)
+
+
+# ------------------------------------------------- one number for every shop
+
+
+def shared_app(tenants, store, inbox):
+    from fastapi import FastAPI
+
+    from app.api.routes.unified_sms import router
+    from app.tenants.registry import InMemoryTenantRegistry
+    from app.unified_sms.agent import UnifiedSmsAgent
+
+    settings = config(
+        unified_sms_public_key=KEYS[1],
+        sms_shared_number=TEXTING,
+        sms_shared_profile_id="servicering-owner-alerts",
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.state.settings = settings
+    app.state.tenants = InMemoryTenantRegistry(tenants)
+    app.state.unified_sms_store = store
+    app.state.unified_sms_agent = UnifiedSmsAgent(settings, store)
+    app.state.sms_inbox = inbox
+    return app
+
+
+KEYS = signature_keys()
+
+
+def post_shared(app, sender: str, text: str = "START", event_id: str = "event-1"):
+    client = TestClient(app, base_url="https://testserver")
+    now = datetime.now(UTC).isoformat()
+    payload = {
+        "data": {
+            "id": event_id,
+            "event_type": "message.received",
+            "occurred_at": now,
+            "payload": {
+                "id": f"message-{event_id}",
+                "direction": "inbound",
+                "type": "SMS",
+                "from": {"phone_number": sender},
+                "to": [{"phone_number": TEXTING}],
+                "text": text,
+                "messaging_profile_id": "servicering-owner-alerts",
+                "received_at": now,
+            },
+        }
+    }
+    raw, headers = signed_message(KEYS, payload)
+    return client.post("/webhooks/unified-sms", content=raw, headers=headers)
+
+
+def two_shops():
+    from app.tenants.models import Tenant
+
+    def shop(identity, owner, number):
+        return Tenant(
+            id=identity,
+            business={"name": f"Shop {identity}"},
+            phone_numbers=(number,),
+            owner_sms={
+                "enabled": True,
+                "number": number,
+                "owner_number": owner,
+                "messaging_profile_id": f"profile-{identity}",
+            },
+        )
+
+    return [
+        shop("shop-a", "+15550001111", "+13175550001"),
+        shop("shop-b", "+15550002222", "+13175550002"),
+    ]
+
+
+def test_a_text_from_a_shops_owner_reaches_that_shop_on_the_shared_number():
+    from app.sms_inbox import InMemorySmsInbox
+    from app.unified_sms.store import InMemoryContactMemoryStore
+
+    store = InMemoryContactMemoryStore()
+    inbox = InMemorySmsInbox()
+    app = shared_app(two_shops(), store, inbox)
+    assert post_shared(app, "+15550001111").status_code == 200
+    assert messages(store), "the owner's text should have reached its shop"
+    assert {event.tenant_id for event in messages(store)} == {"shop-a"}
+    assert asyncio.run(inbox.open_count()) == 0
+
+
+def test_a_text_from_a_stranger_is_held_and_never_attributed_to_a_shop():
+    from app.sms_inbox import InMemorySmsInbox
+    from app.unified_sms.store import InMemoryContactMemoryStore
+
+    store = InMemoryContactMemoryStore()
+    inbox = InMemorySmsInbox()
+    app = shared_app(two_shops(), store, inbox)
+    response = post_shared(app, "+15559998888")
+    assert response.status_code == 200
+    assert response.json().get("held") == "unassigned"
+    assert messages(store) == []
+    assert asyncio.run(inbox.open_count()) == 1
+
+
+def test_a_text_from_a_number_two_shops_know_is_held_as_ambiguous():
+    from app.sms_inbox import InMemorySmsInbox
+    from app.unified_sms.store import InMemoryContactMemoryStore
+
+    store = InMemoryContactMemoryStore()
+    inbox = InMemorySmsInbox()
+    tenants = two_shops()
+    for tenant in tenants:
+        asyncio.run(store.upsert_contact(tenant.id, CUSTOMER, role="customer"))
+    app = shared_app(tenants, store, inbox)
+    response = post_shared(app, CUSTOMER)
+    assert response.status_code == 200
+    assert response.json().get("held") == "ambiguous"
+    assert messages(store) == []
+    assert asyncio.run(inbox.open_count()) == 1

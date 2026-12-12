@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from app.api.origin import request_hosts, same_origin
 from app.api.routes.owner_sms import verified
 from app.core.phone import normalize_e164
+from app.sms_routing import SHOP, UNASSIGNED, TextRoute, resolve_shared_text
 from app.tenants.models import Tenant
 
 router = APIRouter()
@@ -86,6 +87,50 @@ async def _sms_tenants(request: Request) -> list[Tenant]:
 def _tenant_for_destination(tenants: list[Tenant], destination: str) -> Tenant | None:
     matches = [tenant for tenant in tenants if tenant.owner_sms.sms_number == destination]
     return matches[0] if len(matches) == 1 else None
+
+
+def _shared_texting_number(settings) -> str | None:
+    raw = getattr(settings, "sms_shared_number", None)
+    return normalize_e164(raw) if raw else None
+
+
+async def _route_inbound(request: Request, tenants: list[Tenant], destination: str, source: str):
+    """Which shop a text belongs to: by number when each shop has its own, by
+    sender when every shop shares one.
+
+    With one texting number for the whole deployment the destination says nothing
+    about the shop, so the decision is made by who sent it, through the same
+    resolver the conversational agent uses: the shop whose registered owner it is,
+    or the one shop that already knows this number as a contact. Two matches are
+    ambiguous and no match is unassigned; neither is ever guessed into a shop,
+    because a wrong attribution shows one shop's calls to another shop's owner.
+    """
+    settings = request.app.state.settings
+    shared = _shared_texting_number(settings)
+    if shared is not None and destination == shared:
+        store = getattr(request.app.state, "unified_sms_store", None)
+        return await resolve_shared_text(tenants, store, source)
+    tenant = _tenant_for_destination(tenants, destination)
+    return TextRoute(SHOP, tenant=tenant) if tenant is not None else TextRoute(UNASSIGNED)
+
+
+async def _hold_unmatched(
+    request: Request, route, source: str, text: str, event_id: str, occurred_at
+) -> None:
+    """Keep a text that belongs to no single shop, and never answer it."""
+    inbox = getattr(request.app.state, "sms_inbox", None)
+    if inbox is None:
+        logger.warning("Text from %s has no shop and there is no inbox to hold it", source)
+        return
+    await inbox.add(
+        event_id,
+        source,
+        text,
+        route.kind,
+        candidates=route.candidates,
+        owners=route.owners,
+        received_at=occurred_at,
+    )
 
 
 def _allowed_source(request: Request, tenant: Tenant, source: str) -> bool:
@@ -281,17 +326,6 @@ async def unified_sms_webhook(request: Request) -> Response:
             return {"ok": True}
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, json.JSONDecodeError):
         raise HTTPException(400) from None
-    tenants = await _sms_tenants(request)
-    tenant = _tenant_for_destination(tenants, destination)
-    if tenant is None:
-        return {"ok": True}
-    if (
-        tenant.owner_sms.messaging_profile_id
-        and payload.get("messaging_profile_id") != tenant.owner_sms.messaging_profile_id
-    ):
-        return {"ok": True}
-    if not _allowed_source(request, tenant, source):
-        return {"ok": True, "skipped": "not_in_two_number_test"}
     occurred_raw = payload.get("received_at") or data.get("occurred_at")
     try:
         occurred_at = datetime.fromisoformat(str(occurred_raw).replace("Z", "+00:00"))
@@ -299,6 +333,22 @@ async def unified_sms_webhook(request: Request) -> Response:
             raise ValueError
     except (TypeError, ValueError):
         occurred_at = datetime.now(UTC)
+    tenants = await _sms_tenants(request)
+    route = await _route_inbound(request, tenants, destination, source)
+    tenant = route.tenant
+    if tenant is None:
+        await _hold_unmatched(request, route, source, text.strip(), event_id, occurred_at)
+        return {"ok": True, "held": route.kind}
+    shared = _shared_texting_number(request.app.state.settings)
+    if destination != shared and (
+        tenant.owner_sms.messaging_profile_id
+        and payload.get("messaging_profile_id") != tenant.owner_sms.messaging_profile_id
+    ):
+        # A shop's own line has to arrive on that shop's own profile. On the
+        # shared number the profile is the deployment's, not any one shop's.
+        return {"ok": True}
+    if not _allowed_source(request, tenant, source):
+        return {"ok": True, "skipped": "not_in_two_number_test"}
     result = await request.app.state.unified_sms_agent.handle_message(
         tenant,
         source=source,

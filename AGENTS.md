@@ -698,3 +698,16 @@ Telnyx ack and store=true code replaces the old startup patch behavior. Optional
 base64 greeting mounts decode in memory with size checks and fallback. No source
 files are edited at runtime. compose.yaml/Caddyfile are unlaunched future-host
 templates. An unused accidentally nested dashboard source copy was removed.
+
+## Texting is one number for every shop
+
+Every shop texts from the deployment's shared number (`SMS_SHARED_NUMBER`, with
+`SMS_SHARED_PROFILE_ID`). Calls still ring each shop's own number. Because the
+destination no longer says which shop a text is for, an inbound text is
+attributed by who sent it: the shop whose registered owner it is, or the one
+shop that already knows the number as a contact. Two matches are ambiguous and
+the owner is asked which shop; no match is held in the admin inbox as
+unassigned. A text is never guessed into a shop, because a wrong attribution
+would show one shop's calls to another shop's owner.
+
+One carrier verification of the shared number therefore covers every shop.
