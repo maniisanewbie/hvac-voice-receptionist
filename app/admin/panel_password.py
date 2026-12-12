@@ -21,7 +21,9 @@ keep accepting the old epoch until they reloaded.
 There is deliberately no reset path: no email, no recovery link, no "forgot
 password". Anyone who can reach the login page must not be able to take the
 panel. A locked-out owner asks whoever runs the deployment to change the
-password there, which puts the deploy token back in force.
+password there: the fingerprint of the deploy token is stored with the hash, so
+a token that has changed since the password was set is read as a deliberate
+reset, the stored hash is dropped, and the new token becomes the password.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ logger = logging.getLogger(__name__)
 PASSWORD_KEY = "panel_password_hash"
 SIGNING_KEY = "panel_session_key"
 EPOCH_KEY = "panel_session_epoch"
+FINGERPRINT_KEY = "panel_deploy_fingerprint"
 SESSION_TTL_SECONDS = 30 * 24 * 3600
 SESSION_VERSION = "v1"
 
@@ -143,6 +146,14 @@ class PanelPassword:
             if stored is not None and not valid_password_hash(stored):
                 logger.error("Panel password: stored hash is not readable; using the deploy token")
                 stored = None
+            fingerprint = await self._store.get(FINGERPRINT_KEY)
+            if stored is not None and self._deploy_token_changed(fingerprint):
+                logger.warning(
+                    "Panel password: the deployment token changed; it is the password again"
+                )
+                await self._store.put(PASSWORD_KEY, "")
+                stored = None
+                await self.end_sessions()
             self.stored_hash = stored
             epoch = await self._store.get(EPOCH_KEY)
             self.session_epoch = int(epoch) if epoch else 0
@@ -158,6 +169,15 @@ class PanelPassword:
             )
             self.stored_hash = None
             self.signing_key = self._fallback_key()
+
+    def _fingerprint(self) -> str:
+        return hashlib.sha256(self.deploy_token.encode()).hexdigest()
+
+    def _deploy_token_changed(self, stored: str | None) -> bool:
+        """A deploy token that moved since the password was set means a reset."""
+        if not self.deploy_token:
+            return False
+        return stored != self._fingerprint()
 
     def verify(self, provided: str) -> bool:
         """A password, against the stored hash, or the deploy token before one exists."""
@@ -218,6 +238,7 @@ class PanelPassword:
         except ValueError:
             raise ValueError("Use a password between 12 and 256 characters.") from None
         await self._store.put(PASSWORD_KEY, encoded)
+        await self._store.put(FINGERPRINT_KEY, self._fingerprint())
         self.stored_hash = encoded
         # Every browser signed in with the old password stops here; the caller
         # issues a fresh cookie so the one that made the change stays in.

@@ -156,6 +156,22 @@ def test_the_hash_is_stored_and_the_deploy_token_is_untouched(tmp_path: Path) ->
         assert not reborn.verify(TOKEN)
 
 
+def test_changing_the_deploy_token_resets_the_password(tmp_path: Path) -> None:
+    with _client(_settings(tmp_path)) as browser:
+        browser.sign_in(TOKEN)
+        panel = app.state.panel_password
+        store = panel._store
+        assert browser.change(TOKEN, NEW).status_code == 303
+        # Whoever runs the deployment changes the token: that is the recovery
+        # path the page promises, so the new token is the password again.
+        app.state.settings = _settings(tmp_path, token="a-brand-new-deploy-token")
+        reborn = PanelPassword(store, deploy_token=_token_of)
+        asyncio.run(reborn.initialize())
+        assert reborn.uses_deploy_token()
+        assert reborn.verify("a-brand-new-deploy-token")
+        assert not reborn.verify(NEW)
+
+
 def test_wrong_current_password_changes_nothing(tmp_path: Path) -> None:
     with _client(_settings(tmp_path)) as browser:
         browser.sign_in(TOKEN)
