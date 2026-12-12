@@ -20,6 +20,45 @@ logger = logging.getLogger(__name__)
 DEFAULT_TTL_SECONDS = 5.0
 
 
+def _carries_no_answer(value: object) -> bool:
+    """A value that must not overwrite what the deployment file said."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple, dict, set)):
+        return not value
+    return False
+
+
+def _merge_mapping(before: dict, after: dict) -> dict:
+    merged = dict(before)
+    for key, value in after.items():
+        current = merged.get(key)
+        if isinstance(value, dict) and isinstance(current, dict):
+            merged[key] = _merge_mapping(current, value)
+        elif _carries_no_answer(value):
+            continue
+        else:
+            merged[key] = value
+    return merged
+
+
+def merge_tenant(base: Tenant, row: dict) -> Tenant:
+    """One shop's settings, merged field by field from a stored record.
+
+    The stored row wins where it carries a value and leaves the deployment
+    file's value alone where it does not. Merging on the row as stored, not on a
+    validated Tenant, is deliberate: a validated model cannot tell a field the
+    row never mentioned from one it set to false or empty, and replacing a whole
+    record let a partial row erase an OpenAI key, a webhook secret or a number.
+    That is what turned a configured line into "not_configured" the first time
+    the database store actually worked.
+    """
+    merged = _merge_mapping(base.model_dump(mode="python"), row)
+    return Tenant.model_validate(merged)
+
+
 class DbTenantRegistry:
     def __init__(self, base: Any, store: Any, *, ttl_seconds: float = DEFAULT_TTL_SECONDS) -> None:
         self._base = base
@@ -34,7 +73,9 @@ class DbTenantRegistry:
         by_id = {tenant.id: tenant for tenant in tenants}
         for row in await self._store.list():
             tenant = Tenant.model_validate(row)
-            by_id[tenant.id] = tenant
+            existing = by_id.get(tenant.id)
+            # Field by field, never record over record: see merge_tenant.
+            by_id[tenant.id] = merge_tenant(existing, row) if existing else tenant
         merged = list(by_id.values())
         default_id: str | None = None
         if self._base is not None:
