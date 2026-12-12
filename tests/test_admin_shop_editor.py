@@ -305,6 +305,41 @@ def test_changing_the_shop_number_moves_the_texting_number_with_it():
     assert merged(app).owner_sms.number == "+15125550155"
 
 
+# ------------------------------------------------------------------ end to end
+
+
+def test_a_saved_edit_is_what_the_next_call_uses():
+    """The POST, the store, the registry and the call body, in one pass.
+
+    This is the test that says the panel is not cosmetic: after an edit, a call
+    the carrier routes to the shop's number gets the shop's new prompt, greeting
+    and voice, and the number it used before no longer resolves to it.
+    """
+    from app.voice.openai_live import build_sip_accept_session
+
+    client, _store, app = make_client()
+    response = post(
+        client,
+        instructions="Never quote a price. Always confirm the address.",
+        greeting="Thanks for calling Demo Heating. This is the virtual assistant.",
+        voice="nova",
+        shop_number="+15125550155",
+    )
+    assert response.status_code == 303
+
+    # What the call handler does first: find the shop by the number that rang.
+    assert asyncio.run(app.state.tenants.get_by_phone_number("+15125550100")) is None
+    tenant = asyncio.run(app.state.tenants.get_by_phone_number("+15125550155"))
+    assert tenant is not None
+
+    session = build_sip_accept_session(app.state.settings, tenant)
+    assert "Never quote a price. Always confirm the address." in session["instructions"]
+    assert "Extra instructions from this shop" in session["instructions"]
+    greeting = session["input"][0]["content"][0]["text"]
+    assert "This is the virtual assistant." in greeting
+    assert session["audio"]["output"]["voice"] == "nova"
+
+
 # ------------------------------------------------------------------ delete
 
 
