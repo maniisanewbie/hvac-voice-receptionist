@@ -601,7 +601,8 @@ async def _shop_page(
     trial_card = await _trial_card(request, tenant)
     body = f"""<h1>{_e(tenant.business.name)}</h1>
 <p class="muted">Shop <code>{_e(tenant.id)}</code>. Everything below is a real carrier
-call; purchases require confirming both prices.</p>
+call; purchases require confirming both prices. <a href="/admin/shops/{_e(tenant.id)}/edit">Edit
+this shop</a>: its name, numbers, owner alerts and prompt.</p>
 {_banner(result, success)}
 {message_banner}
 {_note_line(note)}

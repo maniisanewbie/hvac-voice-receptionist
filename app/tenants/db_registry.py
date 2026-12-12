@@ -12,6 +12,8 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from app.tenants.models import Tenant
 from app.tenants.registry import InMemoryTenantRegistry, TenantConfigError
 
@@ -72,10 +74,28 @@ class DbTenantRegistry:
         tenants: list[Tenant] = list(await self._base.list_tenants()) if self._base else []
         by_id = {tenant.id: tenant for tenant in tenants}
         for row in await self._store.list():
-            tenant = Tenant.model_validate(row)
-            existing = by_id.get(tenant.id)
-            # Field by field, never record over record: see merge_tenant.
-            by_id[tenant.id] = merge_tenant(existing, row) if existing else tenant
+            row_id = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(row_id, str) or not row_id:
+                raise TenantConfigError("A shop record has no shop id")
+            existing = by_id.get(row_id)
+            # A row for a shop the deployment file already describes is merged
+            # first and validated second: the row only has to carry the fields
+            # it changed, because everything it leaves out comes from the file.
+            # A row for a shop the file does not describe is the whole shop and
+            # has to validate on its own.
+            try:
+                if existing is not None:
+                    by_id[row_id] = merge_tenant(existing, row)
+                else:
+                    by_id[row_id] = Tenant.model_validate(row)
+            except ValidationError as exc:
+                details = "; ".join(
+                    f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+                    for err in exc.errors(include_url=False, include_input=False)
+                )
+                raise TenantConfigError(
+                    f"Shop record {row_id} is not a valid shop: {details}"
+                ) from exc
         merged = list(by_id.values())
         default_id: str | None = None
         if self._base is not None:
@@ -111,6 +131,17 @@ class DbTenantRegistry:
 
     async def refresh(self) -> None:
         await self._current(force=True)
+
+    async def in_deployment_file(self, tenant_id: str) -> bool:
+        """Whether the deployment file, not the shop table, is where this shop lives.
+
+        A shop the file describes cannot be deleted from the admin page: the file
+        would put it back on the next reload. The page asks this before offering
+        a delete.
+        """
+        if self._base is None:
+            return False
+        return any(tenant.id == tenant_id for tenant in await self._base.list_tenants())
 
     async def get(self, tenant_id: str) -> Tenant | None:
         return await (await self._current()).get(tenant_id)

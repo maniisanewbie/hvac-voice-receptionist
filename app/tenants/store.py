@@ -42,6 +42,9 @@ class InMemoryTenantRecordStore:
     async def upsert(self, config: dict[str, Any]) -> None:
         self._rows[str(config["id"])] = json.loads(json.dumps(config))
 
+    async def delete(self, tenant_id: str) -> bool:
+        return self._rows.pop(str(tenant_id), None) is not None
+
 
 class PostgresTenantRecordStore:
     """Durable shop records. Writes are upserts keyed by the shop id."""
@@ -93,3 +96,11 @@ class PostgresTenantRecordStore:
             )
         finally:
             await conn.close()
+
+    async def delete(self, tenant_id: str) -> bool:
+        conn = await self._connection()
+        try:
+            result = await conn.execute("DELETE FROM tenants WHERE tenant=$1", str(tenant_id))
+        finally:
+            await conn.close()
+        return result.rsplit(" ", 1)[-1] not in {"0", ""}

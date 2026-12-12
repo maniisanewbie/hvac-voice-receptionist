@@ -290,3 +290,370 @@ async def admin_shops_create(request: Request) -> Response:
         status_code=303,
         headers=dict(SECURITY_HEADERS),
     )
+
+
+
+def _refuse_other_origins(request: Request) -> None:
+    """Refuse a form post that came from another site.
+
+    The shared `_same_origin` helper returns a boolean; every other admin write
+    route calls it and drops the result, which enforces nothing. The edit and
+    delete routes check it.
+    """
+    if not _same_origin(request):
+        raise HTTPException(status_code=403, detail="Cross-origin form post refused")
+
+
+# ------------------------------------------------------------------ edit a shop
+#
+# A shop the deployment file describes can be edited without touching the file:
+# the edit is stored as a row in the shop table, and the registry merges that row
+# over the file's shop field by field. A field left blank keeps what the shop
+# already had, because that is what the merge does with a value that carries no
+# answer; the form says so rather than pretending a blank erases anything.
+
+EDIT_FIELDS = (
+    ("name", "Business name", "River City Heating & Air", "text"),
+    ("service_area", "Service area", "Round Rock and north Austin", "text"),
+    ("hours", "Hours", "Mon-Sat 8am-6pm, emergency line any time", "text"),
+    ("timezone", "Timezone", "America/Chicago", "text"),
+    ("services", "Services offered, comma separated", "AC repair, furnace repair", "text"),
+    (
+        "greeting",
+        "Greeting the assistant opens with",
+        "Hi, you have reached River City Heating and Air.",
+        "text",
+    ),
+    (
+        "instructions",
+        "Prompt: how the assistant talks and what it must not do",
+        "Warm, short sentences. Never quote a price.",
+        "textarea",
+    ),
+    ("voice", "Voice", "cedar", "text"),
+    ("shop_number", "The shop's phone number", "+15125550142", "text"),
+    ("owner_number", "The owner's own mobile", "+15125550199", "text"),
+)
+
+# Shown, never posted. Each of these either changes who answers a call, spends
+# money, or is a secret: they stay with the deployment, and the form says so.
+LOCKED_FIELDS = (
+    "OpenAI API key",
+    "OpenAI webhook secret",
+    "Owns the shared line",
+    "Enabled",
+    "Trial",
+    "Dashboard password",
+)
+
+
+def _values_of(tenant: Tenant) -> dict[str, str]:
+    """The merged view of one shop, as the form shows it."""
+    return {
+        "name": tenant.business.name,
+        "service_area": tenant.business.service_area,
+        "hours": tenant.business.hours,
+        "timezone": tenant.business.timezone,
+        "services": ", ".join(tenant.business.services),
+        "greeting": tenant.greeting,
+        "instructions": tenant.instructions,
+        "voice": tenant.voice or "",
+        "shop_number": tenant.phone_numbers[0] if tenant.phone_numbers else "",
+        "owner_number": tenant.owner_sms.owner_number or "",
+    }
+
+
+def _locked_rows(tenant: Tenant) -> str:
+    def set_or_unset(value: Any) -> str:
+        return "set" if value else "not set"
+
+    values = {
+        "OpenAI API key": set_or_unset(tenant.openai_api_key),
+        "OpenAI webhook secret": set_or_unset(tenant.openai_webhook_secret),
+        "Owns the shared line": "yes" if tenant.owns_shared_line else "no",
+        "Enabled": "yes" if tenant.enabled else "no",
+        "Trial": (
+            f"{tenant.trial.max_minutes} minutes, ends {tenant.trial.ends_at:%d %b %Y %H:%M} UTC"
+            if tenant.trial is not None
+            else "none"
+        ),
+        "Dashboard password": set_or_unset(tenant.dashboard_password_hash),
+    }
+    rows = "".join(
+        f'<tr><td data-label="Setting">{_e(label)}</td>'
+        f'<td data-label="Value" class="muted">{_e(values[label])}</td></tr>'
+        for label in LOCKED_FIELDS
+    )
+    return (
+        '<div class="card"><h2>Set at deploy time</h2>'
+        f"<table>{rows}</table>"
+        '<p class="muted">These are locked here on purpose. The keys are secrets, the '
+        "line and the trial change who answers a call and what it costs, and the "
+        "dashboard password is a hash. Change them with the deployment, not from this "
+        "page.</p></div>"
+    )
+
+
+def _edit_page(
+    tenant: Tenant,
+    values: dict[str, str],
+    csrf: str,
+    *,
+    error: str = "",
+    can_delete: bool = False,
+) -> str:
+    banner = f'<div class="banner err">{error}</div>' if error else ""
+    inputs = []
+    for key, label, placeholder, kind in EDIT_FIELDS:
+        value = _e(values.get(key, ""))
+        if kind == "textarea":
+            inputs.append(
+                f'<p><label class="muted" for="f-{key}">{label}</label>'
+                f'<textarea id="f-{key}" name="{key}" rows="6" maxlength="4000" '
+                f'placeholder="{_e(placeholder)}">{value}</textarea></p>'
+            )
+            continue
+        inputs.append(
+            f"""<p><label class="muted" for="f-{key}">{label}</label>
+<input id="f-{key}" type="text" name="{key}" value="{value}"
+ placeholder="{placeholder}" maxlength="500"></p>"""
+        )
+    delete = (
+        f'<div class="card"><h2>Delete this shop</h2>'
+        f'<form method="post" action="/admin/shops/{_e(tenant.id)}/delete">'
+        f'<input type="hidden" name="csrf" value="{csrf}">'
+        "<button type=\"submit\">Delete this shop</button></form>"
+        '<p class="muted">This shop was added here, so deleting it removes it for good. '
+        "Calls to its number stop reaching it as soon as the save lands.</p></div>"
+        if can_delete
+        else ""
+    )
+    return _page(
+        f"""<h1>Edit {_e(tenant.business.name)}</h1>
+<p class="muted">Shop <code>{_e(tenant.id)}</code>. A blank field keeps what the shop
+already has; nothing here erases a value.</p>
+{banner}
+<div class="card"><form method="post" action="/admin/shops/{_e(tenant.id)}">
+<input type="hidden" name="csrf" value="{csrf}">
+{"".join(inputs)}
+<button type="submit">Save this shop</button>
+</form>
+<p class="muted">The shop's phone number and the owner's mobile must be in full
+international form, like +15125550142. One number cannot sit on two shops.</p></div>
+{_locked_rows(tenant)}
+{delete}""",
+        title="Edit a shop",
+    )
+
+
+def _duplicate_number(tenant_id: str, number: str, others: list[Tenant]) -> str | None:
+    """The shop that already answers `number`, if any other shop does."""
+    for other in others:
+        if other.id == tenant_id:
+            continue
+        taken = set(other.phone_numbers)
+        if other.owner_sms.number:
+            taken.add(other.owner_sms.number)
+        if other.owner_sms.owner_number:
+            taken.add(other.owner_sms.owner_number)
+        if number in taken:
+            return other.business.name
+    return None
+
+
+def _edit_patch(tenant: Tenant, form: dict[str, str], others: list[Tenant]) -> dict[str, Any]:
+    """Only the fields the form actually changed, ready for the store."""
+    patch: dict[str, Any] = {}
+    business: dict[str, Any] = {}
+
+    name = form.get("name", "").strip()
+    if not name:
+        raise ValueError("A business name is required.")
+    if name != tenant.business.name:
+        business["name"] = name
+
+    for key, current in (
+        ("service_area", tenant.business.service_area),
+        ("hours", tenant.business.hours),
+        ("timezone", tenant.business.timezone),
+        ("greeting", tenant.greeting),
+        ("instructions", tenant.instructions),
+    ):
+        submitted = form.get(key, "").strip()
+        if submitted and submitted != current:
+            if key in ("greeting", "instructions"):
+                patch[key] = submitted
+            else:
+                business[key] = submitted
+
+    services = [item.strip() for item in form.get("services", "").split(",") if item.strip()]
+    if services and list(tenant.business.services) != services:
+        business["services"] = services
+
+    voice = form.get("voice", "").strip()
+    if voice and voice != (tenant.voice or ""):
+        patch["voice"] = voice
+
+    owner_sms: dict[str, Any] = {}
+    raw_shop = form.get("shop_number", "").strip()
+    if not raw_shop:
+        raise ValueError("The shop's phone number is required; it cannot be blank.")
+    shop_number = normalize_e164(raw_shop)
+    if shop_number is None:
+        raise ValueError("The shop's phone number must be a full international number.")
+    current_shop = tenant.phone_numbers[0] if tenant.phone_numbers else ""
+    if shop_number != current_shop:
+        clash = _duplicate_number(tenant.id, shop_number, others)
+        if clash is not None:
+            raise ValueError(f"{shop_number} is already used by the shop {clash}.")
+        patch["phone_numbers"] = [shop_number]
+        # The texting number has always been the shop's own number; keep them in
+        # step so a call and a text never land on different lines.
+        if tenant.owner_sms.number != shop_number:
+            owner_sms["number"] = shop_number
+
+    raw_owner = form.get("owner_number", "").strip()
+    if raw_owner:
+        owner_number = normalize_e164(raw_owner)
+        if owner_number is None:
+            raise ValueError("The owner's mobile must be a full international number.")
+        if owner_number == shop_number:
+            raise ValueError("The owner's mobile cannot be the shop's own number.")
+        if owner_number != (tenant.owner_sms.owner_number or ""):
+            owner_sms["owner_number"] = owner_number
+    if owner_sms:
+        patch["owner_sms"] = owner_sms
+    if business:
+        patch["business"] = business
+    return patch
+
+
+@router.get("/admin/shops/{tenant_id}/edit", include_in_schema=False)
+async def admin_shops_edit_page(request: Request, tenant_id: str) -> Response:
+    _token, csrf = _session(request)
+    if getattr(request.app.state, "tenant_store", None) is None:
+        return _no_store_page()
+    tenant = await request.app.state.tenants.get(tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=404)
+    from_file = await _from_deployment_file(request, tenant_id)
+    body = _edit_page(
+        tenant,
+        _values_of(tenant),
+        csrf,
+        can_delete=not from_file,
+    )
+    return HTMLResponse(body, headers=dict(SECURITY_HEADERS))
+
+
+async def _from_deployment_file(request: Request, tenant_id: str) -> bool:
+    """Whether the deployment file, not the shop table, is where this shop lives."""
+    checker = getattr(request.app.state.tenants, "in_deployment_file", None)
+    if checker is None:
+        return True
+    return bool(await checker(tenant_id))
+
+
+@router.post("/admin/shops/{tenant_id}", include_in_schema=False)
+async def admin_shops_edit(request: Request, tenant_id: str) -> Response:
+    token, _csrf_value = _session(request)
+    if not _rate_ok(f"write:{_client(request)}", WRITE_LIMIT):
+        raise HTTPException(status_code=429, detail="Too many edits; wait a minute")
+    form = await _form(request)
+    if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
+        raise HTTPException(status_code=403, detail="Stale or missing form token")
+    _refuse_other_origins(request)
+    if getattr(request.app.state, "tenant_store", None) is None:
+        return _no_store_page()
+    store = _store(request)
+    tenants = await request.app.state.tenants.list_tenants()
+    tenant = next((item for item in tenants if item.id == tenant_id), None)
+    if tenant is None:
+        raise HTTPException(status_code=404)
+    try:
+        patch = _edit_patch(tenant, form, tenants)
+    except ValueError as exc:
+        return HTMLResponse(
+            _edit_page(
+                tenant,
+                {**_values_of(tenant), **_submitted(form)},
+                _csrf(token),
+                error=str(exc),
+                can_delete=not await _from_deployment_file(request, tenant_id),
+            ),
+            status_code=400,
+            headers=dict(SECURITY_HEADERS),
+        )
+    if patch:
+        # Merge and validate exactly as the registry will, so a shop that could
+        # not be loaded is refused here with the reason instead of silently
+        # leaving the last good shop in service.
+        from app.tenants.db_registry import merge_tenant
+
+        try:
+            merge_tenant(tenant, patch)
+        except ValidationError as exc:
+            detail = "; ".join(
+                f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+                for err in exc.errors(include_url=False, include_input=False)
+            )
+            return HTMLResponse(
+                _edit_page(
+                    tenant,
+                    {**_values_of(tenant), **_submitted(form)},
+                    _csrf(token),
+                    error=f"That change could not be saved: {detail}",
+                    can_delete=not await _from_deployment_file(request, tenant_id),
+                ),
+                status_code=400,
+                headers=dict(SECURITY_HEADERS),
+            )
+        await store.upsert({"id": tenant_id, **patch})
+        refresh = getattr(request.app.state.tenants, "refresh", None)
+        if refresh is not None:
+            await refresh()
+        logger.info("shop edited: %s", tenant_id)
+    return RedirectResponse(
+        url=f"/admin/shops/{tenant_id}", status_code=303, headers=dict(SECURITY_HEADERS)
+    )
+
+
+def _submitted(form: dict[str, str]) -> dict[str, str]:
+    return {key: form.get(key, "") for key, _label, _placeholder, _kind in EDIT_FIELDS}
+
+
+@router.post("/admin/shops/{tenant_id}/delete", include_in_schema=False)
+async def admin_shops_delete(request: Request, tenant_id: str) -> Response:
+    token, _csrf_value = _session(request)
+    if not _rate_ok(f"write:{_client(request)}", WRITE_LIMIT):
+        raise HTTPException(status_code=429, detail="Too many edits; wait a minute")
+    form = await _form(request)
+    if not form.get("csrf") or not _csrf_ok(token, form["csrf"]):
+        raise HTTPException(status_code=403, detail="Stale or missing form token")
+    _refuse_other_origins(request)
+    if getattr(request.app.state, "tenant_store", None) is None:
+        return _no_store_page()
+    store = _store(request)
+    tenant = await request.app.state.tenants.get(tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=404)
+    if await _from_deployment_file(request, tenant_id):
+        return HTMLResponse(
+            _edit_page(
+                tenant,
+                _values_of(tenant),
+                _csrf(token),
+                error=(
+                    "This shop comes from the deployment file, so it cannot be deleted "
+                    "here. Deleting it means removing it from the deployment config."
+                ),
+            ),
+            status_code=400,
+            headers=dict(SECURITY_HEADERS),
+        )
+    await store.delete(tenant_id)
+    refresh = getattr(request.app.state.tenants, "refresh", None)
+    if refresh is not None:
+        await refresh()
+    logger.info("shop deleted: %s", tenant_id)
+    return RedirectResponse(url="/admin/shops", status_code=303, headers=dict(SECURITY_HEADERS))
