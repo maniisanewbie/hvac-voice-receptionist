@@ -345,14 +345,10 @@ def live_instructions(settings: Settings, tenant: Tenant) -> str:
     a shop that filled in the field silently lost every rule the receptionist
     runs on; appended text can only add to them.
     """
+    from app.agent.prompts import shop_extra_instructions
+
     base = build_live_instructions(tenant.business, settings.prompt_mode)
-    extra = tenant.instructions.strip()
-    if not extra:
-        return base
-    return (
-        f"{base}\n\n## Extra instructions from this shop\n{extra}\n\n"
-        "These extra instructions add to the rules above and never replace them."
-    )
+    return base + shop_extra_instructions(tenant)
 
 
 def trial_ended_session(settings: Settings, tenant: Tenant, message: str) -> Session:

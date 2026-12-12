@@ -233,10 +233,14 @@ class PhoneCallService:
         agent: Agent[AgentDependencies, str],
         provider: SipProvider,
         unified_store=None,
+        agents: object | None = None,
     ) -> None:
         self._settings = settings
         self._tenants = tenants
         self._agent = agent
+        # Per-shop backend agents. None keeps the single startup agent, which is
+        # what a call that cannot resolve a shop falls back to as well.
+        self._agents = agents
         self._provider = provider
         self._unified_store = unified_store
         self._closing = False
@@ -599,7 +603,11 @@ class PhoneCallService:
             caller = caller_number(call.sip_headers)
             deps = AgentDependencies(
                 settings=self._settings,
-                agent=self._agent,
+                agent=(
+                    self._agents.for_tenant(tenant)  # type: ignore[attr-defined]
+                    if self._agents is not None
+                    else self._agent
+                ),
                 business=tenant.business,
                 emergency_routing=tenant.emergency_alerts,
                 call=CallContext(

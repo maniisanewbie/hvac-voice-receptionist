@@ -144,6 +144,8 @@ async def test_signed_phone_call_over_real_sdk_websocket(
 
         monkeypatch.setattr("app.main.get_settings", lambda: settings)
         monkeypatch.setattr("app.main.create_agent", lambda _: agent)
+        # This test drives one agent end to end; the per-shop pool has its own tests.
+        monkeypatch.setattr("app.main.TenantAgents", lambda settings, agent: None)
         monkeypatch.setattr("app.main.OpenAISipProvider", lambda _: provider)
         monkeypatch.setattr("app.main.check_reasoning_model", AsyncMock())
         app = create_app()

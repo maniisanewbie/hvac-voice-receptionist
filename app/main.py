@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 
-from app.agent.agent import check_reasoning_model, create_agent
+from app.agent.agent import TenantAgents, check_reasoning_model, create_agent
 from app.api.routes import voice_gate
 from app.api.routes.admin import router as admin_router
 from app.api.routes.admin_clients import router as admin_clients_router
@@ -236,6 +236,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.agent = None
         else:
             app.state.agent = await resources.enter_async_context(create_agent(settings))
+            # One agent per shop on the same model, rebuilt when a shop's prompt
+            # changes, so a panel edit reaches the backend reasoning with no restart.
+            app.state.agents = TenantAgents(settings, app.state.agent)
             model_check = asyncio.create_task(check_reasoning_model(settings))
             resources.push_async_callback(_stop_task, model_check)
 
@@ -251,6 +254,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 settings=settings,
                 tenants=app.state.tenants,
                 agent=app.state.agent,
+                agents=getattr(app.state, "agents", None),
                 provider=provider,
                 unified_store=app.state.unified_sms_store,
             )

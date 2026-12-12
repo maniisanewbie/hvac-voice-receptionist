@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import hashlib
 import logging
 
 import httpx
@@ -12,10 +13,15 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
 from app.agent.dependencies import AgentDependencies
-from app.agent.prompts import call_context_instructions, instructions_for
+from app.agent.prompts import (
+    call_context_instructions,
+    instructions_for,
+    shop_extra_instructions,
+)
 from app.agent.speech_style import clean_spoken_reply
 from app.agent.tools import RECEPTIONIST_TOOLS
 from app.core.config import Settings
+from app.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +40,14 @@ def build_turn_prompt(message: str, dependencies: AgentDependencies) -> str:
     return f"{message}\n\n<call_state>\n{call_context_instructions(dependencies)}\n</call_state>"
 
 
+def _model_settings(settings: Settings) -> ModelSettings:
+    """Per-request model settings. Cheap, so each agent gets its own."""
+    openai_settings = OpenAIResponsesModelSettings(openai_store=False)
+    if settings.openai_reasoning_effort is not None:
+        openai_settings["openai_reasoning_effort"] = settings.openai_reasoning_effort
+    return openai_settings
+
+
 def _build_model(settings: Settings) -> tuple[Model, ModelSettings]:
     api_key = settings.realtime_voice_api_key
     if api_key is None:
@@ -42,9 +56,7 @@ def _build_model(settings: Settings) -> tuple[Model, ModelSettings]:
         )
     # Responses API; store=False keeps caller details out of OpenAI's stored
     # responses. https://developers.openai.com/api/docs/models/gpt-5.4-mini
-    openai_settings = OpenAIResponsesModelSettings(openai_store=False)
-    if settings.openai_reasoning_effort is not None:
-        openai_settings["openai_reasoning_effort"] = settings.openai_reasoning_effort
+    openai_settings = _model_settings(settings)
     # Keep the TLS session to api.openai.com warm: httpx expires idle
     # keep-alive connections after 5 s by default, and backend turns within
     # a call sit further apart than that, so every delegation would re-do
@@ -58,18 +70,84 @@ def _build_model(settings: Settings) -> tuple[Model, ModelSettings]:
     return model, openai_settings
 
 
-def create_agent(settings: Settings) -> Agent[AgentDependencies, str]:
-    """Build the HVAC receptionist agent on the OpenAI reasoning model."""
-    model, model_settings = _build_model(settings)
+def create_agent(
+    settings: Settings,
+    *,
+    tenant: Tenant | None = None,
+    model: Model | None = None,
+) -> Agent[AgentDependencies, str]:
+    """Build the HVAC receptionist agent on the OpenAI reasoning model.
+
+    With a `tenant`, the shop's own prompt is appended to the platform prompt,
+    never substituted for it, using the same builder the voice session uses.
+    Pass an existing `model` to reuse one HTTP client across shops.
+    """
+    if model is None:
+        model, model_settings = _build_model(settings)
+    else:
+        # A shared model keeps one HTTP client for the whole process, so a
+        # per-shop agent costs no extra connection.
+        model_settings = _model_settings(settings)
+    instructions = instructions_for(settings.prompt_mode)
+    if tenant is not None:
+        instructions += shop_extra_instructions(tenant)
     return Agent(
         model,
         name="hvac_receptionist_agent",
-        instructions=instructions_for(settings.prompt_mode),
+        instructions=instructions,
         deps_type=AgentDependencies,
         output_type=str,
         tools=RECEPTIONIST_TOOLS,
         model_settings=model_settings,
     )
+
+
+class TenantAgents:
+    """One backend agent per shop, rebuilt when that shop's own prompt changes.
+
+    Isolation is by construction: the cache key is the shop id plus a
+    fingerprint of that shop's prompt text, and the agent is built from that
+    shop's text alone. A lookup for one shop can only ever return an object
+    keyed to that shop, so two calls running at once for different shops cannot
+    share an agent or leak instructions into each other. The model, and so the
+    HTTP client, is shared across shops; only the instructions differ, so a new
+    shop costs no connection.
+
+    An edit changes the fingerprint, which misses the cache and builds a new
+    agent on the next call, with no restart. The old entry for that shop is
+    dropped at the same time, so entries cannot pile up.
+
+    Any failure falls back to the startup agent, so a call that cannot resolve a
+    tenant, or cannot build a shop agent, behaves exactly as it does today.
+    """
+
+    def __init__(self, settings: Settings, fallback: Agent[AgentDependencies, str]) -> None:
+        self._settings = settings
+        self._fallback = fallback
+        self._by_key: dict[tuple[str, str], Agent[AgentDependencies, str]] = {}
+
+    def _instructions(self, tenant: Tenant) -> str:
+        return instructions_for(self._settings.prompt_mode) + shop_extra_instructions(tenant)
+
+    def for_tenant(self, tenant: Tenant | None) -> Agent[AgentDependencies, str]:
+        if tenant is None:
+            return self._fallback
+        try:
+            key = (tenant.id, hashlib.sha256(self._instructions(tenant).encode()).hexdigest())
+            cached = self._by_key.get(key)
+            if cached is not None:
+                return cached
+            agent = create_agent(self._settings, tenant=tenant, model=self._fallback.model)
+        except Exception as exc:
+            logger.warning(
+                "Per-shop agent unavailable for %s (%s); using the platform agent",
+                getattr(tenant, "id", "?"),
+                type(exc).__name__,
+            )
+            return self._fallback
+        self._by_key = {k: v for k, v in self._by_key.items() if k[0] != tenant.id}
+        self._by_key[key] = agent
+        return agent
 
 
 def _starts_turn(message: ModelMessage) -> bool:

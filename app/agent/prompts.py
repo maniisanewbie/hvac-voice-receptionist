@@ -100,6 +100,22 @@ will cover that.
 PROMPT_MODES = ("product", "demo")
 
 
+def shop_extra_instructions(tenant: object) -> str:
+    """The shop's own prompt text, as both the voice session and the backend use it.
+
+    One builder so the two paths cannot drift: whatever the operator types in
+    the panel is the same text a caller's voice session and the backend
+    reasoning run against.
+    """
+    extra = (getattr(tenant, "instructions", "") or "").strip()
+    if not extra:
+        return ""
+    return (
+        f"\n\n## Extra instructions from this shop\n{extra}\n\n"
+        "These extra instructions add to the rules above and never replace them."
+    )
+
+
 def instructions_for(mode: str = "product") -> str:
     """Reasoning-agent instructions for a prompt mode. Unknown modes fail loudly."""
     if mode == "product":

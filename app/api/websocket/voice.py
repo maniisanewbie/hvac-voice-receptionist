@@ -73,6 +73,9 @@ async def get_agent_dependencies(
     agent = websocket.app.state.agent
     if agent is None:
         return None
+    pool = getattr(websocket.app.state, "agents", None)
+    if pool is not None:
+        agent = pool.for_tenant(tenant)
     return AgentDependencies(
         settings=websocket.app.state.settings,
         agent=agent,
