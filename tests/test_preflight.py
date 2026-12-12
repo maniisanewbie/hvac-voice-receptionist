@@ -5,7 +5,10 @@ from app.tenants.models import Tenant
 
 
 def test_preflight_reports_missing_keys_without_secret_values() -> None:
-    tenant = Tenant(id="default", business=BusinessProfile(name="Example HVAC"))
+    tenant = Tenant(
+        id="default", business=BusinessProfile(name="Example HVAC"),
+        phone_numbers=("+15555550001",),
+    )
     report = check_phone_configuration(Settings(), [tenant])
     assert not report.configured
     assert len(report.blockers) == 3
@@ -16,6 +19,7 @@ def test_tenant_credentials_satisfy_readiness_without_platform_keys() -> None:
     tenant = Tenant(
         id="acme",
         business=BusinessProfile(name="Acme"),
+        phone_numbers=("+15555550001",),
         openai_api_key="PRIVATE_OPENAI_KEY",
         openai_webhook_secret="PRIVATE_WEBHOOK_SECRET",
     )
@@ -31,7 +35,10 @@ def test_tenant_credentials_satisfy_readiness_without_platform_keys() -> None:
 def test_disabled_tenants_do_not_block_enabled_tenant() -> None:
     tenants = [
         Tenant(id="disabled", business=BusinessProfile(name="A"), enabled=False),
-        Tenant(id="enabled", business=BusinessProfile(name="B")),
+        Tenant(
+            id="enabled", business=BusinessProfile(name="B"),
+            phone_numbers=("+15555550002",),
+        ),
     ]
     report = check_phone_configuration(
         Settings(realtime_voice_api_key="test", openai_webhook_secret="test"),
@@ -83,11 +90,17 @@ def test_own_secret_warns_about_per_tenant_webhook_path() -> None:
 
 
 def test_unknown_voice_warns_but_does_not_block() -> None:
-    tenant = Tenant(id="acme", business=BusinessProfile(name="Acme"), voice="notavoice")
+    tenant = Tenant(
+        id="acme", business=BusinessProfile(name="Acme"), voice="notavoice",
+        phone_numbers=("+15555550001",),
+    )
     report = check_phone_configuration(_configured_settings(), [tenant])
     assert report.configured
     assert any("voice 'notavoice' is not a known built-in voice" in w for w in report.warnings)
-    known = Tenant(id="acme", business=BusinessProfile(name="Acme"), voice="marin")
+    known = Tenant(
+        id="acme", business=BusinessProfile(name="Acme"), voice="marin",
+        phone_numbers=("+15555550001",),
+    )
     report = check_phone_configuration(_configured_settings(), [known])
     assert not any("built-in voice" in w for w in report.warnings)
 
@@ -437,3 +450,50 @@ def test_env_check_refuses_recording_with_no_notice_clip() -> None:
     assert not report.ok
     assert any("RECORDING_NOTICE_FILE" in problem for problem in report.problems)
     assert "call recording is ON" not in " | ".join(report.notes)
+
+
+def test_a_second_record_with_no_number_does_not_unconfigure_the_line() -> None:
+    """A prospect record with no line of its own must not take the line down.
+
+    This is the shape the live deployment has: one shop with the number, one
+    record with none. Every call on the number resolves by the number dialled,
+    so the line is answerable and /ready must say configured.
+    """
+    tenants = [
+        Tenant(
+            id="demo", business=BusinessProfile(name="River City Heating & Air"),
+            phone_numbers=("+13175587752",), owns_shared_line=False,
+        ),
+        Tenant(id="prospect", business=BusinessProfile(name="Placeholder Heating & Air")),
+    ]
+    report = check_phone_configuration(_configured_settings(), tenants)
+    assert report.configured, report.blockers
+    assert any("refused rather than answered as another shop" in w for w in report.warnings)
+
+
+def test_a_line_where_no_shop_can_be_attributed_is_not_configured() -> None:
+    """Two enabled shops, neither with a number or a project id: nothing can route.
+
+    One shop alone is different and stays configured, because the only enabled
+    shop answers every call; that case is pinned by the test below.
+    """
+    tenants = [
+        Tenant(id="a", business=BusinessProfile(name="A")),
+        Tenant(id="b", business=BusinessProfile(name="B")),
+    ]
+    report = check_phone_configuration(_configured_settings(), tenants)
+    assert not report.configured
+    assert any("No enabled shop can receive a call" in b for b in report.blockers)
+
+
+def test_a_single_enabled_shop_without_a_number_is_still_configured() -> None:
+    """The only shop answers every call, so the line is answerable."""
+    tenant = Tenant(id="acme", business=BusinessProfile(name="Acme"))
+    assert check_phone_configuration(_configured_settings(), [tenant]).configured
+
+
+def test_a_shop_with_its_own_project_id_alone_is_enough() -> None:
+    tenant = Tenant(
+        id="acme", business=BusinessProfile(name="Acme"), openai_project_id="proj_abc12345"
+    )
+    assert check_phone_configuration(_configured_settings(), [tenant]).configured
