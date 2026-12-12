@@ -230,8 +230,8 @@ def check_environment(settings: Settings) -> EnvContractReport:
     if settings.webhook_only:
         notes.append("WEBHOOK_ONLY is on — only the webhook routes are exposed")
     # The three settings that change what a caller experiences, said plainly.
-    # They are notes, not problems: each is a decision someone makes on purpose,
-    # and this report's job is to make the current answer impossible to miss.
+    # Recording is a decision, so it is a note; recording with no notice is not a
+    # decision anyone can defend, so that one is a problem.
     if settings.recording_enabled:
         if resolve_recording_notice(settings) is None:
             problems.append(

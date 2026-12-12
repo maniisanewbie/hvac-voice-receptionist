@@ -65,3 +65,13 @@ def test_ready_checks_enabled_tenants_and_shutdown() -> None:
         app.state.phone_calls.closing = True
         assert client.get("/ready").status_code == 503
 
+
+
+def test_a_build_that_could_not_name_its_commit_reports_nothing() -> None:
+    """The Dockerfile's "unknown" default is not a build, so it must not be reported as one."""
+    from app.core.config import Settings
+
+    settings = Settings(build_commit="unknown")
+    assert settings.build_commit == ""
+    assert Settings(build_commit="  ").build_commit == ""
+    assert Settings(build_commit="9015f60").build_commit == "9015f60"
