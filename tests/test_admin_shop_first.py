@@ -59,7 +59,7 @@ def test_the_landing_page_is_the_shop_list(tmp_path: Path) -> None:
         # With no shop store the page says so instead of offering a form that
         # cannot save; the store-backed case is covered in the editor tests.
         assert "cannot be added here" in body
-        assert "/admin/shops/demo/edit" in body
+        assert "/admin/shops/demo#edit" in body
         # The dashboard is no longer the front door.
         assert "Waiting for you" not in body
 
@@ -108,12 +108,9 @@ def test_an_ended_trial_is_named_on_the_row(tmp_path: Path) -> None:
         assert "answering calls" not in body
 
 
-def test_memory_admin_sits_in_the_nav_not_in_the_intro_sentence(tmp_path: Path) -> None:
+def test_memory_admin_is_not_glued_to_the_intro_sentence(tmp_path: Path) -> None:
     with _client(_settings(tmp_path)) as client:
         body = client.get("/admin", headers=AUTH_COOKIE).text
-        assert 'href="/admin/context"' in body
-        assert body.index('href="/admin"') < body.index('href="/admin/context"')
-        # Not glued to the end of the sentence that introduces the list.
         assert 'its queue and its money. <a href="/admin/context"' not in body
 
 
@@ -133,11 +130,13 @@ def test_today_still_exists_but_is_not_the_front_door(tmp_path: Path) -> None:
         assert "Waiting for you" in page.text
 
 
-def test_shops_is_the_first_tab_and_today_sits_below_it(tmp_path: Path) -> None:
+def test_the_only_menu_item_is_the_shop_list(tmp_path: Path) -> None:
+    """One level: the shop list. Everything else is inside a shop page."""
     with _client(_settings(tmp_path)) as client:
         body = client.get("/admin", headers=AUTH_COOKIE).text
-        assert body.index('href="/admin"') < body.index('href="/admin/today"')
         assert 'class="tab on" href="/admin"' in body
+        for gone in ("/admin/today", "/admin/queue", "/admin/money", "/admin/health"):
+            assert f'href="{gone}"' not in body, gone
 
 
 def test_the_landing_page_still_needs_the_cookie(tmp_path: Path) -> None:
@@ -177,8 +176,9 @@ def test_an_unknown_shop_is_a_404_on_every_scoped_page(tmp_path: Path) -> None:
             assert client.get(f"/admin/shops/nope/{path}", headers=AUTH_COOKIE).status_code == 404
 
 
-def test_the_shop_page_links_to_its_own_calls_queue_and_money(tmp_path: Path) -> None:
+def test_the_shop_page_carries_its_calls_queue_and_money_inline(tmp_path: Path) -> None:
+    """The shop page is the whole shop; nobody has to leave it to see the rest."""
     with _client(_settings(tmp_path)) as client:
         body = client.get("/admin/shops/demo", headers=AUTH_COOKIE).text
-        for path in ("calls", "queue", "money"):
-            assert f"/admin/shops/demo/{path}" in body
+        for heading in ("<h2>Calls</h2>", "<h2>Queue</h2>", "<h2>Money</h2>", '<h2 id="edit">'):
+            assert heading in body, heading

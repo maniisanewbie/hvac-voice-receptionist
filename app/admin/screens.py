@@ -565,7 +565,7 @@ sign-ins are not logged here.</p>
 
 def render_queue(
     items: list[QueueItem], *, now: datetime, inbox_error: str = "", inbox_off: bool = False,
-    source: str = "", scope_line: str = "",
+    source: str = "", scope_line: str = "", embed: bool = False,
 ) -> str:
     """Everything waiting for a person, oldest first, grouped by kind.
 
@@ -574,15 +574,16 @@ def render_queue(
     """
     source_note = f'<p class="muted">Report source: {e(source)}.</p>' if source else ""
     if not items and not inbox_error and not inbox_off:
-        return admin_shell(
-            "Queue",
+        empty = (
             "<h1>Queue</h1>"
             + scope_line
             + "<p class='muted'>Nothing is waiting. Rows appear here on their own"
             " from recent saved reports, unassigned texts and unfinished requests."
-            " This is not a carrier traffic check.</p>" + source_note,
-            active="queue",
+            " This is not a carrier traffic check.</p>" + source_note
         )
+        if embed:
+            return empty.replace("<h1>Queue</h1>", "<h2>Queue</h2>", 1)
+        return admin_shell("Queue", empty, active="queue")
     blocks: list[str] = []
     if not items:
         blocks.append("<p class='muted'>Nothing else is waiting.</p>")
@@ -617,6 +618,8 @@ def render_queue(
         " fold away after"
         f" {QUEUE_DECAY_DAYS} days.</p>" + source_note + "".join(blocks)
     )
+    if embed:
+        return body.replace("<h1>Queue</h1>", "<h2>Queue</h2>", 1)
     return admin_shell("Queue", body, active="queue")
 
 
@@ -736,7 +739,8 @@ def render_consoles(tenants: list[Any], *, admin_url: str, webhook_url: str) -> 
 
 
 def render_calls(
-    calls: list[Any], *, source: str, now: datetime, focus: str = "", scope_line: str = ""
+    calls: list[Any], *, source: str, now: datetime, focus: str = "", scope_line: str = "",
+    embed: bool = False,
 ) -> str:
     """The call log: the record read most, so it keeps its own page.
 
@@ -782,4 +786,6 @@ def render_calls(
             else "<p class='muted'>No calls recorded in the current data source.</p>"
         )
     )
+    if embed:
+        return body.replace("<h1>Calls</h1>", "<h2>Calls</h2>", 1)
     return admin_shell("Calls", body, active="calls")

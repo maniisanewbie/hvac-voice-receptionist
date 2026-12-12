@@ -128,7 +128,7 @@ def _shop_rows(tenants: list[Tenant], *, now: datetime) -> str:
 <td data-label="Number" class="muted">{_e(number)}</td>
 <td data-label="State">{enabled}</td>
 <td data-label="Trial" class="muted">{_e(_trial_cell(tenant, now))}</td>
-<td><a href="/admin/shops/{_e(tenant.id)}/edit">Edit this shop</a></td>
+<td><a href="/admin/shops/{_e(tenant.id)}#edit">Edit this shop</a></td>
 </tr>"""
         )
     if not rows:
@@ -403,7 +403,7 @@ def _locked_rows(tenant: Tenant) -> str:
     )
 
 
-def _edit_page(
+def _edit_card(
     tenant: Tenant,
     values: dict[str, str],
     csrf: str,
@@ -411,6 +411,7 @@ def _edit_page(
     error: str = "",
     can_delete: bool = False,
 ) -> str:
+    """The edit form as a block, so the shop page can carry it inline."""
     banner = f'<div class="banner err">{error}</div>' if error else ""
     inputs = []
     for key, label, placeholder, kind in EDIT_FIELDS:
@@ -437,10 +438,9 @@ def _edit_page(
         if can_delete
         else ""
     )
-    return _page(
-        f"""<h1>Edit {_e(tenant.business.name)}</h1>
-<p class="muted">Shop <code>{_e(tenant.id)}</code>. A blank field keeps what the shop
-already has; nothing here erases a value.</p>
+    return f"""<h2 id="edit">Edit this shop</h2>
+<p class="muted">A blank field keeps what the shop already has; nothing here erases a
+value.</p>
 {banner}
 <div class="card"><form method="post" action="/admin/shops/{_e(tenant.id)}">
 <input type="hidden" name="csrf" value="{csrf}">
@@ -450,7 +450,23 @@ already has; nothing here erases a value.</p>
 <p class="muted">The shop's phone number and the owner's mobile must be in full
 international form, like +15125550142. One number cannot sit on two shops.</p></div>
 {_locked_rows(tenant)}
-{delete}""",
+{delete}"""
+
+
+def _edit_page(
+    tenant: Tenant,
+    values: dict[str, str],
+    csrf: str,
+    *,
+    error: str = "",
+    can_delete: bool = False,
+) -> str:
+    """The standalone editor, kept for a direct link."""
+    return _page(
+        f"<h1>Edit {_e(tenant.business.name)}</h1>"
+        + _edit_card(
+            tenant, values, csrf, error=error, can_delete=can_delete
+        ),
         title="Edit a shop",
     )
 

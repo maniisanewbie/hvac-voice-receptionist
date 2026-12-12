@@ -431,7 +431,7 @@ def test_page_renders_dark_and_escapes_values():
     assert "#0e1116" in body  # dark theme
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body
     assert "<script>alert(1)</script>" not in body
-    assert "Change log" in body and "Shop memory" in body
+    assert "Shop memory" in body
 
 
 def test_writes_require_the_form_token():

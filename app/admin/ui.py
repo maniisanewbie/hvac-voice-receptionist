@@ -101,22 +101,15 @@ ul.list { list-style:none; padding:0; margin:0; }
 
 # Five screens, in the order a day uses them. Everything the old eleven-area
 # nav offered is reached from one of these, or from a shop.
-# The panel is built around shops: the shop list is the front door and the only
-# primary tab. Everything else is a view of a shop, so it sits on the second row.
+# One menu, one level: the shop list. Every other screen still exists as a route,
+# but a shop page carries its own calls, queue and money, so nothing else needs
+# to be a menu item.
 ADMIN_TABS: tuple[tuple[str, str, str], ...] = (
     ("shops", "Shops", "/admin"),
 )
 
-# Every screen below the line still exists, but none of them is the landing page.
-ADMIN_UTILITY_TABS: tuple[tuple[str, str, str], ...] = (
-    ("today", "Today", "/admin/today"),
-    ("queue", "Queue", "/admin/queue"),
-    ("money", "Money", "/admin/money"),
-    ("health", "Health", "/admin/health"),
-    ("consoles", "Consoles", "/admin/consoles"),
-    ("log", "Change log", "/admin/changelog"),
-    ("memory", "Memory admin", "/admin/context"),
-)
+# Kept empty on purpose. The routes behind these names still work.
+ADMIN_UTILITY_TABS: tuple[tuple[str, str, str], ...] = ()
 
 
 CLIENT_TABS: tuple[tuple[str, str, str], ...] = (
@@ -161,6 +154,8 @@ def shell(
 def admin_shell(title: str, body: str, *, active: str = "", subtitle: str = "") -> str:
     """The admin chrome: the shop list, then every view of a shop below it."""
     page = shell(title, body, active=active, subtitle=subtitle, tabs=ADMIN_TABS)
+    if not ADMIN_UTILITY_TABS:
+        return page
     utility = _tabs(ADMIN_UTILITY_TABS, active, None).replace(
         'class="tabs"', 'class="tabs secondary"', 1
     )

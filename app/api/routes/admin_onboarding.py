@@ -599,13 +599,54 @@ async def _shop_page(
         'store and a carrier key.</p>'
     )
     trial_card = await _trial_card(request, tenant)
+    # This page is the whole shop. Everything about it lives here, so nobody has
+    # to leave the shop to see its calls, its queue or its money.
+    from app.admin.screens import render_calls, render_queue
+    from app.api.routes.admin import _gather
+    from app.api.routes.admin_money import money_body
+    from app.api.routes.admin_shops import (
+        _edit_card,
+        _from_deployment_file,
+        _state_cell,
+        _trial_cell,
+        _values_of,
+    )
+
+    panel = await _gather(request, request.app.state.settings, queue_evidence=True)
+    shop_calls = [call for call in panel.calls if getattr(call, "tenant_id", "") == tenant.id]
+    shop_items = [item for item in panel.items if item.shop == tenant.id]
+    calls_html = render_calls(
+        shop_calls, source=panel.call_source, now=panel.now, embed=True
+    )
+    queue_html = render_queue(
+        shop_items,
+        now=panel.now,
+        inbox_error=panel.inbox_error,
+        inbox_off=panel.inbox_off,
+        source=panel.call_source,
+        embed=True,
+    )
+    money_html, _money_shop = await money_body(request, tenant.id)
+    money_html = money_html.replace("<h1>Money</h1>", "<h2>Money</h2>", 1)
+    state_line = (
+        f'<p class="muted">{_state_cell(tenant, panel.now)} '
+        f'&middot; {_e(live_number)} &middot; {_e(_trial_cell(tenant, panel.now))}</p>'
+    )
+    edit_html = _edit_card(
+        tenant,
+        _values_of(tenant),
+        csrf,
+        can_delete=not await _from_deployment_file(request, tenant.id),
+    )
     body = f"""<h1>{_e(tenant.business.name)}</h1>
-<p class="muted">Shop <code>{_e(tenant.id)}</code>. Everything below is a real carrier
-call; purchases require confirming both prices. <a href="/admin/shops/{_e(tenant.id)}/edit">Edit
-this shop</a>: its name, numbers, owner alerts and prompt.</p>
-<p class="muted"><a href="/admin/shops/{_e(tenant.id)}/calls">This shop's calls</a> &middot;
-<a href="/admin/shops/{_e(tenant.id)}/queue">its queue</a> &middot;
-<a href="/admin/shops/{_e(tenant.id)}/money">its money</a></p>
+{state_line}
+{edit_html}
+{calls_html}
+{queue_html}
+{money_html}
+<h2>Carrier setup</h2>
+<p class="muted">Everything below is a real carrier call; purchases require confirming
+both prices.</p>
 {_banner(result, success)}
 {message_banner}
 {_note_line(note)}

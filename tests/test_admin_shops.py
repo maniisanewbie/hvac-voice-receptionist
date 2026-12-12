@@ -288,7 +288,7 @@ def test_the_shop_row_names_the_voice_number_and_the_texting_number_separately()
     rows = _shop_rows([tenant], now=datetime.now(UTC))
     assert "+15125550100" in rows
     assert "no voice number" not in rows
-    assert "/admin/shops/demo/edit" in rows
+    assert "/admin/shops/demo#edit" in rows
 
 
 def test_a_shop_with_no_number_at_all_says_so():

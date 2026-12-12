@@ -147,9 +147,8 @@ def test_today_names_the_shops_and_is_reachable_from_the_nav(tmp_path: Path) -> 
         assert "call report totals unavailable" in response.text
         assert "without a report" in response.text
         assert "Reached a person" not in response.text
-        # The nav, and none of the retired eleven-area nav.
-        for href in ("/admin/queue", "/admin", "/admin/money", "/admin/health"):
-            assert f'href="{href}"' in response.text
+        # One menu item: the shop list.
+        assert 'href="/admin"' in response.text
         for gone in ("/admin/verifications", "/admin/numbers", "/admin/clients"):
             assert f'href="{gone}"' not in response.text
 

@@ -55,6 +55,15 @@ def _table(rows: list[tuple[str, str, str]]) -> str:
 
 @router.get("/admin/money", include_in_schema=False)
 async def money_page(request: Request, tenant_id: str = "") -> HTMLResponse:
+    body, shop = await money_body(request, tenant_id)
+    return HTMLResponse(
+        admin_shell("Money", body, active="money", subtitle=shop),
+        headers=dict(SECURITY_HEADERS),
+    )
+
+
+async def money_body(request: Request, tenant_id: str = "") -> tuple[str, str]:
+    """The money section for one shop, without the page around it."""
     _session(request)
     if not _rate_ok(f"read:{_client(request)}", READ_LIMIT):
         raise HTTPException(status_code=429)
@@ -138,7 +147,4 @@ The exact charges are on the Telnyx and OpenAI dashboards.</p>
 {nothing_note}
 {_table(rows)}
 <p class="muted">Checked {_e(now.strftime("%d %b, %Y %I:%M %p UTC"))}.</p>"""
-    return HTMLResponse(
-        admin_shell("Money", body, active="money", subtitle=chosen.id),
-        headers=dict(SECURITY_HEADERS),
-    )
+    return body, chosen.id

@@ -30,7 +30,7 @@ def test_shell_carries_the_shared_styles_and_every_tab() -> None:
 
 
 def test_shell_marks_the_active_tab_once() -> None:
-    page = admin_shell("Queue", "<h1>Queue</h1>", active="queue")
+    page = admin_shell("Shops", "<h1>Shops</h1>", active="shops")
     assert page.count('class="tab on"') == 1
     assert 'aria-current="page"' in page
 
