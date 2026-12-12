@@ -105,13 +105,32 @@ class CompositeCallReporter:
 
 
 def reporter_for(tenant: Tenant | None, settings: Settings) -> CallReporter:
-    base = _base_reporter_for(tenant, settings)
-    if tenant is None or not tenant.owner_sms.enabled or not tenant.owner_sms.summaries:
-        return base
-    from app.reporting.sms import SmsCallReporter
+    """Every alert channel this shop has turned on, plus the platform sinks.
 
-    sms = SmsCallReporter(tenant, settings)
-    return sms if isinstance(base, NoCallReporter) else CompositeCallReporter([base, sms])
+    The owner-text route and the owner-email route are resolved separately: a
+    shop still waiting on carrier approval for texting still gets its alerts by
+    email, and a shop that wants neither still gets the plain call report.
+    """
+    base = _base_reporter_for(tenant, settings)
+    owner_reports: list[CallReporter] = []
+    if tenant is not None and tenant.owner_sms.enabled and tenant.owner_sms.summaries:
+        from app.reporting.sms import SmsCallReporter
+
+        owner_reports.append(SmsCallReporter(tenant, settings))
+    if (
+        tenant is not None
+        and getattr(tenant, "owner_email", None) is not None
+        and tenant.owner_email.enabled
+        and tenant.owner_email.alerts
+    ):
+        from app.reporting.email import OwnerEmailReporter
+
+        owner_reports.append(OwnerEmailReporter(tenant, settings))
+    if not owner_reports:
+        return base
+    if isinstance(base, NoCallReporter):
+        return owner_reports[0] if len(owner_reports) == 1 else CompositeCallReporter(owner_reports)
+    return CompositeCallReporter([base, *owner_reports])
 
 
 def _base_reporter_for(tenant: Tenant | None, settings: Settings) -> CallReporter:

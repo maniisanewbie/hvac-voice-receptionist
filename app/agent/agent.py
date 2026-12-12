@@ -5,7 +5,7 @@ import logging
 
 import httpx
 from openai import AsyncOpenAI
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -17,6 +17,7 @@ from app.agent.prompts import (
     call_context_instructions,
     instructions_for,
     shop_extra_instructions,
+    shop_instructions,
 )
 from app.agent.speech_style import clean_spoken_reply
 from app.agent.tools import RECEPTIONIST_TOOLS
@@ -88,9 +89,14 @@ def create_agent(
         # A shared model keeps one HTTP client for the whole process, so a
         # per-shop agent costs no extra connection.
         model_settings = _model_settings(settings)
-    instructions = instructions_for(settings.prompt_mode)
-    if tenant is not None:
-        instructions += shop_extra_instructions(tenant)
+    # The prompt is baked in per agent, which is safe because a shop gets its
+    # own agent (see TenantAgents below): the platform prompt for the mode that
+    # applies to this shop, then that shop's own notes appended to it.
+    instructions = (
+        shop_instructions(tenant, settings)
+        if tenant is not None
+        else instructions_for(settings.prompt_mode)
+    )
     return Agent(
         model,
         name="hvac_receptionist_agent",

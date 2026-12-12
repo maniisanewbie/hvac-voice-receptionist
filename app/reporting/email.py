@@ -312,6 +312,32 @@ async def send_owner_email(
     return overall
 
 
+class OwnerEmailReporter:
+    """Emails the shop's owner alert for each finished call.
+
+    Deliberately independent of the owner-text route: a shop whose texting is
+    still waiting on carrier approval has to hear about a call some other way,
+    and tying the email to the text route meant neither one worked until the
+    approval landed.
+    """
+
+    def __init__(self, tenant, settings) -> None:
+        self.tenant, self.settings = tenant, settings
+
+    async def report(self, report) -> str:
+        if report.tenant_id != self.tenant.id:
+            return "held_tenant"
+        route = getattr(self.tenant, "owner_email", None)
+        if route is None or not route.enabled or not route.alerts:
+            return "disabled"
+        subject, body = alert_email(report, None)
+        status = await send_owner_email(
+            self.settings, self.tenant, "summary:" + report.call_id, subject, body
+        )
+        report.delivery_status["email"] = status
+        return status
+
+
 def _deliver(settings, message: EmailMessage) -> None:
     with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=20) as smtp:
         if getattr(settings, "smtp_starttls", True):

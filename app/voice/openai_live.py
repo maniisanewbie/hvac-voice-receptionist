@@ -47,6 +47,7 @@ from openai.types.live.session_accept_params import Session
 from openai.types.live.session_config_param import SessionConfigParam
 from websockets.exceptions import InvalidStatus
 
+from app.agent.prompts import prompt_mode_for
 from app.business.profile import BusinessProfile
 from app.core.config import Settings
 from app.tenants.models import Tenant, openai_api_key_for
@@ -225,7 +226,7 @@ def greeting_instruction(tenant: Any, settings: Any) -> str:
             "with a virtual assistant; using the standard greeting instead",
             getattr(tenant, "id", "?"),
         )
-    return build_greeting(tenant.business, getattr(settings, "prompt_mode", "product"))
+    return build_greeting(tenant.business, prompt_mode_for(tenant, settings))
 
 
 def build_greeting_played_notice(business: BusinessProfile) -> str:
@@ -281,7 +282,7 @@ def resolve_greeting_fixture(settings: Settings, tenant: Tenant) -> str | None:
     the model-greeting fallback stays intact instead of leaving the caller
     in silence.
     """
-    if settings.prompt_mode == "demo":
+    if prompt_mode_for(tenant, settings) == "demo":
         # The recorded clip is the product greeting; the demo line greets live.
         return None
     path = tenant.greeting_fixture_file or settings.phone_greeting_fixture_file
@@ -326,10 +327,11 @@ DELEGATION_ACK_DELAY_MS = 700
 def build_session_config(settings: Settings, tenant: Tenant) -> SessionConfigParam:
     """Build the session.start configuration for a primary GPT-Live session."""
     get_voice_provider(settings.voice_provider)  # fail fast on unknown ids
+    mode = prompt_mode_for(tenant, settings)
     return {
         "model": resolve_model(settings),
-        "instructions": build_live_instructions(tenant.business, settings.prompt_mode),
-        "input": build_initial_input(tenant.business, mode=settings.prompt_mode),
+        "instructions": build_live_instructions(tenant.business, mode),
+        "input": build_initial_input(tenant.business, mode=mode),
         "audio": {
             "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
             "output": {"voice": resolve_voice(settings, tenant)},
@@ -345,9 +347,9 @@ def live_instructions(settings: Settings, tenant: Tenant) -> str:
     a shop that filled in the field silently lost every rule the receptionist
     runs on; appended text can only add to them.
     """
-    from app.agent.prompts import shop_extra_instructions
+    from app.agent.prompts import prompt_mode_for, shop_extra_instructions
 
-    base = build_live_instructions(tenant.business, settings.prompt_mode)
+    base = build_live_instructions(tenant.business, prompt_mode_for(tenant, settings))
     return base + shop_extra_instructions(tenant)
 
 
@@ -390,8 +392,11 @@ def build_sip_accept_session(settings: Settings, tenant: Tenant) -> Session:
         "input": build_initial_input(
             tenant.business,
             greeting_played_externally=resolve_greeting_fixture(settings, tenant) is not None,
-            mode=settings.prompt_mode,
-            greeting_override=tenant.greeting,
+            mode=prompt_mode_for(tenant, settings),
+            # Through greeting_instruction, so a shop greeting that drops the
+            # "you are speaking with a virtual assistant" line is not used on
+            # the phone either; the standard greeting plays instead.
+            greeting_override=greeting_instruction(tenant, settings),
         ),
         "audio": {
             "output": {"voice": resolve_voice(settings, tenant)},

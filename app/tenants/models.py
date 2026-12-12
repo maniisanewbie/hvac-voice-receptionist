@@ -200,6 +200,10 @@ class Tenant(BaseModel):
     # Never a replacement: filling this in adds to what the assistant knows,
     # it cannot delete the rules that make it a receptionist.
     instructions: str = ""
+    # This shop's prompt mode: "product" answers as a real receptionist,
+    # "demo" is a pitch line. Unset means the deployment default (PROMPT_MODE),
+    # so one deployment can host a real shop and a demo line at once.
+    mode: Literal["product", "demo"] | None = None
     greeting: str = ""
     greeting_fixture_file: str | None = None
     transfer_target_uri: str | None = None
