@@ -33,7 +33,7 @@ from app.api.routes.voice_gate import router as voice_gate_router
 from app.api.routes.webhooks import router as webhooks_router
 from app.api.websocket.voice import router as voice_router
 from app.calls.phone import PhoneCallService
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.sms_inbox import InMemorySmsInbox, PostgresSmsInbox
 from app.telephony.openai_sip import OpenAISipProvider
@@ -49,10 +49,48 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 
 
+TEXT_STACKS = ("unified_sms", "owner_sms", "sms_chat")
+
+
+def enabled_text_stacks(settings: Settings) -> list[str]:
+    """Which SMS stacks this process would run, in a fixed order."""
+    flags = (
+        ("unified_sms", settings.unified_sms_enabled),
+        ("owner_sms", settings.owner_sms_enabled),
+        ("sms_chat", settings.sms_chat_enabled),
+    )
+    return [name for name, on in flags if on]
+
+
+def assert_one_text_path(settings: Settings) -> str | None:
+    """One process answers texts on one stack, or refuses to start.
+
+    This deployment texts through unified_sms. The older stacks still exist in
+    the tree and each has its own webhook, so a stray SMS_CHAT_ENABLED or
+    OWNER_SMS_ENABLED would put a second reader on the same carrier traffic and
+    the same phone number: two answers to one text, or an owner command handled
+    twice. Refusing to boot is the cheap failure; a double reply to a customer
+    is not.
+    """
+    stacks = enabled_text_stacks(settings)
+    if len(stacks) > 1:
+        raise RuntimeError(
+            "More than one SMS stack is enabled ("
+            + ", ".join(stacks)
+            + "). This deployment texts through unified_sms; switch the others off "
+            "so one inbound text cannot be answered twice."
+        )
+    return stacks[0] if stacks else None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     app.state.settings = settings
+    text_stack = assert_one_text_path(settings)
+    logger.info(
+        "SMS stack: %s", text_stack or "none (no text path enabled)"
+    )
     if settings.prompt_mode == "demo":
         # Demo mode is not a silent test flag: it changes what a caller hears.
         logger.warning(
