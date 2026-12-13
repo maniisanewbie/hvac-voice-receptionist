@@ -159,3 +159,23 @@ async def test_no_calendar_effect_when_booking_intent_cannot_be_saved(monkeypatc
     monkeypatch.setattr(PostgresCallStateStore, "save", AsyncMock(side_effect=OSError))
     assert "safe booking state unavailable" in await request_appointment(ctx(deps), "tomorrow")
     deps.calendar.submit_request.assert_not_awaited()
+
+
+async def test_a_full_first_day_does_not_hide_the_rest_of_the_week():
+    """The list used to be cut to its first twelve, so a free Monday filled it
+    and a caller asking about Thursday heard nothing."""
+    begin = datetime(2030, 1, 7, 13, tzinfo=UTC)  # Monday 8AM New York
+    end = begin + timedelta(days=7)
+    rules = BookingRules(enabled=True, start_hour=8, end_hour=18, visit_minutes=60)
+    service = GoogleWorkCalendar(
+        "shop", None, "America/New_York", session=CalendarSession([]), booking_rules=rules
+    )
+    slots = await service.available_slots(begin, end, now=begin - timedelta(days=1))
+    days = {slot.start.date() for slot in slots}
+    assert len(days) == 7, sorted(str(day) for day in days)
+    assert len(slots) > 12
+    # Every day keeps a share, not just the first one.
+    per_day = {}
+    for slot in slots:
+        per_day[slot.start.date()] = per_day.get(slot.start.date(), 0) + 1
+    assert min(per_day.values()) >= 1

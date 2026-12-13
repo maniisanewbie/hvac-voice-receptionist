@@ -17,6 +17,7 @@ import pytest
 from app.agent.prompts import instructions_for, prompt_mode_for, shop_instructions
 from app.core.config import Settings
 from app.tenants.models import Tenant, TenantsFile
+from app.tenants.registry import ReloadingTenantRegistry
 from app.voice.openai_live import (
     build_initial_input,
     greeting_discloses,
@@ -115,3 +116,45 @@ def test_the_product_prompt_is_unchanged_for_a_shop_that_asks_for_it():
     assert instructions_for("product").startswith("You are the reasoning backend")
     with pytest.raises(ValueError):
         instructions_for("nonsense")
+
+
+def test_the_prod_file_ships_one_shop_and_nothing_else():
+    """A placeholder second shop used to load on the live deployment.
+
+    It had no number, no mode and its own env-var keys, so it could never answer
+    a call, but it showed up in the shop list next to the real one.
+    """
+    parsed = TenantsFile.model_validate(json.loads(PROD_FILE.read_text()))
+    assert [tenant.id for tenant in parsed.tenants] == ["demo"]
+    assert [tenant.business.name for tenant in parsed.tenants] == ["River City Heating & Air"]
+    assert "Placeholder" not in PROD_FILE.read_text()
+    assert "env:CLIENT_" not in PROD_FILE.read_text()
+
+
+async def test_one_shop_still_routes_as_the_default():
+    """Dropping to a single shop must not orphan number routing."""
+    registry = ReloadingTenantRegistry(
+        Settings(_env_file=None, tenants_file=str(PROD_FILE))
+    )
+    default = await registry.get_default()
+    assert default is not None and default.id == "demo"
+    by_number = await registry.get_by_phone_number("+13175587752")
+    assert by_number is not None and by_number.id == "demo"
+    assert len(await registry.list_tenants()) == 1
+
+
+async def test_the_shop_list_renders_one_row_from_the_prod_file():
+    """What the operator actually sees, built from the file the app mounts."""
+    from datetime import UTC, datetime
+
+    from app.admin.screens import _today_by_shop, _verdict
+
+    registry = ReloadingTenantRegistry(
+        Settings(_env_file=None, tenants_file=str(PROD_FILE))
+    )
+    tenants = await registry.list_tenants()
+    table = _today_by_shop(tenants, [], datetime(2026, 12, 13, tzinfo=UTC))
+    assert table.count("/admin/shops/") == 1
+    assert "/admin/shops/demo" in table
+    assert "Placeholder" not in table
+    assert _verdict(len(tenants), None, [], "ok").startswith("1 shop,")

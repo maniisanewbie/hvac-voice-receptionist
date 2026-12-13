@@ -20,6 +20,7 @@ import ssl
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from app.reporting.emergency import alert_outcome_text, recorded_alert_status
@@ -127,13 +128,15 @@ class EmailCallReporter:
             return "dry_run"
 
         def _send() -> None:
-            with smtplib.SMTP_SSL(
-                self._host,
-                self._port,
-                timeout=SMTP_TIMEOUT_SECONDS,
-                context=ssl.create_default_context(),
-            ) as smtp:
-                smtp.login(self._username, self._password or "")
+            settings = SimpleNamespace(
+                smtp_host=self._host,
+                smtp_port=self._port,
+                smtp_starttls=True,
+                smtp_username=self._username,
+                smtp_password=self._password,
+            )
+            with _open_smtp(settings) as smtp:
+                smtp.login(self._username, _smtp_password(settings))
                 refused = smtp.send_message(message)
                 if refused:
                     # Some recipients may already have accepted it. The outbox
@@ -338,12 +341,36 @@ class OwnerEmailReporter:
         return status
 
 
+def _smtp_password(settings) -> str:
+    """The SMTP password as a plain string, which is what smtplib takes.
+
+    `smtp_password` is a SecretStr so it cannot be printed or logged by accident;
+    the unwrap belongs here, at the one point of use, not in the callers.
+    """
+    secret = getattr(settings, "smtp_password", None)
+    if secret is None:
+        return ""
+    return secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)
+
+
+def _open_smtp(settings):
+    """One transport rule for every email path: 465 is TLS, everything else is
+    a plain connection upgraded with STARTTLS when it is switched on."""
+    host, port = settings.smtp_host, settings.smtp_port
+    if port == 465:
+        return smtplib.SMTP_SSL(
+            host, port, timeout=20, context=ssl.create_default_context()
+        )
+    smtp = smtplib.SMTP(host, port, timeout=20)
+    if getattr(settings, "smtp_starttls", True):
+        smtp.starttls(context=ssl.create_default_context())
+    return smtp
+
+
 def _deliver(settings, message: EmailMessage) -> None:
-    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=20) as smtp:
-        if getattr(settings, "smtp_starttls", True):
-            smtp.starttls()
+    with _open_smtp(settings) as smtp:
         if getattr(settings, "smtp_username", None):
-            smtp.login(settings.smtp_username, settings.smtp_password or "")
+            smtp.login(settings.smtp_username, _smtp_password(settings))
         smtp.send_message(message)
 
 

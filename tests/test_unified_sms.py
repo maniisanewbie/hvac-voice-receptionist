@@ -226,6 +226,41 @@ async def test_owner_can_pause_and_resume_customer_auto_replies():
     assert "What is your name" in customer.reply or "pending" in customer.reply
 
 
+async def test_owner_stop_opts_out_and_nothing_is_sent_afterwards():
+    store, agent, _ = make_agent()
+    tenant = shop()
+    stopped = await sms(agent, tenant, OWNER_NUMBER, "STOP")
+    assert "not get further texts" in stopped.reply
+    contact = await store.contact(tenant.id, OWNER_NUMBER)
+    assert contact is not None and contact.opted_out
+    after = await sms(agent, tenant, OWNER_NUMBER, "summary today")
+    assert after.reply is None and after.skipped == "opted_out"
+
+
+async def test_owner_stop_works_in_any_case_and_while_paused():
+    store, _agent, _ = make_agent()
+    tenant = shop()
+    await store.set_paused(tenant.id, True)
+    for word in ("Stop", "stop.", " STOP "):
+        store2, agent2, _ = make_agent()
+        tenant2 = shop()
+        await store2.set_paused(tenant2.id, True)
+        result = await sms(agent2, tenant2, OWNER_NUMBER, word)
+        assert "not get further texts" in result.reply, word
+        contact = await store2.contact(tenant2.id, OWNER_NUMBER)
+        assert contact.opted_out, word
+
+
+async def test_owner_start_resumes_after_a_stop():
+    store, agent, _ = make_agent()
+    tenant = shop()
+    await sms(agent, tenant, OWNER_NUMBER, "STOP")
+    resumed = await sms(agent, tenant, OWNER_NUMBER, "start")
+    assert "resumed" in resumed.reply.casefold()
+    contact = await store.contact(tenant.id, OWNER_NUMBER)
+    assert not contact.opted_out
+
+
 async def test_customer_cannot_use_owner_controls():
     store, agent, _ = make_agent()
     tenant = shop()

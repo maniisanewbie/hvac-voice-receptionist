@@ -106,3 +106,27 @@ def test_unanswered_picks_the_newest_inbound_only():
     events = asyncio.run(store.timeline(tenant.id, OWNER, limit=20))
     silent = unanswered(events)
     assert silent is not None and silent.payload["text"] == "second"
+
+
+def test_a_sweep_built_the_way_the_app_builds_it_actually_answers():
+    """The app passes no clock. That construction used to shadow `_now` with
+    None, so every pass died on its first line and the loop only logged it."""
+    agent, store, _admin, _admin_store = make_agent()
+    tenant = shop()
+    seed(store, tenant, "in-default-clock", direction="inbound", minutes_ago=10, text="no heat")
+    sweep = UnansweredSweep(agent.settings, InMemoryTenantRegistry([tenant]), agent)
+
+    answered = asyncio.run(sweep.sweep_once())
+    assert [entry[1] for entry in answered] == [OWNER]
+    assert outbound_count(store, tenant) == 1
+
+
+def test_a_clock_passed_in_is_still_honoured():
+    agent, store, _admin, _admin_store = make_agent()
+    tenant = shop()
+    seed(store, tenant, "in-old", direction="inbound", minutes_ago=600, text="ancient")
+    later = NOW + timedelta(hours=2)
+    sweep = UnansweredSweep(
+        agent.settings, InMemoryTenantRegistry([tenant]), agent, now=lambda: later
+    )
+    assert [entry[1] for entry in asyncio.run(sweep.sweep_once())] == [OWNER]

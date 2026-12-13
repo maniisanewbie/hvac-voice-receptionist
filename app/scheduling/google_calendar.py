@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"
 EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events"
+MAX_SLOTS = 60
 REQUEST_TIMEOUT_SECONDS = 10.0
 
 # Spoken day parts mapped to business-hours blocks in the shop's timezone.
@@ -284,11 +285,26 @@ class GoogleWorkCalendar:
             raise ValueError("Calendar result exceeds pagination bound")
 
         busy = await asyncio.to_thread(_read)
-        return [
+        free = [
             slot
             for slot in candidates
             if not any(slot.start < finish and slot.end > begin for begin, finish in busy)
-        ][:12]
+        ]
+        # Every day in the window keeps a share. A flat first-twelve cut filled
+        # the list from a busy-then-empty first day and never offered day two,
+        # so a caller asking about Friday heard nothing when Monday was free.
+        per_day = max(1, MAX_SLOTS // max(1, len({slot.start.date() for slot in free})))
+        kept: list[AppointmentSlot] = []
+        used: dict[Any, int] = {}
+        for slot in free:
+            day = slot.start.date()
+            if used.get(day, 0) >= per_day:
+                continue
+            used[day] = used.get(day, 0) + 1
+            kept.append(slot)
+            if len(kept) >= MAX_SLOTS:
+                break
+        return kept
 
     async def book_slot(
         self, request: PendingAppointmentRequest, slot: AppointmentSlot

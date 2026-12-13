@@ -162,11 +162,16 @@ class Settings(BaseSettings):
     owner_email_enabled: bool = False
     owner_email_dry_run: bool = True
     owner_email_sink_path: str | None = None
+    # One SMTP setup for every email path, declared once. The transport follows
+    # the port: 465 is implicit TLS (SMTP_SSL), anything else is a plain
+    # connection upgraded with STARTTLS when `smtp_starttls` is on. Declaring the
+    # same fields twice let the later declaration silently win, which is how the
+    # port and the password type drifted apart from what the sender expected.
     smtp_host: str | None = None
     smtp_port: int = 587
     smtp_starttls: bool = True
     smtp_username: str | None = None
-    smtp_password: str | None = None
+    smtp_password: SecretStr | None = None
     smtp_from: str | None = None
     owner_sms_api_key: SecretStr | None = None
     owner_sms_public_key: str | None = None
@@ -273,10 +278,6 @@ class Settings(BaseSettings):
     report_email_to: str | None = None
     report_email_from: str | None = None
     report_email_dry_run: bool = True
-    smtp_host: str | None = None
-    smtp_port: int = 465
-    smtp_username: str | None = None
-    smtp_password: SecretStr | None = None
 
     # Optional webhook delivery of finished call reports to an operator-owned
     # endpoint. Off when `report_webhook_url` is unset. `report_webhook_dry_run`

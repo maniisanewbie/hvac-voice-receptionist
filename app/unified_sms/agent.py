@@ -21,6 +21,7 @@ from app.calls.trial import tenant_trial_usage_seconds
 from app.core.phone import normalize_e164
 from app.reporting.report import CallReport
 from app.reporting.sms_text import sms_text
+from app.sms_chat.agent import normalise_keyword
 from app.tenants.models import Tenant
 from app.unified_sms import customer_texts, owner_chat
 from app.unified_sms.models import Contact, StaffRequest, utc_now
@@ -281,11 +282,11 @@ class UnifiedSmsAgent:
         external_id: str,
         occurred_at: datetime | None,
     ) -> UnifiedSmsResult:
-        command = text.strip().upper()
-        if command in STOP_WORDS:
+        keyword = normalise_keyword(text)
+        if keyword in STOP_WORDS:
             await self.store.set_opted_out(tenant.id, contact.phone, True)
             return UnifiedSmsResult(role="customer", skipped="opted_out")
-        if command in START_WORDS:
+        if keyword in START_WORDS:
             await self.store.set_opted_out(tenant.id, contact.phone, False)
             return UnifiedSmsResult(role="customer", reply="Messages resumed for this test shop.")
         if OWNER_COMMAND_RE.match(text.strip()):
@@ -405,6 +406,21 @@ class UnifiedSmsAgent:
     ) -> UnifiedSmsResult:
         command = text.strip()
         lower = command.casefold()
+        # An owner can opt out like anyone else, and it has to work whether or
+        # not the shop is paused: STOP is a consent instruction, not a command
+        # for the assistant to interpret. Nothing is sent to them after this.
+        keyword = normalise_keyword(command)
+        if keyword in STOP_WORDS:
+            await self.store.set_opted_out(tenant.id, contact.phone, True)
+            return UnifiedSmsResult(
+                role="owner",
+                reply="You will not get further texts from this shop. Reply START to resume.",
+            )
+        if keyword in START_WORDS:
+            await self.store.set_opted_out(tenant.id, contact.phone, False)
+            return UnifiedSmsResult(role="owner", reply="Texts resumed for this shop.")
+        if contact.opted_out:
+            return UnifiedSmsResult(role="owner", skipped="opted_out")
         if lower == "pause":
             await self.store.set_paused(tenant.id, True)
             return UnifiedSmsResult(role="owner", reply="Customer auto-replies paused.")

@@ -145,8 +145,9 @@ async def test_a_real_send_goes_through_smtp(tmp_path, monkeypatch) -> None:
         def __exit__(self, *_exc):
             return False
 
-        def starttls(self):
+        def starttls(self, **kwargs):
             self.tls = True
+            self.tls_kwargs = kwargs
 
         def login(self, user, password):
             self.credentials = (user, password)
@@ -257,7 +258,7 @@ async def test_a_second_address_keeps_the_alert_alive_when_one_bounces(
         def __exit__(self, *_exc):
             return False
 
-        def starttls(self):
+        def starttls(self, **_kwargs):
             return None
 
         def send_message(self, message):
@@ -293,3 +294,111 @@ def test_a_bad_second_address_is_refused() -> None:
         OwnerEmailRoute(
             enabled=True, address="primary@shop.example", also_send_to=["not-an-address"]
         )
+
+
+# ------------------------------------------------- one SMTP setup, one transport
+
+
+def test_the_smtp_settings_are_declared_once():
+    """A second declaration of the same field silently won and split port from type."""
+    from app.core.config import Settings
+
+    names = [name for name in Settings.model_fields if name.startswith("smtp_")]
+    assert sorted(names) == [
+        "smtp_from",
+        "smtp_host",
+        "smtp_password",
+        "smtp_port",
+        "smtp_starttls",
+        "smtp_username",
+    ]
+    defaults = Settings(_env_file=None)
+    assert defaults.smtp_port == 587
+    assert defaults.smtp_starttls is True
+
+
+async def test_starttls_on_587_opens_a_plain_connection_then_upgrades(tmp_path, monkeypatch):
+    from email.message import EmailMessage
+
+    from app.reporting.email import _deliver
+
+    calls: list[tuple[str, object]] = []
+
+    class FakeSmtp:
+        def __init__(self, host, port, timeout=None):
+            calls.append(("SMTP", port))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def starttls(self, **kwargs):
+            calls.append(("starttls", bool(kwargs.get("context"))))
+
+        def login(self, user, password):
+            calls.append(("login", password))
+
+        def send_message(self, message):
+            calls.append(("send", message["To"]))
+
+    class NoSsl:
+        def __init__(self, *_a, **_k):
+            raise AssertionError("465 is the only port that opens TLS directly")
+
+    monkeypatch.setattr(email_module.smtplib, "SMTP", FakeSmtp)
+    monkeypatch.setattr(email_module.smtplib, "SMTP_SSL", NoSsl)
+    config = settings(tmp_path, smtp_host="smtp.example.test", smtp_username="u",
+                      smtp_password="secret", smtp_port=587)
+    message = EmailMessage()
+    message["To"] = "owner@riverside.example"
+    _deliver(config, message)
+    assert calls[0] == ("SMTP", 587)
+    assert ("starttls", True) in calls
+    login = next(c for c in calls if c[0] == "login")
+    assert login[1] == "secret" and isinstance(login[1], str)
+
+
+async def test_port_465_opens_tls_directly_and_never_starttls(tmp_path, monkeypatch):
+    from email.message import EmailMessage
+
+    from app.reporting.email import _deliver
+
+    calls: list[tuple[str, object]] = []
+
+    class FakeSsl:
+        def __init__(self, host, port, timeout=None, context=None):
+            calls.append(("SMTP_SSL", port))
+            assert context is not None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def starttls(self, **kwargs):
+            raise AssertionError("a 465 connection is already TLS")
+
+        def login(self, user, password):
+            calls.append(("login", password))
+
+        def send_message(self, message):
+            calls.append(("send", message["To"]))
+
+    class NoPlain:
+        def __init__(self, *_a, **_k):
+            raise AssertionError("465 must not open a plain connection")
+
+    monkeypatch.setattr(email_module.smtplib, "SMTP", NoPlain)
+    monkeypatch.setattr(email_module.smtplib, "SMTP_SSL", FakeSsl)
+    config = settings(tmp_path, smtp_host="smtp.example.test", smtp_username="u",
+                      smtp_password="secret", smtp_port=465)
+    message = EmailMessage()
+    message["To"] = "owner@riverside.example"
+    _deliver(config, message)
+    assert calls[0] == ("SMTP_SSL", 465)
+    assert all(c[0] != "starttls" for c in calls)
+    login = next(c for c in calls if c[0] == "login")
+    assert login[1] == "secret" and isinstance(login[1], str)

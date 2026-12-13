@@ -55,10 +55,17 @@ class UnansweredSweep:
         self.settings = settings
         self.tenants = tenants
         self.agent = agent
-        self._now = now
+        # A clock passed in for tests, kept under its own name: assigning it to
+        # `_now` used to shadow the method of the same name, so every pass
+        # raised TypeError on its first line and the sweep never answered
+        # anything while its loop logged the failure forever.
+        self._clock = now
 
     def _now(self) -> datetime:
-        return self._now() if callable(self._now) else datetime.now(UTC)
+        clock = self._clock
+        if clock is None:
+            return datetime.now(UTC)
+        return clock() if callable(clock) else clock
 
     @property
     def grace(self) -> timedelta:
