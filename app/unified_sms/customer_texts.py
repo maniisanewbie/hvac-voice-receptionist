@@ -410,9 +410,6 @@ def body_for(kind: str, tenant: Tenant, contact: Contact | None, request: StaffR
     raise ValueError(f"Unknown customer text kind: {kind}")
 
 
-def is_quiet(tenant: Tenant, now: datetime) -> bool:
-    return quiet_hours(tenant, now)
-
 
 def utc_now() -> datetime:
     return datetime.now(UTC)

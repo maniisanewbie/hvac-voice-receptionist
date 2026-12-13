@@ -1149,5 +1149,3 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
             )
 
 
-def store_for_dsn(dsn: str | None) -> ContactMemoryStore:
-    return PostgresContactMemoryStore(dsn) if dsn else InMemoryContactMemoryStore()

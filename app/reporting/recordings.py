@@ -9,7 +9,6 @@ minutes and anyone holding it could open it.
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from secrets import token_hex
@@ -332,11 +331,3 @@ def index_for(settings) -> InMemoryRecordingIndex | PostgresRecordingIndex | Non
     return _INDEX
 
 
-async def wait_ready(index, attempts: int = 3) -> bool:
-    for _ in range(attempts):
-        try:
-            await index.initialize()
-            return True
-        except Exception:
-            await asyncio.sleep(0.5)
-    return False
