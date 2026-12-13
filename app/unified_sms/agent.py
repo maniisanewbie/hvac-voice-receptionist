@@ -62,11 +62,6 @@ ADDRESS_RE = re.compile(
     r"tomorrow|today|tonight|morning|afternoon|evening)\b|[.]|$)",
     re.IGNORECASE,
 )
-CALLBACK_RE = re.compile(
-    r"\b(?:callback(?: number)?(?: is)?|call me back at|reach me at)\s*"
-    r"(\+?[0-9][0-9 ()-]{6,24}[0-9])",
-    re.IGNORECASE,
-)
 DRAFT_RE = re.compile(
     r"^draft\s+text\s+(\+?[0-9][0-9 ()-]{6,24})\s*:\s*(.+)$", re.IGNORECASE | re.DOTALL
 )
@@ -75,6 +70,11 @@ DONE_RE = re.compile(r"^done\s+(?:REQ-)?([A-Za-z0-9-]{4,64})$", re.IGNORECASE)
 NOTE_RE = re.compile(
     r"^note\s+(?:for\s+|on\s+)?([^:]{2,60}):\s*(.{1,500})$", re.IGNORECASE | re.DOTALL
 )
+# One name, one pattern. A second CALLBACK_RE used to be declared above this
+# one and silently lost, so the phone-number extractor below has always run on
+# this owner-command pattern. Removing the dead declaration keeps today's
+# behaviour exactly; giving the number extractor its own pattern would change
+# what a customer text records, so that is left for a deliberate change.
 CALLBACK_RE = re.compile(r"^(?:call\s*back|callback)\s+(.{2,60})$", re.IGNORECASE)
 STATUS_RE = re.compile(
     r"^(accept|approve|ok|yes|decline|reject|no|cancel)\s+(?:REQ-?)?([A-Za-z0-9-]{2,64})$",
