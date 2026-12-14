@@ -77,3 +77,18 @@ bounded and runs after the line is down, so it cannot delay audio. The other ris
 is a wrong extraction — a name taken from a sentence that was not a name — which
 is why every extractor is conservative, fills blanks only, and the report keeps
 `missing_for_booking()` honest when it finds nothing.
+
+
+## As built
+
+Two decisions the plan did not cover:
+
+- **A ten-digit number is read as +1.** `normalize_e164` rejects a bare
+  10-digit number, and US callers say exactly that. Dropping the callback number
+  was worse than assuming the shop's country, so `find_phone` prefixes `+1` when
+  the digits are ten and nothing else resolves. One line in
+  `app/agent/intake_writer.py` if that assumption is ever wrong.
+- **`INTAKE_MODEL_EXTRACTION_ENABLED`, default on.** The end-of-call model pass
+  needed a switch: it is the only part of this that spends a request, and the
+  test suite must not reach the network. Off means the report is built from the
+  deterministic extractors alone.

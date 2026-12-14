@@ -43,6 +43,10 @@ class ConversationState:
     state_save_task: asyncio.Task[None] | None = None
     timings: TimingRecorder = field(default_factory=TimingRecorder)
     delegation_replies: dict[str, str] = field(default_factory=dict)
+    # The caller's own words, in order, as the bridge heard them. Bounded by the
+    # intake writer; read at call end so details the model never handed off are
+    # still recorded.
+    caller_words: list[str] = field(default_factory=list)
     availability_cache: AvailabilityCache | None = None
 
 

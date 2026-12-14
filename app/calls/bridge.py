@@ -16,6 +16,7 @@ from typing import Literal
 
 from app.agent.agent import process_user_message
 from app.agent.dependencies import AgentDependencies
+from app.agent.intake_writer import record_caller_words
 from app.voice.session import (
     DelegationRequestEvent,
     SessionEvent,
@@ -99,6 +100,9 @@ class VoiceAgentBridge:
         self._last_activity_at = time.monotonic()
         if event.role == "user":
             self._last_user_fragment_at = time.monotonic()
+            # The backend writes caller details from the conversation itself;
+            # nothing here depends on the model choosing to delegate.
+            record_caller_words(self._deps.conversation, self._deps.intake, event.text)
             if event.end_ms is not None and (
                 self._user_coverage_ms is None or event.end_ms > self._user_coverage_ms
             ):

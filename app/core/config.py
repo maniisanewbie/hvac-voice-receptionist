@@ -233,6 +233,10 @@ class Settings(BaseSettings):
     # Opt-in fail-closed startup for a test that requires a durable report.
     call_state_required: bool = False
     call_summary_enabled: bool = False
+    # The end-of-call intake pass may ask the model to read a caller's own words
+    # for a detail the extractors could not. On by default; off means the report
+    # is built from deterministic extraction alone.
+    intake_model_extraction_enabled: bool = True
     call_summary_model: str = "gpt-6-luna"
     call_summary_timeout_seconds: float = Field(default=8.0, ge=0.1, le=30.0)
     call_summary_max_input_bytes: int = Field(default=4096, ge=512, le=8192)

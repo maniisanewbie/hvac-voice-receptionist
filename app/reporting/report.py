@@ -225,6 +225,16 @@ async def _report_call_locked(
     billed_seconds: float | None = None,
 ) -> None:
     """Dispatch the finished call's report; sink failures are logged, never raised."""
+    # Before anything reads the intake: a call that ended without a handoff still
+    # gets the details the caller actually said. Bounded, and it cannot fail the
+    # report.
+    from app.agent.intake_writer import fill_from_conversation
+
+    try:
+        async with asyncio.timeout(deps.settings.call_state_timeout_seconds):
+            await fill_from_conversation(deps)
+    except Exception as exc:
+        logger.warning("Intake fill at call end failed (%s)", type(exc).__name__)
     from app.agent.state import PostgresCallStateStore, state_key
     from app.reporting.emergency import with_recorded_alert
     from app.reporting.outbox import ReportOutbox, sink_id, sinks
