@@ -16,7 +16,7 @@ from typing import Literal
 
 from app.agent.agent import process_user_message
 from app.agent.dependencies import AgentDependencies
-from app.agent.intake_writer import record_caller_words
+from app.agent.intake_writer import default_country_code, record_caller_words
 from app.voice.session import (
     DelegationRequestEvent,
     SessionEvent,
@@ -42,6 +42,9 @@ HOLD_AFTER_SECONDS = 2.0
 ROLE_LABELS = {"user": "Caller", "assistant": "Assistant"}
 MAX_TRANSCRIPT_SEGMENTS = 30
 MAX_TRANSCRIPT_CHARS = 12000
+# One caller turn, held until it is complete before the intake extractors read
+# it. A caller who talks for a long time is bounded the same way the prompt is.
+MAX_UTTERANCE_CHARS = 4000
 MAX_PENDING_DELEGATIONS = 8
 MAX_SEEN_DELEGATIONS = 256
 SEND_TIMEOUT_SECONDS = 5.0
@@ -93,16 +96,39 @@ class VoiceAgentBridge:
         # silently dropping the caller's question.
         self._in_flight = in_flight_delegations if in_flight_delegations is not None else {}
         self._delivery_failed = asyncio.Event()
+        # The caller's turn as it arrives. Transcript deltas are fragments: a
+        # caller saying "my name is Dana" arrives as "my name is " then "Da"
+        # then "na". Extracting from a fragment stored "Da" as the name, and
+        # the intake never overwrites, so it stuck. The extractors only see a
+        # complete utterance, at the end of the turn.
+        self._caller_utterance = ""
+
+    def _flush_caller_utterance(self) -> None:
+        """Hand the finished caller turn to the intake extractors, once."""
+        text = self._caller_utterance
+        self._caller_utterance = ""
+        if not text.strip():
+            return
+        record_caller_words(
+            self._deps.conversation,
+            self._deps.intake,
+            text,
+            country_code=default_country_code(self._deps.call.called_number),
+        )
 
     def _record_transcript(self, event: TranscriptEvent) -> None:
         if not event.text:
             return
         self._last_activity_at = time.monotonic()
+        if event.role == "assistant":
+            # The assistant answering means the caller's turn is over.
+            self._flush_caller_utterance()
         if event.role == "user":
             self._last_user_fragment_at = time.monotonic()
             # The backend writes caller details from the conversation itself;
-            # nothing here depends on the model choosing to delegate.
-            record_caller_words(self._deps.conversation, self._deps.intake, event.text)
+            # nothing here depends on the model choosing to delegate. Collect
+            # the whole utterance first: a delta is a fragment, not a sentence.
+            self._caller_utterance = (self._caller_utterance + event.text)[-MAX_UTTERANCE_CHARS:]
             if event.end_ms is not None and (
                 self._user_coverage_ms is None or event.end_ms > self._user_coverage_ms
             ):
@@ -156,6 +182,8 @@ class VoiceAgentBridge:
             await asyncio.sleep(0.05)
 
     def _snapshot_transcript(self) -> str:
+        # The caller's turn is over: the intake extractors get the whole of it.
+        self._flush_caller_utterance()
         lines = [
             f"{ROLE_LABELS[role]}: {text.strip()}"
             for role, text in self._transcript
@@ -362,3 +390,6 @@ class VoiceAgentBridge:
                 with contextlib.suppress(Exception):
                     async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
                         await save
+            # A caller who spoke and never triggered a delegation still has
+            # their words read before the call-end intake pass runs.
+            self._flush_caller_utterance()

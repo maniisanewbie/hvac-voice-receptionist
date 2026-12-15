@@ -141,22 +141,41 @@ def find_address(text: str) -> str | None:
     return match.group(1)
 
 
-def find_phone(text: str) -> str | None:
+def find_phone(text: str, *, country_code: str | None = None) -> str | None:
     """The first spoken number that can be dialled.
 
     A caller in the US says ten digits and leaves off the country code, which
-    `normalize_e164` alone rejects; those are read as NANP (+1). Dropping the
-    caller's callback number would be worse than assuming the shop's country.
+    `normalize_e164` alone rejects. Those are read with the shop's own country
+    code, taken from the line the caller dialled (`country_code`), and only
+    when that code is known. Assuming +1 unconditionally stored a caller's own
+    non-US number as a different, wrong US number, which is worse than leaving
+    the field empty for the model to ask about.
     """
     for match in _PHONE_RE.finditer(text):
         digits = re.sub(r"\D", "", match.group(1))
         if len(digits) not in (10, 11):
             continue
         number = normalize_e164(match.group(1), allow_missing_plus=True)
-        if number is None and len(digits) == 10:
-            number = "+1" + digits
+        if number is None and len(digits) == 10 and country_code:
+            number = f"+{country_code}{digits}"
         if number is not None:
             return number
+    return None
+
+
+def default_country_code(called_number: str | None) -> str | None:
+    """The shop's country code, read from the number the caller dialled.
+
+    Only a NANP line is unambiguous from the digits alone: its country code is
+    exactly one digit, so a bare ten-digit caller number on a +1 shop line is
+    that shop's own country. Any other country code has an ambiguous length
+    here, and guessing one would store a wrong number, so nothing is assumed.
+    """
+    if called_number is None:
+        return None
+    digits = re.sub(r"\D", "", called_number)
+    if called_number.startswith("+") and len(digits) == 11 and digits.startswith("1"):
+        return "1"
     return None
 
 
@@ -185,11 +204,19 @@ def find_issue(fragments: list[str]) -> str | None:
     return None
 
 
-def record_caller_words(conversation: Any, intake: CallIntake, text: str | None) -> None:
+def record_caller_words(
+    conversation: Any,
+    intake: CallIntake,
+    text: str | None,
+    *,
+    country_code: str | None = None,
+) -> None:
     """Keep one caller utterance and fill whatever blanks it settles.
 
-    Called from the bridge on every caller turn. Cheap and synchronous: the
-    extractors are regular expressions over one short string.
+    Called from the bridge once per caller turn, with the whole utterance. A
+    transcript delta is a fragment, and a fragment of a name is not a name.
+    Cheap and synchronous: the extractors are regular expressions over one
+    short string.
     """
     if not text:
         return
@@ -201,12 +228,14 @@ def record_caller_words(conversation: Any, intake: CallIntake, text: str | None)
         words.append(fragment)
         if len(words) > MAX_CALLER_WORDS:
             del words[: len(words) - MAX_CALLER_WORDS]
-        fill_blanks(intake, words)
+        fill_blanks(intake, words, country_code=country_code)
     except Exception as exc:  # never let a regex failure reach the audio path
         logger.warning("Caller-word recording failed (%s)", type(exc).__name__)
 
 
-def fill_blanks(intake: CallIntake, fragments: list[str]) -> list[str]:
+def fill_blanks(
+    intake: CallIntake, fragments: list[str], *, country_code: str | None = None
+) -> list[str]:
     """Run the deterministic extractors; return the fields this filled."""
     filled: list[str] = []
     joined = " ".join(fragments)
@@ -214,7 +243,7 @@ def fill_blanks(intake: CallIntake, fragments: list[str]) -> list[str]:
         filled.append("caller_name")
     if _set_if_blank(intake, "service_address", find_address(joined)):
         filled.append("service_address")
-    if _set_if_blank(intake, "callback_phone", find_phone(joined)):
+    if _set_if_blank(intake, "callback_phone", find_phone(joined, country_code=country_code)):
         filled.append("callback_phone")
     if _set_if_blank(intake, "issue_summary", find_issue(fragments)):
         filled.append("issue_summary")
@@ -234,7 +263,8 @@ async def fill_from_conversation(
     if not fragments:
         return []
     intake = deps.intake
-    filled = fill_blanks(intake, fragments)
+    called_number = getattr(getattr(deps, "call", None), "called_number", None)
+    filled = fill_blanks(intake, fragments, country_code=default_country_code(called_number))
     settings = settings or getattr(deps, "settings", None)
     missing = [
         field

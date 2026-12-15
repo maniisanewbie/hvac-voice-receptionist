@@ -230,8 +230,18 @@ async def _report_call_locked(
     # report.
     from app.agent.intake_writer import fill_from_conversation
 
+    # The fill can make one model call, and that call's own client waits
+    # `call_summary_timeout_seconds` (8 s by default). Bounding the fill by the
+    # shorter call-state deadline (2.5 s) cut the request off after it had
+    # already spent tokens, so the report stayed unfilled and the money was
+    # gone. The deadline now covers the work the fill actually does.
+    fill_deadline = deps.settings.call_state_timeout_seconds
+    if getattr(deps.settings, "intake_model_extraction_enabled", True):
+        fill_deadline = max(
+            fill_deadline, deps.settings.call_summary_timeout_seconds + 1.0
+        )
     try:
-        async with asyncio.timeout(deps.settings.call_state_timeout_seconds):
+        async with asyncio.timeout(fill_deadline):
             await fill_from_conversation(deps)
     except Exception as exc:
         logger.warning("Intake fill at call end failed (%s)", type(exc).__name__)

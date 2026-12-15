@@ -9,7 +9,9 @@ caller's own words and fills the intake itself.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,7 +22,9 @@ from app.agent.agent import create_agent
 from app.agent.dependencies import AgentDependencies
 from app.agent.intake_writer import (
     MAX_CALLER_WORDS,
+    default_country_code,
     fill_from_conversation,
+    find_phone,
     record_caller_words,
 )
 from app.business.profile import BusinessProfile
@@ -66,9 +70,10 @@ def deps_for(tmp_path: Path, **kwargs) -> AgentDependencies:
 
 
 def hear(deps: AgentDependencies, fragments=FRAGMENTS) -> None:
-    """Feed caller fragments the way the bridge does, with no delegation."""
+    """Feed caller utterances the way the bridge does, with no delegation."""
+    country = default_country_code(deps.call.called_number)
     for text in fragments:
-        record_caller_words(deps.conversation, deps.intake, text)
+        record_caller_words(deps.conversation, deps.intake, text, country_code=country)
 
 
 async def test_a_call_with_no_handoff_still_reports_name_address_and_problem(tmp_path):
@@ -94,6 +99,7 @@ def test_the_bridge_records_each_caller_fragment_and_ignores_the_assistant():
     bridge._record_transcript(TranscriptEvent(role="user", text="This is Dana"))
     bridge._record_transcript(TranscriptEvent(role="assistant", text="Hi Dana, how can I help?"))
     bridge._record_transcript(TranscriptEvent(role="user", text="42 Maple Street"))
+    bridge._flush_caller_utterance()
 
     assert deps.conversation.caller_words == ["This is Dana", "42 Maple Street"]
     assert deps.intake.caller_name == "Dana"
@@ -221,3 +227,77 @@ async def test_the_end_of_call_pass_fills_the_intake_on_its_own(tmp_path):
     assert intake["caller_name"] == "Dana"
     assert intake["service_address"] == "42 Maple Street"
     assert intake["issue_summary"].startswith("The furnace won't light")
+
+
+def test_a_name_split_across_deltas_is_stored_whole(tmp_path):
+    """The transcript arrives in fragments; a fragment of a name is not a name."""
+    deps = deps_for(tmp_path)
+    bridge = VoiceAgentBridge(voice=None, deps=deps)  # type: ignore[arg-type]
+
+    for delta in ("My name is ", "Da", "na."):
+        bridge._record_transcript(TranscriptEvent(role="user", text=delta))
+        assert deps.intake.caller_name is None, "a partial utterance was read as a whole one"
+
+    bridge._flush_caller_utterance()
+
+    assert deps.intake.caller_name == "Dana"
+
+
+def test_a_turn_that_never_delegates_is_flushed_before_the_report(tmp_path):
+    deps = deps_for(tmp_path)
+    bridge = VoiceAgentBridge(voice=None, deps=deps)  # type: ignore[arg-type]
+
+    bridge._record_transcript(TranscriptEvent(role="user", text="My name is Dana."))
+    bridge._flush_caller_utterance()
+
+    assert deps.conversation.caller_words == ["My name is Dana."]
+    assert deps.intake.caller_name == "Dana"
+
+
+def test_a_ten_digit_number_is_not_forced_to_a_us_number():
+    assert find_phone("my number is 98765 43210") is None
+    assert find_phone("my number is 98765 43210", country_code="1") == "+19876543210"
+
+
+def test_the_country_code_comes_from_the_shop_line():
+    assert default_country_code("+15555550100") == "1"
+    assert default_country_code("+919876543210") is None
+    assert default_country_code(None) is None
+
+
+def test_an_indian_callers_number_is_not_stored_as_a_us_number(tmp_path):
+    deps = deps_for(tmp_path)
+    deps.call = replace(deps.call, called_number="+919876543210")
+
+    record_caller_words(
+        deps.conversation,
+        deps.intake,
+        "call me on 98765 43210",
+        country_code=default_country_code(deps.call.called_number),
+    )
+
+    assert deps.intake.callback_phone is None
+
+
+async def test_the_end_of_call_fill_is_not_cut_off_by_the_call_state_deadline(
+    tmp_path, monkeypatch
+):
+    """The model pass waits up to 8 s; a 2.5 s deadline spent tokens for nothing."""
+    deps = deps_for(
+        tmp_path,
+        call_state_timeout_seconds=0.2,
+        call_summary_timeout_seconds=1.0,
+    )
+    deps.settings.intake_model_extraction_enabled = True
+    filled: list[bool] = []
+
+    async def slow_fill(deps, **kwargs):
+        await asyncio.sleep(0.5)
+        filled.append(True)
+        return []
+
+    monkeypatch.setattr("app.agent.intake_writer.fill_from_conversation", slow_fill)
+
+    await report_call(deps, end_reason="remote", billed_seconds=12.0)
+
+    assert filled == [True], "the fill was cut off before it could finish"
