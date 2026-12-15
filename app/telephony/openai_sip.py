@@ -186,6 +186,10 @@ class OpenAISipCallControl:
         self._delay = transfer_delay_seconds
         self._state: TransferState = "none"
         self._ended = False
+        # One hang-up request at a time; a concurrent second call returns
+        # without sending, and the flag clears when the request settles so a
+        # failed attempt can still be retried by the caller that owns the retry.
+        self._hangup_in_flight = False
         self._refer_lock = asyncio.Lock()
         self._refer_sent = False
         self._scheduled: asyncio.Task[None] | None = None
@@ -262,25 +266,43 @@ class OpenAISipCallControl:
         with contextlib.suppress(Exception):
             await self._on_transfer_failed()
 
-    async def hang_up(self) -> None:
-        """Hang up the call; idempotent and never raises."""
+    async def hang_up(self) -> bool:
+        """Hang up the call; never raises.
+
+        Returns True when the line is released (the request succeeded, or the
+        session is already gone) and False when it is not. The ended flag is set
+        only on a release: setting it before the request went out made every
+        later attempt a no-op, so a failed hang-up was never retried and the
+        carrier kept the leg up and billing.
+        """
         if self._ended:
-            return
-        self._ended = True
+            return True
+        if self._hangup_in_flight:
+            return False
+        self._hangup_in_flight = True
         try:
             await self._client.live.sessions.hangup(self._session_id)
         except APIStatusError as exc:
             if _is_session_gone(exc):
+                # Nothing is billing on a session the provider no longer has.
+                self._ended = True
                 logger.debug("Hangup skipped; session already gone")
-            else:
-                logger.warning(
-                    "Hangup failed: status=%s code=%s request_id=%s",
-                    exc.status_code,
-                    api_error_code(exc),
-                    exc.request_id,
-                )
+                return True
+            logger.warning(
+                "Hangup failed: status=%s code=%s request_id=%s",
+                exc.status_code,
+                api_error_code(exc),
+                exc.request_id,
+            )
+            return False
         except Exception as exc:
             logger.warning("Hangup failed: %s", type(exc).__name__)
+            return False
+        else:
+            self._ended = True
+            return True
+        finally:
+            self._hangup_in_flight = False
 
     async def aclose(self) -> None:
         """Cancel a scheduled-but-unsent transfer (state returns to none)."""

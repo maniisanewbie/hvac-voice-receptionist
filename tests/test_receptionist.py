@@ -207,8 +207,8 @@ async def test_transfer_uses_call_control_when_available() -> None:
         async def transfer_to_staff(self) -> None:
             self.transferred = True
 
-        async def hang_up(self) -> None:
-            return None
+        async def hang_up(self) -> bool:
+            return True
 
     deps = make_deps()
     control = FakeCallControl()

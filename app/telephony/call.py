@@ -37,8 +37,8 @@ class CallControl(Protocol):
         """Transfer the caller to a human (e.g. GPT-Live `/refer`)."""
         ...
 
-    async def hang_up(self) -> None:
-        """End the call (e.g. GPT-Live `/hangup`)."""
+    async def hang_up(self) -> bool:
+        """End the call (e.g. GPT-Live `/hangup`); True when the line is released."""
         ...
 
 
@@ -69,6 +69,6 @@ class NoCallControl:
     async def transfer_to_staff(self) -> None:
         raise RuntimeError("Call transfer is not available on this channel.")
 
-    async def hang_up(self) -> None:
-        return None
+    async def hang_up(self) -> bool:
+        return True
 

@@ -112,8 +112,9 @@ class FakeControl:
             self.state = "requested"
         return self.state
 
-    async def hang_up(self) -> None:
+    async def hang_up(self) -> bool:
         self.hang_ups += 1
+        return True
 
     async def aclose(self) -> None:
         self.aclosed = True

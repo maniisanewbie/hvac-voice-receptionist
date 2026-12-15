@@ -30,12 +30,13 @@ from app.agent.agent import restore_call_state
 from app.agent.dependencies import AgentDependencies
 from app.agent.tools.receptionist import prefetch_availability
 from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
+from app.calls.claims import CallClaims, InProcessCallClaims
 from app.calls.summary import log_call_summary
 from app.calls.trial import TrialUsageUnavailable, decide_trial_call, tenant_trial_usage_seconds
 from app.core.timing import TimingRecorder
 from app.reporting.report import report_call, reporter_for
 from app.scheduling.calendar import calendar_for
-from app.telephony.call import CallContext, SipCallControl
+from app.telephony.call import CallContext, NoCallControl, SipCallControl
 from app.telephony.openai_sip import (
     IncomingSipCall,
     InvalidWebhookError,
@@ -235,6 +236,7 @@ class PhoneCallService:
         provider: SipProvider,
         unified_store=None,
         agents: object | None = None,
+        claims: CallClaims | None = None,
     ) -> None:
         self._settings = settings
         self._tenants = tenants
@@ -244,12 +246,26 @@ class PhoneCallService:
         self._agents = agents
         self._provider = provider
         self._unified_store = unified_store
+        # Shared across replicas when Postgres is configured; in this process
+        # only otherwise. See app/calls/claims.py.
+        self._claims: CallClaims = claims if claims is not None else InProcessCallClaims()
         self._closing = False
         # session_id -> insert time; OpenAI may retry webhooks within seconds.
         self._seen: dict[str, float] = {}
+        # Sessions being routed right now, so a second delivery cannot start a
+        # second admission while the first is still deciding.
+        self._incoming: set[str] = set()
         self._active: dict[str, _RunningCall] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._teardowns: set[asyncio.Task[None]] = set()
+        # session_id -> (tenant id, seconds) for calls admitted on a trial and
+        # not yet torn down. Admission adds these to the saved usage, so calls
+        # arriving together cannot each spend the same remaining minutes.
+        self._trial_reservations: dict[str, tuple[str, float]] = {}
+        # tenant id -> the last usage figure a durable read returned. A later
+        # read that fails falls back to it, so a broken read cannot switch the
+        # trial's total cap off for every call until the store recovers.
+        self._trial_usage_floor: dict[str, float] = {}
         # Start-of-call timings, aggregated offline by app.latency_report.
         self._timing = TimingRecorder()
 
@@ -329,14 +345,35 @@ class PhoneCallService:
     async def handle_incoming_call(
         self, call: IncomingSipCall, *, tenant: Tenant | None = None
     ) -> bool:
-        """Dedupe, route, and admit one incoming call; spawn `_run_call`."""
-        received_at = time.monotonic()
+        """Dedupe, route, and admit one incoming call; spawn `_run_call`.
+
+        The session counts as seen only once routing and admission are done. A
+        session marked seen up front turned one routing exception into a
+        permanent duplicate: the provider's retry was answered "duplicate" and
+        the caller never connected. `_incoming` still rejects a webhook that
+        arrives twice while the first is being routed.
+        """
         self._prune_seen()
-        if call.session_id in self._seen:
+        if call.session_id in self._seen or call.session_id in self._incoming:
             logger.info("Duplicate incoming-call webhook for session %s", call.session_id)
             return False
+        self._incoming.add(call.session_id)
+        try:
+            handled = await self._route_incoming_call(call, tenant=tenant)
+        except Exception:
+            # A claim left behind would make the provider's retry look like a
+            # duplicate for the claim's whole lifetime.
+            await self._forget_claim(call.session_id)
+            raise
+        finally:
+            self._incoming.discard(call.session_id)
         self._seen[call.session_id] = time.monotonic()
+        return handled
 
+    async def _route_incoming_call(
+        self, call: IncomingSipCall, *, tenant: Tenant | None = None
+    ) -> bool:
+        received_at = time.monotonic()
         logger.info(
             "Incoming SIP call: session=%s media=%s",
             call.session_id,
@@ -449,6 +486,12 @@ class PhoneCallService:
         if not resolved.coverage.covers(resolved.business.timezone):
             self._track(self._reject(resolved, call.session_id, resolved.coverage.rejection_code))
             return True
+        # Claim the session before anything decides its fate. The claim is both
+        # the duplicate guard and the shared count, so a webhook that lands on
+        # another replica sees this call instead of admitting it again.
+        if not await self._claim_session(call.session_id, resolved.id):
+            logger.info("Duplicate incoming-call webhook for session %s", call.session_id)
+            return False
         trial_cap: float | None = None
         if resolved.trial is not None:
             used: float | None = None
@@ -457,15 +500,44 @@ class PhoneCallService:
                     self._settings, resolved.id, resolved.trial.started_at
                 )
             except TrialUsageUnavailable as exc:
+                used = self._trial_usage_floor.get(resolved.id)
                 logger.warning(
-                    "Trial usage unavailable for %s; the per-call cap still applies: %s",
-                    resolved.id, exc,
+                    "Trial usage unavailable for %s (%s); %s",
+                    resolved.id,
+                    exc,
+                    (
+                        f"the last known {used:.0f}s and the calls in flight still count"
+                        if used is not None
+                        else "no earlier reading exists, so only the per-call cap applies"
+                    ),
                 )
             except Exception as exc:
+                used = self._trial_usage_floor.get(resolved.id)
                 logger.warning(
-                    "Unexpected trial read error for %s (%s); per-call cap still applies",
-                    resolved.id, type(exc).__name__,
+                    "Unexpected trial read error for %s (%s); %s",
+                    resolved.id,
+                    type(exc).__name__,
+                    (
+                        f"the last known {used:.0f}s and the calls in flight still count"
+                        if used is not None
+                        else "no earlier reading exists, so only the per-call cap applies"
+                    ),
                 )
+            else:
+                # Remember a good reading: a later failure must not drop the
+                # total cap back to nothing.
+                self._trial_usage_floor[resolved.id] = used
+            # Calls already admitted on this trial have spent nothing yet as far
+            # as the saved usage knows, but each may run to its own cap. Count
+            # them here, or ten calls arriving together each see the same
+            # remaining minutes and together blow through the trial's total.
+            reserved = sum(
+                seconds
+                for tenant_id, seconds in self._trial_reservations.values()
+                if tenant_id == resolved.id
+            )
+            if used is not None and reserved:
+                used += reserved
             decision = decide_trial_call(
                 trial=resolved.trial,
                 used_seconds=used,
@@ -486,6 +558,8 @@ class PhoneCallService:
                 )
                 return True
             trial_cap = decision.call_cap_seconds
+            if trial_cap is not None:
+                self._trial_reservations[call.session_id] = (resolved.id, trial_cap)
         max_seconds = (
             trial_cap if trial_cap is not None else self._settings.phone_max_call_seconds
         )
@@ -503,13 +577,17 @@ class PhoneCallService:
                 min_viable,
             )
             self._track(self._reject(resolved, call.session_id, SIP_BUSY_HERE))
+            await self._forget_claim(call.session_id)
             return True
         cap = self._settings.phone_max_concurrent_calls
-        if cap and self.active_calls() >= cap:
+        # The count includes this call's own claim.
+        if cap and await self._active_claims() > cap:
+            await self._forget_claim(call.session_id)
             self._track(self._reject(resolved, call.session_id, SIP_BUSY_HERE))
             return True
         limit = resolved.max_concurrent_calls
-        if limit is not None and self.active_calls(resolved.id) >= limit:
+        if limit is not None and await self._active_claims(resolved.id) > limit:
+            await self._forget_claim(call.session_id)
             self._track(self._reject(resolved, call.session_id, SIP_BUSY_HERE))
             return True
 
@@ -602,29 +680,21 @@ class PhoneCallService:
                 end_reason = "shutdown"
                 return
             caller = caller_number(call.sip_headers)
-            deps = AgentDependencies(
-                settings=self._settings,
-                agent=(
-                    self._agents.for_tenant(tenant)  # type: ignore[attr-defined]
-                    if self._agents is not None
-                    else self._agent
-                ),
-                business=tenant.business,
-                emergency_routing=tenant.emergency_alerts,
-                call=CallContext(
-                    channel="phone",
-                    call_id=session_id,
-                    tenant_id=tenant.id,
-                    caller_number=caller,
-                    called_number=called_number(call.sip_headers),
-                    provider_session_id=session_id,
-                ),
-                call_control=control,
-                tenant=tenant,
-                calendar=calendar_for(tenant, self._settings),
-                reporter=reporter_for(tenant, self._settings),
-                unified_store=self._unified_store,
-            )
+            try:
+                deps = self._deps_for(running, call, control)
+            except Exception as exc:
+                # The carrier has already answered, so nothing else will release
+                # the line: transfer to staff or hang up, loudly, rather than
+                # leaving an answered call with nobody on it.
+                logger.error(
+                    "Call setup failed for %s (%s); releasing the line",
+                    session_id,
+                    type(exc).__name__,
+                )
+                end_reason = "attach_failed"
+                await self._fallback(control, running)
+                return
+            self._attach_reporter(deps, tenant)
             self._track(prefetch_availability(deps))
             self._track(restore_call_state(deps))
             # The contact-memory read feeds the first model turn; the sideband
@@ -702,8 +772,114 @@ class PhoneCallService:
             logger.error("Call %s failed: %s", session_id, type(exc).__name__)
             if running.control is None:
                 await self._reject(tenant, session_id, SIP_TEMPORARILY_UNAVAILABLE)
+            elif voice is None:
+                # Accepted but never attached: nothing further will release the
+                # line, so transfer or hang up here instead of leaving it open.
+                end_reason = "attach_failed"
+                await self._fallback(running.control, running)
         finally:
             await self._teardown(running, deps, voice, end_reason, billed_seconds)
+
+    def _deps_for(
+        self, running: _RunningCall, call: IncomingSipCall, control: SipCallControl
+    ) -> AgentDependencies:
+        """Per-call dependencies, with reporting attached separately.
+
+        Everything here is local object construction except `calendar_for` and
+        `reporter_for`, and those are the two that can raise on a bad
+        configuration. Reporting is resolved by `_attach_reporter` so a broken
+        alert route cannot abort a call that the carrier has already answered.
+        """
+        tenant = running.tenant
+        return AgentDependencies(
+            settings=self._settings,
+            agent=(
+                self._agents.for_tenant(tenant)  # type: ignore[attr-defined]
+                if self._agents is not None
+                else self._agent
+            ),
+            business=tenant.business,
+            emergency_routing=tenant.emergency_alerts,
+            call=CallContext(
+                channel="phone",
+                call_id=call.session_id,
+                tenant_id=tenant.id,
+                caller_number=caller_number(call.sip_headers),
+                called_number=called_number(call.sip_headers),
+                provider_session_id=call.session_id,
+            ),
+            call_control=control,
+            tenant=tenant,
+            calendar=calendar_for(tenant, self._settings),
+            unified_store=self._unified_store,
+        )
+
+    async def _claim_session(self, session_id: str, tenant_id: str) -> bool:
+        """Take the shared claim on this session; False when it was seen before.
+
+        A shared store that fails must not stop a call from being answered, so
+        this falls back to the in-process guard and says so once.
+        """
+        try:
+            return await self._claims.claim(session_id, tenant_id)
+        except Exception as exc:
+            logger.warning(
+                "Shared call claim failed (%s); this process now guards calls alone",
+                type(exc).__name__,
+            )
+            self._claims = InProcessCallClaims()
+            return await self._claims.claim(session_id, tenant_id)
+
+    async def _active_claims(self, tenant_id: str | None = None) -> int:
+        try:
+            return await self._claims.active(tenant_id)
+        except Exception as exc:
+            logger.warning(
+                "Shared call count failed (%s); counting this process only",
+                type(exc).__name__,
+            )
+            self._claims = InProcessCallClaims()
+            return await self._claims.active(tenant_id)
+
+    async def _release_claim(self, session_id: str) -> None:
+        try:
+            await self._claims.release(session_id)
+        except Exception as exc:
+            logger.warning(
+                "Releasing the call claim failed for %s (%s)",
+                session_id,
+                type(exc).__name__,
+            )
+
+    async def _forget_claim(self, session_id: str) -> None:
+        try:
+            await self._claims.forget(session_id)
+        except Exception as exc:
+            logger.warning(
+                "Dropping the call claim failed for %s (%s)",
+                session_id,
+                type(exc).__name__,
+            )
+
+    def _attach_reporter(self, deps: AgentDependencies, tenant: Tenant) -> None:
+        """Attach the shop's alert routes; a bad route never costs the call.
+
+        `reporter_for` raises when a shop has email reporting with dry-run off
+        and SMTP credentials are missing or rotated. Called inline while the
+        call was being set up, that exception landed after the carrier had
+        answered: no sideband, no hang-up, no report and no alert. Now the call
+        runs with the sinks that do work, the report is still written, and the
+        misconfiguration is logged as an error.
+        """
+        try:
+            deps.reporter = reporter_for(tenant, self._settings)
+        except Exception as exc:
+            logger.error(
+                "Owner report routing failed for tenant %s (%s); the call continues "
+                "and its report is written without that sink",
+                tenant.id,
+                type(exc).__name__,
+            )
 
     async def _preload_shared_memory(
         self, tenant: Tenant, caller: str | None, deps: AgentDependencies
@@ -838,6 +1014,8 @@ class PhoneCallService:
         fixture_task = asyncio.create_task(self._watch_greeting_fixture(running))
         greeting_sent_task = asyncio.create_task(self._watch_greeting_sent(running))
         stalled_task = asyncio.create_task(stalled.wait())
+        started = time.monotonic()
+        outcome: tuple[EndReason, float] = ("shutdown", billed)
         try:
             max_seconds = running.max_call_seconds or self._settings.phone_max_call_seconds
             timeout = (
@@ -851,22 +1029,24 @@ class PhoneCallService:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if running.stop.is_set():
-                return "shutdown", billed
-            if not done:
-                return "max_duration", billed
-            if stalled_task in done:
-                return "no_session_start", billed
-            if bridge_task in done:
+                outcome = ("shutdown", billed)
+            elif not done:
+                outcome = ("max_duration", billed)
+            elif stalled_task in done:
+                outcome = ("no_session_start", billed)
+            elif bridge_task in done:
                 if idle_ended:
-                    return "idle_timeout", billed
-                if remote_ended:
-                    return "remote", billed
-                if exc := bridge_task.exception():
-                    logger.warning(
-                        "Bridge raised for %s: %s", running.session_id, type(exc).__name__
-                    )
-                return "sideband_lost", billed
-            return "shutdown", billed
+                    outcome = ("idle_timeout", billed)
+                elif remote_ended:
+                    outcome = ("remote", billed)
+                else:
+                    if exc := bridge_task.exception():
+                        logger.warning(
+                            "Bridge raised for %s: %s", running.session_id, type(exc).__name__
+                        )
+                    outcome = ("sideband_lost", billed)
+            else:
+                outcome = ("shutdown", billed)
         finally:
             for task in (
                 bridge_task,
@@ -891,6 +1071,13 @@ class PhoneCallService:
                     stalled_task,
                     return_exceptions=True,
                 )
+        if outcome[1] <= 0.0:
+            # No usage event arrived before the call ended. A call that ends
+            # early was still billed by the provider, so the wall clock the
+            # bridge was up is the floor: reporting zero undercounts the trial
+            # and lets a trial line run past its minutes.
+            outcome = (outcome[0], max(0.0, time.monotonic() - started))
+        return outcome
 
     async def _watch_no_session_start(
         self,
@@ -1157,11 +1344,16 @@ class PhoneCallService:
             if state != "failed":
                 return
         try:
-            await control.hang_up()
+            released = await control.hang_up()
         except Exception:
+            released = False
+        if not released:
+            # The control reports failure by returning False as well as by
+            # raising: a request that came back 500 leaves the line up just the
+            # same, and the retry has to know.
             if running is not None:
                 running.hang_up_failed = True
-            logger.exception(
+            logger.error(
                 "Fallback hang-up failed%s; the carrier may still hold the line",
                 f" for {running.session_id}" if running is not None else "",
             )
@@ -1179,6 +1371,7 @@ class PhoneCallService:
         tenant = running.tenant
         session_id = call.session_id
         voice: SteerableVoiceSession | None = None
+        answered_at: float | None = None
         try:
             running.control = self._provider.call_control(tenant, session_id)
             await asyncio.wait_for(
@@ -1189,6 +1382,7 @@ class PhoneCallService:
                 ),
                 timeout=15.0,
             )
+            answered_at = time.monotonic()
             voice = self._provider.attach(tenant, session_id)
             await voice.start()
             # A trial-ended call is still a recorded call when recording is on,
@@ -1242,7 +1436,47 @@ class PhoneCallService:
                         type(exc).__name__,
                     )
             self._active.pop(session_id, None)
+            self._trial_reservations.pop(session_id, None)
+            await self._release_claim(session_id)
             logger.info("Trial-ended call %s released", session_id)
+            # A denied call is still answered and still billed by the provider.
+            # Recording nothing left the trial meter untouched and the owner
+            # unaware, so repeat calls to a capped line were free and invisible.
+            await self._report_trial_ended(
+                running,
+                call,
+                max(0.0, time.monotonic() - answered_at) if answered_at else 0.0,
+            )
+
+    async def _report_trial_ended(
+        self, running: _RunningCall, call: IncomingSipCall, billed_seconds: float
+    ) -> None:
+        """Write the denied call's report so the trial meter moves.
+
+        Never raises: the line is already released and the caller is gone, so a
+        reporting fault here must not escape the task.
+        """
+        control = running.control if running.control is not None else NoCallControl()
+        try:
+            deps = self._deps_for(running, call, control)
+        except Exception as exc:
+            logger.error(
+                "Trial-ended report skipped for %s (%s)",
+                call.session_id,
+                type(exc).__name__,
+            )
+            return
+        self._attach_reporter(deps, running.tenant)
+        try:
+            await report_call(
+                deps, end_reason="trial_ended", billed_seconds=billed_seconds
+            )
+        except Exception as exc:
+            logger.error(
+                "Trial-ended report failed for %s (%s)",
+                call.session_id,
+                type(exc).__name__,
+            )
 
     async def _let_message_play(self, running: _RunningCall, message: str) -> None:
         """Wait out the spoken sentence, bounded, so the caller is not cut off."""
@@ -1308,12 +1542,14 @@ class PhoneCallService:
                 and control.transfer_state not in ("requested", "unknown")
             ) or running.hang_up_failed:
                 try:
-                    await control.hang_up()
+                    released = await control.hang_up()
                 except Exception:
+                    released = False
+                if not released:
                     # The line may still be up and billing. Say so loudly, and
                     # carry on: the sideband still has to close and the report
                     # still has to be written, or the owner sees nothing at all.
-                    logger.exception(
+                    logger.error(
                         "Hang-up failed for %s; the carrier may still hold the line",
                         running.session_id,
                     )
@@ -1322,6 +1558,12 @@ class PhoneCallService:
                 await voice.close()
             except Exception:
                 logger.exception("Failed to close sideband session")
+        # The line is released and the sideband is closed: this call no longer
+        # occupies a concurrency slot, whatever the reporting sinks do next.
+        # Holding the slot through a slow sink blocked new callers at the cap.
+        self._active.pop(running.session_id, None)
+        self._trial_reservations.pop(running.session_id, None)
+        await self._release_claim(running.session_id)
         if deps is not None:
             # Reporting must never stop a call from finishing cleanly, and a
             # reporting crash must not be silent: report_call is documented not

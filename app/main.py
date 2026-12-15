@@ -288,6 +288,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 agents=getattr(app.state, "agents", None),
                 provider=provider,
                 unified_store=app.state.unified_sms_store,
+                claims=_call_claims(settings),
             )
             # LIFO cleanup drains calls before closing provider and agent clients.
             resources.push_async_callback(app.state.phone_calls.aclose)
@@ -323,14 +324,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
 
 
+def _call_claims(settings):
+    """The shared call-claim store when Postgres is configured.
+
+    A second replica cannot see another process's in-flight calls, so the dedupe
+    and concurrency guards live in Postgres wherever the deployment has it.
+    Without a database this returns None and the service keeps its in-process
+    guard, which is the single-replica deployment the runbook describes.
+    """
+    from app.calls.claims import PostgresCallClaims
+
+    if settings.call_state_database_url is None:
+        return None
+    return PostgresCallClaims(settings.call_state_database_url.get_secret_value())
+
+
 async def _init_durable_stores(dsn: str) -> None:
     """Run the idempotent schema initializers for the Postgres-backed stores."""
     from app.agent.state import PostgresCallStateStore
+    from app.calls.claims import initialize_call_claims
     from app.owner_sms_store import OwnerSmsStore
     from app.reporting.emergency import EmergencyAlertStore
     from app.reporting.outbox import ReportOutbox
 
     await PostgresCallStateStore(dsn).initialize()
+    await initialize_call_claims(dsn)
     await ReportOutbox(dsn).initialize()
     await OwnerSmsStore(dsn).initialize()
     await EmergencyAlertStore(dsn).initialize()

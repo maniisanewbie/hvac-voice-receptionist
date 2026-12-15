@@ -621,7 +621,12 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
         cutoff = datetime.now(UTC) - timedelta(days=days)
         async with self._lock:
             self._contacts = {
-                key: value for key, value in self._contacts.items() if value.updated_at >= cutoff
+                key: value
+                for key, value in self._contacts.items()
+                # An opt-out is the customer's instruction, not history: it
+                # outlives retention, or a forgotten STOP means texting them
+                # again.
+                if value.updated_at >= cutoff or value.opted_out
             }
             self._events = {
                 key: value for key, value in self._events.items() if value.occurred_at >= cutoff
@@ -1144,7 +1149,7 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
             )
             await conn.execute(
                 "DELETE FROM unified_contacts WHERE updated_at < "
-                "CURRENT_TIMESTAMP - (%s * INTERVAL '1 day')",
+                "CURRENT_TIMESTAMP - (%s * INTERVAL '1 day') AND opted_out = FALSE",
                 (days,),
             )
 

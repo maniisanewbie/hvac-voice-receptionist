@@ -61,19 +61,28 @@ async def close_pools() -> None:
         del _pools[dsn]
 
 
+async def store_connection(dsn: str, *, connect: Any = None):
+    """A pooled connection for the shared Postgres stores.
+
+    `connect` keeps the legacy per-operation path for tests and one-off
+    scripts; the pool is the normal route.
+    """
+    if connect is not None:
+        return await connect(
+            dsn, connect_timeout=2,
+            options=_CONNECT_OPTIONS,
+        )
+    pool = await _pool_for(dsn)
+    return pool.connection()
+
+
 class PostgresCallStateStore:
     def __init__(self, dsn: str, *, connect: Any = None) -> None:
         self._dsn = dsn
         self._connect = connect
 
     async def _connection(self):
-        if self._connect is not None:
-            return await self._connect(
-                self._dsn, connect_timeout=2,
-                options=_CONNECT_OPTIONS,
-            )
-        pool = await _pool_for(self._dsn)
-        return pool.connection()
+        return await store_connection(self._dsn, connect=self._connect)
 
     async def initialize(self) -> None:
         async with await self._connection() as connection:

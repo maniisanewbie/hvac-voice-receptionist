@@ -63,7 +63,12 @@ async def send_owner_sms(settings, tenant, key, text):
             return "held_storage"
         status = await _send_owner_sms(settings, tenant, intro_key, frozen or introduction(tenant))
         if status != "accepted":
-            return status
+            # The introduction is a courtesy; the summary is the alert. Losing
+            # the summary because the hello failed loses the whole call.
+            logger.warning(
+                "Owner introduction not sent (%s); sending the call summary anyway",
+                status,
+            )
         return await _send_owner_sms(settings, tenant, key, text)
 
 
