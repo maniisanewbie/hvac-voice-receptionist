@@ -104,6 +104,15 @@ def _draft_code() -> str:
     return token_hex(2).upper()
 
 
+def _still_upcoming(value: datetime | None, now: datetime) -> bool:
+    """True for a booking that has not happened yet, so retention must keep it."""
+    if value is None:
+        return False
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value >= now
+
+
 def _request_from_row(row: tuple) -> StaffRequest:
     """Column order: ... external_id, booked_for, booked_until, created_at, updated_at.
 
@@ -618,7 +627,8 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
     async def delete_older_than(self, days: int) -> None:
         if days < 1:
             raise ValueError("Retention must be at least one day")
-        cutoff = datetime.now(UTC) - timedelta(days=days)
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(days=days)
         async with self._lock:
             self._contacts = {
                 key: value
@@ -632,7 +642,13 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
                 key: value for key, value in self._events.items() if value.occurred_at >= cutoff
             }
             self._requests = {
-                key: value for key, value in self._requests.items() if value.updated_at >= cutoff
+                key: value
+                for key, value in self._requests.items()
+                # A booking still ahead of us is not history: deleting the row
+                # drops it from the shop's schedule before the customer arrives.
+                if value.updated_at >= cutoff
+                or _still_upcoming(value.booked_for, now)
+                or _still_upcoming(value.booked_until, now)
             }
             self._drafts = {
                 key: value for key, value in self._drafts.items() if value.updated_at >= cutoff
@@ -1134,7 +1150,9 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
             )
             await conn.execute(
                 "DELETE FROM unified_requests WHERE updated_at < "
-                "CURRENT_TIMESTAMP - (%s * INTERVAL '1 day')",
+                "CURRENT_TIMESTAMP - (%s * INTERVAL '1 day') "
+                "AND (booked_for IS NULL OR booked_for < CURRENT_TIMESTAMP) "
+                "AND (booked_until IS NULL OR booked_until < CURRENT_TIMESTAMP)",
                 (days,),
             )
             await conn.execute(

@@ -11,6 +11,7 @@ from app.calls import phone as phone_module
 from app.core.config import Settings
 from app.reporting.outbox import ReportOutbox
 from app.tenants.models import TenantsFile, TrialConfig
+from app.unified_sms.store import InMemoryContactMemoryStore
 from app.voice.openai_live import (
     build_live_instructions,
     build_sip_accept_session,
@@ -356,3 +357,23 @@ async def test_a_failed_trial_ended_hang_up_is_reported_not_swallowed(
     assert provider.voices["live_trial_nohangup"].closed
     assert service.active_calls() == 0
     await service.aclose()
+
+
+# -- retention never deletes an appointment that has not happened yet --------
+
+
+async def test_retention_keeps_a_future_booking() -> None:
+    store = InMemoryContactMemoryStore()
+    kept, _ = await store.ensure_request("t1", "+15555550100", "Furnace service.", source="voice")
+    dropped, _ = await store.ensure_request("t1", "+15555550101", "Old call.", source="voice")
+    far_ahead = datetime.now(UTC) + timedelta(days=40)
+    await store.set_booked_for("t1", kept.ref, far_ahead)
+    old = datetime.now(UTC) - timedelta(days=400)
+    for key, request in list(store._requests.items()):
+        store._requests[key] = request.model_copy(update={"updated_at": old})
+
+    await store.delete_older_than(28)
+
+    rows = await store.requests("t1", limit=10)
+    assert [row.ref for row in rows] == [kept.ref], "a booked job vanished from the schedule"
+    assert await store.request_by_ref("t1", dropped.ref) is None
