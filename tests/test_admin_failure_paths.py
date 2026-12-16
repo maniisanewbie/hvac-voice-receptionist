@@ -104,3 +104,26 @@ async def test_a_healthy_assign_moves_the_text() -> None:
 # Shop creation's invalid input is covered where it belongs: tests/test_admin_shops.py
 # exercises every refused field, the duplicate number, the duplicate name and the
 # missing store, each asserting the form comes back with a banner and nothing written.
+
+
+class StuckInbox(InMemorySmsInbox):
+    """An inbox that saves the contact but cannot move the text."""
+
+    async def assign(self, *_a, **_k):
+        raise RuntimeError("connection refused")
+
+
+async def test_an_assign_that_moves_nothing_says_what_did_change() -> None:
+    """The contact row is written before the text is moved, so the page must not
+    claim nothing changed: the number now routes to that shop."""
+    app = app_with(HealthyStore())
+    app.state.sms_inbox = StuckInbox()
+    await app.state.sms_inbox.add("inbox-1", "+13175550901", "my heat is out", UNASSIGNED)
+
+    response = await post(app, "/admin/inbox/assign", {"item_id": "inbox-1", "tenant_id": "shop-a"})
+    assert response.status_code == 303
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert "now saved as a client of that shop" in query["err"][0]
+    assert "still waiting here" in query["err"][0]
+    assert "Nothing was changed" not in query["err"][0]
+    assert (await app.state.sms_inbox.get("inbox-1")).status == UNASSIGNED

@@ -200,8 +200,12 @@ async def admin_inbox_assign(request: Request) -> Response:
         await inbox.assign(item.id, tenant.id)
     except Exception as exc:
         logger.warning("inbox assign could not move the text (%s)", type(exc).__name__)
+        # The contact row above is already saved, so the number now routes to
+        # that shop. Saying "nothing was changed" would be a wrong statement to
+        # the operator: the text is still waiting, the routing has moved.
         return _fail(
-            "The text was not moved to that shop. Nothing was changed. Try again in a minute."
+            "That number is now saved as a client of that shop, but the text is still "
+            "waiting here. Try again in a minute."
         )
     logger.info("inbox text %s assigned to shop %s", item.id, tenant.id)
     return RedirectResponse(
