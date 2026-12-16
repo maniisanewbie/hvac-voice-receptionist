@@ -211,3 +211,50 @@ def test_default_tenant_query_param_works() -> None:
             message = ws.receive_json()
     assert message["type"] == "error"
 
+
+
+def test_browser_session_reports_its_billed_seconds(monkeypatch) -> None:
+    """A browser session's provider usage reaches the saved report.
+
+    Without it the shop's month-to-date money page could not see browser
+    minutes, and one report with an unknown duration made a trial's saved-usage
+    read fail, which dropped the trial's total cap to a per-call cap.
+    """
+    from app.api.websocket import voice as voice_module
+    from app.voice.session import UsageEvent
+
+    captured: dict[str, float | None] = {}
+
+    async def fake_report_call(deps, *, end_reason=None, billed_seconds=None):
+        captured["end_reason"] = end_reason
+        captured["billed_seconds"] = billed_seconds
+
+    monkeypatch.setattr(voice_module, "report_call", fake_report_call)
+
+    fake = FakeVoiceSession(events=[UsageEvent(seconds=42.5)])
+    settings = Settings(realtime_voice_api_key="test")
+    agent = create_agent(settings)
+    deps = AgentDependencies(
+        settings=settings, agent=agent, business=BusinessProfile.from_settings(settings)
+    )
+
+    def override_deps(websocket: WebSocket) -> AgentDependencies:
+        return deps
+
+    def override_factory():
+        return lambda s, t: fake
+
+    app.dependency_overrides[get_agent_dependencies] = override_deps
+    app.dependency_overrides[get_voice_session_factory] = override_factory
+    try:
+        with TestClient(app) as client:
+            app.state.settings = settings
+            with client.websocket_connect("/ws/voice") as ws:
+                ws.receive_json()  # status: started
+                usage = ws.receive_json()
+                ws.close()
+    finally:
+        app.dependency_overrides.clear()
+
+    assert usage == {"type": "usage", "seconds": 42.5}
+    assert captured["billed_seconds"] == 42.5

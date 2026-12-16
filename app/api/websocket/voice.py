@@ -12,6 +12,7 @@ JSON text frames of type `transcript`, `status`, `usage`, `intake`, or `error`.
 import asyncio
 import contextlib
 import logging
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, WebSocketException, status
@@ -158,7 +159,15 @@ async def voice_ws(
         on_turn_complete=send_intake,
     )
 
+    # GPT-Live bills the whole session, so the provider's cumulative usage is
+    # the duration that gets reported. Without it a browser session's minutes
+    # were never saved: the shop's money page could not see them, and one such
+    # report made a trial's saved-usage read fail outright, which silently
+    # dropped the trial's total-minutes cap back to a per-call cap.
+    billed = 0.0
+
     async def emit(event: VoiceEvent) -> None:
+        nonlocal billed
         if isinstance(event, AudioOutputEvent):
             await websocket.send_bytes(event.data)
         elif isinstance(event, TranscriptEvent):
@@ -172,6 +181,7 @@ async def voice_ws(
                 {"type": "status", "kind": event.kind, "detail": event.detail}
             )
         elif isinstance(event, UsageEvent):
+            billed = event.seconds
             await websocket.send_json({"type": "usage", "seconds": event.seconds})
 
     async def client_to_voice() -> None:
@@ -190,6 +200,7 @@ async def voice_ws(
                 await voice.send_audio(data[:aligned])
 
     tasks: list[asyncio.Task[None]] = []
+    started = time.monotonic()
     try:
         await voice.start()
         await emit(SessionEvent(kind="started"))
@@ -212,7 +223,20 @@ async def voice_ws(
         websocket.app.state.browser_active_sessions -= 1
         # Shielded so teardown completes even if this handler is cancelled:
         # an unclosed GPT-Live session keeps billing until it times out.
-        await asyncio.shield(asyncio.create_task(_teardown(tasks, voice, websocket, deps)))
+        await asyncio.shield(
+            asyncio.create_task(
+                _teardown(
+                    tasks,
+                    voice,
+                    websocket,
+                    deps,
+                    # No usage event means no measurement: the wall clock the
+                    # session was up is the floor, exactly as the phone path
+                    # treats a call that ended before its first usage report.
+                    billed_seconds=billed or max(0.0, time.monotonic() - started),
+                )
+            )
+        )
 
 
 async def _teardown(
@@ -220,6 +244,8 @@ async def _teardown(
     voice: VoiceSession,
     websocket: WebSocket,
     deps: AgentDependencies,
+    *,
+    billed_seconds: float = 0.0,
 ) -> None:
     for task in tasks:
         task.cancel()
@@ -229,7 +255,7 @@ async def _teardown(
     except Exception:
         logger.exception("Failed to close voice session")
     log_call_summary(deps)
-    await report_call(deps)
+    await report_call(deps, billed_seconds=billed_seconds)
     if websocket.client_state is WebSocketState.CONNECTED:
         with contextlib.suppress(Exception):
             await websocket.close()
