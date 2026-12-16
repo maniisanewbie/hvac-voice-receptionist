@@ -112,8 +112,16 @@ class PostgresCallClaims:
         return await store_connection(self._dsn, connect=self._connect)
 
     async def initialize(self) -> None:
-        async with await self._connection() as connection:
-            await connection.execute(SCHEMA)
+        try:
+            async with await self._connection() as connection:
+                await connection.execute(SCHEMA)
+        except Exception:
+            # `CREATE TABLE IF NOT EXISTS` is not atomic against an identical
+            # concurrent create, so when two replicas start together the loser
+            # gets a duplicate-key error for a table that now exists. One retry
+            # settles it; a second failure is a real problem and is raised.
+            async with await self._connection() as connection:
+                await connection.execute(SCHEMA)
         self._ready = True
 
     async def claim(self, session_id: str, tenant_id: str) -> bool:

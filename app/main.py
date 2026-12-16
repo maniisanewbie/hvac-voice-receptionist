@@ -289,6 +289,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 provider=provider,
                 unified_store=app.state.unified_sms_store,
                 claims=_call_claims(settings),
+                trial_reservations=_trial_reservations(settings),
             )
             # LIFO cleanup drains calls before closing provider and agent clients.
             resources.push_async_callback(app.state.phone_calls.aclose)
@@ -339,16 +340,33 @@ def _call_claims(settings):
     return PostgresCallClaims(settings.call_state_database_url.get_secret_value())
 
 
+def _trial_reservations(settings):
+    """The shared trial-minute ledger when Postgres is configured.
+
+    A second replica cannot see this process's calls in flight, so the trial's
+    total is only enforced across replicas when the reservations are shared.
+    Without a database this returns None and the service keeps its in-process
+    ledger, which is the single-replica deployment the runbook describes.
+    """
+    from app.calls.trial_reservations import PostgresTrialReservations
+
+    if settings.call_state_database_url is None:
+        return None
+    return PostgresTrialReservations(settings.call_state_database_url.get_secret_value())
+
+
 async def _init_durable_stores(dsn: str) -> None:
     """Run the idempotent schema initializers for the Postgres-backed stores."""
     from app.agent.state import PostgresCallStateStore
     from app.calls.claims import initialize_call_claims
+    from app.calls.trial_reservations import initialize_trial_reservations
     from app.owner_sms_store import OwnerSmsStore
     from app.reporting.emergency import EmergencyAlertStore
     from app.reporting.outbox import ReportOutbox
 
     await PostgresCallStateStore(dsn).initialize()
     await initialize_call_claims(dsn)
+    await initialize_trial_reservations(dsn)
     await ReportOutbox(dsn).initialize()
     await OwnerSmsStore(dsn).initialize()
     await EmergencyAlertStore(dsn).initialize()

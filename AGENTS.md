@@ -143,6 +143,26 @@ A shop created from the admin page arrives with a trial cap (2 days, 30 minutes,
 owner's mobile, and an owner email when one is entered: a shop nobody capped can
 burn minutes with nothing to stop it.
 
+### Trial admission: the total is held, not just measured
+
+A trial's total is decided in two steps. The saved reports say what earlier
+calls spent; the calls in flight are held in the shared ledger
+(`app/calls/trial_reservations.py`) at their own per-call cap, and the decision
+uses both. The reservation itself is the atomic step: one statement, under a
+per-shop advisory lock, that only adds the seconds when the trial still fits
+them. So ten calls arriving together, or two replicas admitting the same shop,
+cannot each be handed the same remaining minutes. The seconds are released when
+the call ends, after its report is written, so saved usage covers the call
+before the reservation stops counting.
+
+A usage read that fails falls back to the last good figure, and to the seconds
+held by calls in flight when there is no earlier reading: a failed read never
+leaves a call on its per-call cap alone while anything is known. When nothing
+is known at all (no saved usage, no earlier reading, no reservation) the call is
+still answered on its per-call cap, and the admission is logged at ERROR as
+unmetered: dropping a paying shop's caller over a database problem is the worse
+failure for a receptionist.
+
 ### Tenant routing and multitenancy
 
 - `TENANTS_FILE` unset: one implicit tenant (`DEFAULT_TENANT_ID` or "default")
@@ -311,6 +331,33 @@ burn minutes with nothing to stop it.
 - **`app/calls/summary.py`** — `log_call_summary(deps)`: PII-free call outcome
   (channel, tenant, urgency, hazard, booking progress).
 
+- **`app/calls/claims.py`** — `CallClaims`: who owns an in-flight call session,
+  so two processes cannot both answer it. `PostgresCallClaims` (used whenever
+  `CALL_STATE_DATABASE_URL` is set) puts the claim in a `call_claims` table
+  keyed by session id: the primary key is the dedupe, `released_at` keeps a
+  finished session answering "seen" to a retried webhook, and rows older than
+  `CLAIM_TTL_SECONDS` (1 h) are pruned. `InProcessCallClaims` is the
+  single-replica deployment. A shared store that raises is logged at ERROR and
+  the call is answered on this process's own guard, which still rejects a
+  duplicate here; the fallback is per call, never sticky, so a recovered
+  database takes the guard back. A duplicate landing on *another* replica while
+  the store is down cannot be seen. `initialize_call_claims` is bounded to 1 s
+  so a database that is not answering cannot fail startup.
+
+- **`app/calls/trial_reservations.py`** — `TrialReservations`: the trial minutes
+  held for calls in flight, so a trial's total cannot be handed out twice.
+  `PostgresTrialReservations` (when `CALL_STATE_DATABASE_URL` is set) reserves in
+  one `INSERT … SELECT` guarded by `pg_advisory_xact_lock(hashtext(tenant))` in
+  the same transaction: the lock is what makes the summed live reservations safe
+  to read, and the insert only happens when saved usage + live reservations +
+  the request still fit `max_minutes`. Rows carry `expires_at`
+  (`RESERVATION_TTL_SECONDS`, 15 min) so a process that dies mid-call cannot
+  hold minutes for ever, and are deleted when the call ends, after its report is
+  written. `InProcessTrialReservations` is the single-replica deployment and the
+  fallback: when the shared store cannot answer, the call is still answered,
+  still capped per call, and its seconds are held in this process's ledger (a
+  second replica cannot see them), logged at ERROR.
+
 - **`app/reporting/`** — `report.py`: `CallReport` (call_id, channel,
   tenant, business, caller/called numbers, end reason, billed seconds,
   ended_at, full `CallIntake` — contains caller PII by design — plus
@@ -350,7 +397,9 @@ burn minutes with nothing to stop it.
   invalid_signature with the SDK's reason logged (e.g. signature mismatch,
   timestamp too old, missing header), 400 malformed, 200 ignored/accepted/duplicate) and
   `handle_incoming_call` (TTL dedupe on session id, retaining active calls past
-  TTL; tenant routing; a shared-webhook call resolving to a tenant with its
+  TTL, plus the shared claim from `app/calls/claims.py` so a retried webhook
+  that lands on another replica is a duplicate there too; tenant routing; a
+  shared-webhook call resolving to a tenant with its
   own webhook secret is rejected 404 with the platform client; admission
   rejects 404/480/486 as tracked best-effort tasks; platform-wide
   `phone_max_concurrent_calls` cap checked before per-tenant
@@ -644,10 +693,11 @@ sideband factory failure/retry, active-call dedupe beyond TTL, readiness,
   `WORK_CALENDAR_PATH`, not per-tenant `reporting`/`calendar` paths).
 - Authentication for the browser channel (`?tenant=` is unauthenticated;
   the channel is disabled in file mode).
-- Shared dedupe/concurrency store for multi-instance deployments: webhook
-  dedupe, `max_concurrent_calls`, and `phone_max_concurrent_calls` are
-  in-process only (single server instance assumed); OpenAI's
-  first-decision-wins (`decision_already_made`) guards double accepts.
+- Trial minutes held in a shared ledger only when `CALL_STATE_DATABASE_URL`
+  is set: without it the ledger is in-process, so a second replica cannot see
+  the first one's calls in flight (single server instance assumed). The same
+  applies to a store that is unreachable at that moment. OpenAI's
+  first-decision-wins (`decision_already_made`) still guards double accepts.
 - `AudioBuffer` framing/backpressure.
 
 ## Verification

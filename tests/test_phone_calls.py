@@ -174,6 +174,8 @@ def make_service(
     provider: FakeProvider | None = None,
     registry=None,
     instructions: list[str] | None = None,
+    claims=None,
+    trial_reservations=None,
     **settings_overrides,
 ) -> tuple[PhoneCallService, FakeProvider]:
     settings_overrides.setdefault("realtime_voice_idle_timeout_seconds", 0.0)
@@ -196,7 +198,14 @@ def make_service(
     if registry is None:
         registry = InMemoryTenantRegistry(tenants, default_tenant_id=default_tenant_id)
     provider = provider or FakeProvider(settings)
-    service = PhoneCallService(settings=settings, tenants=registry, agent=agent, provider=provider)
+    service = PhoneCallService(
+        settings=settings,
+        tenants=registry,
+        agent=agent,
+        provider=provider,
+        claims=claims,
+        trial_reservations=trial_reservations,
+    )
     return service, provider
 
 

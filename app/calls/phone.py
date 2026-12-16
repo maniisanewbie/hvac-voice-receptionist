@@ -33,6 +33,10 @@ from app.calls.bridge import MAX_SEEN_DELEGATIONS, VoiceAgentBridge
 from app.calls.claims import CallClaims, InProcessCallClaims
 from app.calls.summary import log_call_summary
 from app.calls.trial import TrialUsageUnavailable, decide_trial_call, tenant_trial_usage_seconds
+from app.calls.trial_reservations import (
+    InProcessTrialReservations,
+    TrialReservations,
+)
 from app.core.timing import TimingRecorder
 from app.reporting.report import report_call, reporter_for
 from app.scheduling.calendar import calendar_for
@@ -237,6 +241,7 @@ class PhoneCallService:
         unified_store=None,
         agents: object | None = None,
         claims: CallClaims | None = None,
+        trial_reservations: TrialReservations | None = None,
     ) -> None:
         self._settings = settings
         self._tenants = tenants
@@ -249,6 +254,12 @@ class PhoneCallService:
         # Shared across replicas when Postgres is configured; in this process
         # only otherwise. See app/calls/claims.py.
         self._claims: CallClaims = claims if claims is not None else InProcessCallClaims()
+        # A second guard for the same session in this process, so a shared
+        # store that cannot answer never makes this process answer one call
+        # twice. None when the shared store is this process.
+        self._local_claims: InProcessCallClaims | None = (
+            None if isinstance(self._claims, InProcessCallClaims) else InProcessCallClaims()
+        )
         self._closing = False
         # session_id -> insert time; OpenAI may retry webhooks within seconds.
         self._seen: dict[str, float] = {}
@@ -258,10 +269,21 @@ class PhoneCallService:
         self._active: dict[str, _RunningCall] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._teardowns: set[asyncio.Task[None]] = set()
-        # session_id -> (tenant id, seconds) for calls admitted on a trial and
-        # not yet torn down. Admission adds these to the saved usage, so calls
-        # arriving together cannot each spend the same remaining minutes.
-        self._trial_reservations: dict[str, tuple[str, float]] = {}
+        # The seconds held for calls admitted on a trial and not yet torn down.
+        # Admission adds them to the saved usage, so calls arriving together,
+        # on this replica or another one, cannot each spend the same remaining
+        # minutes. See app/calls/trial_reservations.py.
+        self._trial_reservations: TrialReservations = (
+            trial_reservations if trial_reservations is not None else InProcessTrialReservations()
+        )
+        # This process's own ledger, used only when the shared one is a
+        # different object: it keeps the total enforced, and this process's
+        # calls deduped, while the shared store cannot answer.
+        self._trial_fallback: InProcessTrialReservations | None = (
+            None
+            if isinstance(self._trial_reservations, InProcessTrialReservations)
+            else InProcessTrialReservations()
+        )
         # tenant id -> the last usage figure a durable read returned. A later
         # read that fails falls back to it, so a broken read cannot switch the
         # trial's total cap off for every call until the store recovers.
@@ -493,6 +515,7 @@ class PhoneCallService:
             logger.info("Duplicate incoming-call webhook for session %s", call.session_id)
             return False
         trial_cap: float | None = None
+        saved_usage = 0.0
         if resolved.trial is not None:
             used: float | None = None
             try:
@@ -500,44 +523,46 @@ class PhoneCallService:
                     self._settings, resolved.id, resolved.trial.started_at
                 )
             except TrialUsageUnavailable as exc:
-                used = self._trial_usage_floor.get(resolved.id)
-                logger.warning(
-                    "Trial usage unavailable for %s (%s); %s",
-                    resolved.id,
-                    exc,
-                    (
-                        f"the last known {used:.0f}s and the calls in flight still count"
-                        if used is not None
-                        else "no earlier reading exists, so only the per-call cap applies"
-                    ),
-                )
+                logger.warning("Trial usage unavailable for %s (%s)", resolved.id, exc)
             except Exception as exc:
-                used = self._trial_usage_floor.get(resolved.id)
                 logger.warning(
-                    "Unexpected trial read error for %s (%s); %s",
+                    "Unexpected trial read error for %s (%s)",
                     resolved.id,
                     type(exc).__name__,
-                    (
-                        f"the last known {used:.0f}s and the calls in flight still count"
-                        if used is not None
-                        else "no earlier reading exists, so only the per-call cap applies"
-                    ),
                 )
             else:
                 # Remember a good reading: a later failure must not drop the
                 # total cap back to nothing.
                 self._trial_usage_floor[resolved.id] = used
+            if used is None:
+                used = self._trial_usage_floor.get(resolved.id)
+            # What the saved reports say, without the calls in flight: the
+            # shared reservation statement adds those itself.
+            saved_usage = used if used is not None else 0.0
             # Calls already admitted on this trial have spent nothing yet as far
-            # as the saved usage knows, but each may run to its own cap. Count
-            # them here, or ten calls arriving together each see the same
-            # remaining minutes and together blow through the trial's total.
-            reserved = sum(
-                seconds
-                for tenant_id, seconds in self._trial_reservations.values()
-                if tenant_id == resolved.id
-            )
-            if used is not None and reserved:
+            # as the saved usage knows, but each may run to its own cap. Their
+            # held seconds live in the shared ledger when Postgres is
+            # configured, so a call admitted on another replica counts here too.
+            reserved = await self._reserved_seconds(resolved.id)
+            if used is not None:
                 used += reserved
+            elif reserved:
+                # A failed usage read must not leave the call on its per-call
+                # cap alone. The seconds held by calls in flight are usage that
+                # has not been reported yet, so they govern the total.
+                used = reserved
+                logger.error(
+                    "Trial usage unreadable for %s and no earlier reading exists; "
+                    "the %.0fs held by calls in flight governs the total",
+                    resolved.id,
+                    reserved,
+                )
+            else:
+                logger.error(
+                    "Trial usage unreadable for %s and nothing is held for it; "
+                    "this call runs on its per-call cap alone",
+                    resolved.id,
+                )
             decision = decide_trial_call(
                 trial=resolved.trial,
                 used_seconds=used,
@@ -553,16 +578,10 @@ class PhoneCallService:
                     call.session_id,
                     decision.reason,
                 )
-                self._track(
-                    self._run_trial_ended(running, call, resolved.trial.ended_message)
-                )
+                self._track(self._run_trial_ended(running, call, resolved.trial.ended_message))
                 return True
             trial_cap = decision.call_cap_seconds
-            if trial_cap is not None:
-                self._trial_reservations[call.session_id] = (resolved.id, trial_cap)
-        max_seconds = (
-            trial_cap if trial_cap is not None else self._settings.phone_max_call_seconds
-        )
+        max_seconds = trial_cap if trial_cap is not None else self._settings.phone_max_call_seconds
         min_viable = self._settings.phone_min_viable_call_seconds
         if max_seconds and max_seconds < min_viable:
             # Accept + attach latency can consume a cap this small before the
@@ -592,6 +611,27 @@ class PhoneCallService:
             return True
 
         running = _RunningCall(resolved, call.session_id, received_at=received_at)
+        if resolved.trial is not None and trial_cap is not None:
+            # Hold the seconds this call may spend against the trial's total.
+            # The decision above read the trial a moment ago; this is the
+            # atomic one, so a call admitted on another replica in between
+            # cannot be handed the same minutes.
+            granted = await self._reserve_trial_seconds(
+                call.session_id,
+                resolved.id,
+                trial_cap,
+                used_seconds=saved_usage,
+                cap_seconds=resolved.trial.max_minutes * 60.0,
+            )
+            if granted is None:
+                logger.info(
+                    "Trial reservation refused for call %s (trial_minutes_used)",
+                    call.session_id,
+                )
+                self._active[call.session_id] = running
+                self._track(self._run_trial_ended(running, call, resolved.trial.ended_message))
+                return True
+            trial_cap = granted
         running.max_call_seconds = trial_cap
         self._active[call.session_id] = running
         logger.info("Routing call %s to tenant %s (%s)", call.session_id, resolved.id, route)
@@ -818,30 +858,47 @@ class PhoneCallService:
         """Take the shared claim on this session; False when it was seen before.
 
         A shared store that fails must not stop a call from being answered, so
-        this falls back to the in-process guard and says so once.
+        the call falls back to this process's own guard and says so at ERROR.
+        The fallback is per call, never sticky: the next call asks the shared
+        store again, so a recovered database takes the guard back. While the
+        store is down a duplicate that lands on another replica cannot be seen
+        here, which is the one thing this process alone cannot prevent.
         """
+        if self._local_claims is not None and not await self._local_claims.claim(
+            session_id, tenant_id
+        ):
+            return False
         try:
-            return await self._claims.claim(session_id, tenant_id)
+            claimed = await self._claims.claim(session_id, tenant_id)
         except Exception as exc:
-            logger.warning(
-                "Shared call claim failed (%s); this process now guards calls alone",
+            logger.error(
+                "Shared call claim failed (%s); answering %s on this process's guard "
+                "alone, so a duplicate on another replica could be answered too",
                 type(exc).__name__,
+                session_id,
             )
-            self._claims = InProcessCallClaims()
-            return await self._claims.claim(session_id, tenant_id)
+            return True
+        if not claimed and self._local_claims is not None:
+            # Another replica owns it: do not leave this process's guard behind.
+            await self._local_claims.forget(session_id)
+        return claimed
 
     async def _active_claims(self, tenant_id: str | None = None) -> int:
         try:
             return await self._claims.active(tenant_id)
         except Exception as exc:
-            logger.warning(
-                "Shared call count failed (%s); counting this process only",
+            logger.error(
+                "Shared call count failed (%s); counting this process only, so the "
+                "concurrency cap holds per replica until the store answers",
                 type(exc).__name__,
             )
-            self._claims = InProcessCallClaims()
-            return await self._claims.active(tenant_id)
+            if self._local_claims is not None:
+                return await self._local_claims.active(tenant_id)
+            return 0
 
     async def _release_claim(self, session_id: str) -> None:
+        if self._local_claims is not None:
+            await self._local_claims.release(session_id)
         try:
             await self._claims.release(session_id)
         except Exception as exc:
@@ -852,6 +909,8 @@ class PhoneCallService:
             )
 
     async def _forget_claim(self, session_id: str) -> None:
+        if self._local_claims is not None:
+            await self._local_claims.forget(session_id)
         try:
             await self._claims.forget(session_id)
         except Exception as exc:
@@ -860,6 +919,76 @@ class PhoneCallService:
                 session_id,
                 type(exc).__name__,
             )
+
+    async def _reserved_seconds(self, tenant_id: str) -> float:
+        """Seconds the shared ledger holds for this shop's calls in flight."""
+        try:
+            return await self._trial_reservations.reserved(tenant_id)
+        except Exception as exc:
+            logger.error(
+                "Shared trial ledger unreadable (%s); counting this process's own "
+                "reservations for %s only",
+                type(exc).__name__,
+                tenant_id,
+            )
+            if self._trial_fallback is not None:
+                return await self._trial_fallback.reserved(tenant_id)
+            return 0.0
+
+    async def _reserve_trial_seconds(
+        self,
+        session_id: str,
+        tenant_id: str,
+        seconds: float,
+        *,
+        used_seconds: float,
+        cap_seconds: float,
+    ) -> float | None:
+        """Hold trial seconds in the shared ledger; None when the trial is full.
+
+        A ledger that cannot answer falls back to this process's own, so the
+        call is still answered and still capped, and the degradation is logged
+        at ERROR rather than passing for a reservation.
+        """
+        try:
+            return await self._trial_reservations.reserve(
+                session_id,
+                tenant_id,
+                seconds,
+                used_seconds=used_seconds,
+                cap_seconds=cap_seconds,
+            )
+        except Exception as exc:
+            logger.error(
+                "Shared trial reservation failed (%s); holding %s in this process's "
+                "ledger instead, so another replica cannot see its minutes",
+                type(exc).__name__,
+                session_id,
+            )
+            if self._trial_fallback is not None:
+                return await self._trial_fallback.reserve(
+                    session_id,
+                    tenant_id,
+                    seconds,
+                    used_seconds=used_seconds,
+                    cap_seconds=cap_seconds,
+                )
+            return None
+
+    async def _release_trial_reservation(self, session_id: str) -> None:
+        """Stop holding a call's trial seconds, after its report is written."""
+        for store in (self._trial_reservations, self._trial_fallback):
+            if store is None:
+                continue
+            try:
+                await store.release(session_id)
+            except Exception as exc:
+                logger.error(
+                    "Releasing the trial reservation failed for %s (%s); the "
+                    "minutes stay held until the reservation expires",
+                    session_id,
+                    type(exc).__name__,
+                )
 
     def _attach_reporter(self, deps: AgentDependencies, tenant: Tenant) -> None:
         """Attach the shop's alert routes; a bad route never costs the call.
@@ -1436,8 +1565,10 @@ class PhoneCallService:
                         type(exc).__name__,
                     )
             self._active.pop(session_id, None)
-            self._trial_reservations.pop(session_id, None)
             await self._release_claim(session_id)
+            # A denied call was never granted trial seconds; this is a no-op
+            # unless an earlier attempt on the same session held some.
+            await self._release_trial_reservation(session_id)
             logger.info("Trial-ended call %s released", session_id)
             # A denied call is still answered and still billed by the provider.
             # Recording nothing left the trial meter untouched and the owner
@@ -1562,17 +1693,23 @@ class PhoneCallService:
         # occupies a concurrency slot, whatever the reporting sinks do next.
         # Holding the slot through a slow sink blocked new callers at the cap.
         self._active.pop(running.session_id, None)
-        self._trial_reservations.pop(running.session_id, None)
         await self._release_claim(running.session_id)
-        if deps is not None:
-            # Reporting must never stop a call from finishing cleanly, and a
-            # reporting crash must not be silent: report_call is documented not
-            # to raise, so anything here is a real fault worth an exception log.
-            try:
-                log_call_summary(deps)
-                await report_call(deps, end_reason=end_reason, billed_seconds=billed_seconds)
-            except Exception:
-                logger.exception("Call reporting failed for %s", running.session_id)
+        try:
+            if deps is not None:
+                # Reporting must never stop a call from finishing cleanly, and a
+                # reporting crash must not be silent: report_call is documented
+                # not to raise, so anything here is a real fault worth an
+                # exception log.
+                try:
+                    log_call_summary(deps)
+                    await report_call(deps, end_reason=end_reason, billed_seconds=billed_seconds)
+                except Exception:
+                    logger.exception("Call reporting failed for %s", running.session_id)
+        finally:
+            # Held until the report is written: the saved usage then includes
+            # this call before its reserved seconds stop counting, so the gap
+            # between "reservation released" and "usage visible" is closed.
+            await self._release_trial_reservation(running.session_id)
         logger.info(
             "Phone call ended: tenant=%s session=%s reason=%s billed=%.1fs transfer=%s",
             running.tenant.id,
