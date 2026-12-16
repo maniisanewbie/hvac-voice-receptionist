@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from app.calls.phone import WebhookResult
 from app.main import app
@@ -177,3 +178,50 @@ def test_a_telnyx_hangup_is_not_treated_as_the_end_of_the_call():
 
     assert response.status_code == 200 and response.json() == {"status": "ok"}
     assert started == []
+
+
+def _answered(tmp_path, notice_bytes: bytes):
+    """Send one call.answered event and report whether recording started."""
+    started: list[str] = []
+
+    async def fake_record(*args, **kwargs):
+        started.append("record")
+        return True
+
+    import app.api.routes.webhooks as webhooks_module
+
+    original_record = webhooks_module.start_call_recording
+    webhooks_module.start_call_recording = fake_record
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(notice_bytes)
+    try:
+        with TestClient(app) as client:
+            app.state.settings = app.state.settings.model_copy(
+                update={
+                    "telnyx_call_webhook_public_key": PUBLIC_KEY,
+                    "telnyx_api_key": SecretStr("telnyx-key"),
+                    "recording_enabled": True,
+                    "recording_notice_file": str(notice),
+                }
+            )
+            call_event(
+                client,
+                {
+                    "data": {
+                        "event_type": "call.answered",
+                        "payload": {"call_control_id": "v3:leg-2"},
+                    }
+                },
+            )
+    finally:
+        webhooks_module.start_call_recording = original_record
+    return started
+
+
+def test_a_readable_notice_lets_the_recording_start(tmp_path) -> None:
+    assert _answered(tmp_path, b"\x00\x00" * 100) == ["record"]
+
+
+def test_no_readable_notice_means_no_recording(tmp_path) -> None:
+    """A caller must never be recorded with no notice: record nothing instead."""
+    assert _answered(tmp_path, b"") == []

@@ -17,6 +17,7 @@ from app.calls.phone import PhoneCallService
 from app.core.config import Settings, get_settings
 from app.telephony.loopback import start_loopback_playback
 from app.telephony.recording import parse_recording_saved, start_call_recording
+from app.voice.notice import resolve_recording_notice
 
 logger = logging.getLogger(__name__)
 
@@ -133,12 +134,21 @@ async def telnyx_webhook(request: Request) -> JSONResponse:
         # key configured. Never blocks the ack; recordings land in Telnyx
         # storage and surface as call.recording.saved events below.
         if settings.recording_enabled and api_key is not None:
-            await start_call_recording(
-                call_control_id,
-                api_key=api_key.get_secret_value(),
-                channels=settings.recording_channels,
-                recording_format=settings.recording_format,
-            )
+            # The notice has to be inside the recording, and a clip that cannot
+            # be read cannot be played. `app/voice/notice.py` states the rule:
+            # recording is simply not switched on without it. Starting the
+            # recording anyway recorded the caller in silence.
+            if resolve_recording_notice(settings) is None:
+                logger.error(
+                    "RECORDING_ENABLED with no readable notice clip: not recording this call"
+                )
+            else:
+                await start_call_recording(
+                    call_control_id,
+                    api_key=api_key.get_secret_value(),
+                    channels=settings.recording_channels,
+                    recording_format=settings.recording_format,
+                )
     if event_type == "call.recording.saved" and payload is not None:
         saved = parse_recording_saved(payload)
         if saved is not None:

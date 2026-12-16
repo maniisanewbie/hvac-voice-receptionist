@@ -162,12 +162,20 @@ def recorded(monkeypatch):
     return calls
 
 
-def test_answered_event_starts_recording_when_enabled(monkeypatch, recorded) -> None:
+def test_answered_event_starts_recording_when_enabled(monkeypatch, recorded, tmp_path) -> None:
+    # Recording needs the notice clip: without one the caller would be recorded
+    # in silence, so the recording is not started (see app/voice/notice.py).
+    notice = tmp_path / "notice.pcm"
+    notice.write_bytes(b"\x00\x00" * 100)
     with TestClient(app) as client:
         monkeypatch.setattr(
             app.state,
             "settings",
-            _settings(telnyx_api_key="key-1", recording_enabled=True),
+            _settings(
+                telnyx_api_key="key-1",
+                recording_enabled=True,
+                recording_notice_file=str(notice),
+            ),
         )
         response = call_event(client, ANSWERED)
     assert response.status_code == 200
@@ -185,6 +193,19 @@ def test_answered_event_starts_recording_when_enabled(monkeypatch, recorded) -> 
 def test_recording_default_off_stays_pure_ack(monkeypatch, recorded) -> None:
     with TestClient(app) as client:
         monkeypatch.setattr(app.state, "settings", _settings(telnyx_api_key="key-1"))
+        response = call_event(client, ANSWERED)
+    assert response.status_code == 200
+    assert recorded == []
+
+
+def test_recording_enabled_without_a_notice_clip_records_nothing(monkeypatch, recorded) -> None:
+    """RECORDING_ENABLED with no readable notice must not record the caller."""
+    with TestClient(app) as client:
+        monkeypatch.setattr(
+            app.state,
+            "settings",
+            _settings(telnyx_api_key="key-1", recording_enabled=True),
+        )
         response = call_event(client, ANSWERED)
     assert response.status_code == 200
     assert recorded == []
