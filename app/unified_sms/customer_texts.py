@@ -263,7 +263,7 @@ async def send_sms(
         return "disabled", None
     if settings.unified_sms_dry_run:
         return "dry_run", None
-    if not settings.unified_sms_api_key or not route.number:
+    if not settings.unified_sms_api_key or not route.sms_number:
         return "held_configuration", None
     if isinstance(store, InMemoryContactMemoryStore) and not (
         settings.unified_sms_allow_ephemeral and settings.unified_sms_dry_run
@@ -279,7 +279,17 @@ async def send_sms(
     claimed = await store.claim_outbound(tenant.id, message_key, to_number, body, parts)
     if claimed != "claimed":
         return claimed, None
-    payload: dict[str, Any] = {"from": route.number, "to": to_number, "text": body, "type": "SMS"}
+    # The shop's texting line, not the number its phone rings on: a shop with a
+    # toll-free text number and a local voice number must not text its
+    # customers from the voice line. `sms_number` falls back to `number`, so a
+    # shop with one number behaves exactly as before, and it is the sender the
+    # saved event already records below.
+    payload: dict[str, Any] = {
+        "from": route.sms_number,
+        "to": to_number,
+        "text": body,
+        "type": "SMS",
+    }
     if route.messaging_profile_id:
         payload["messaging_profile_id"] = route.messaging_profile_id
     status, provider_id = "unknown", None

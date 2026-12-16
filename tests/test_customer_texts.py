@@ -509,3 +509,77 @@ def test_a_booking_with_no_time_does_not_say_it_will_text_twice():
     assert text.count("text") == 1
     assert "We will text your arrival window" in text
     assert customer_texts.segments(text) == 1
+
+
+async def test_customer_text_goes_out_from_the_shop_texting_line(monkeypatch) -> None:
+    """A shop with a separate texting number texts from it, not from its voice line.
+
+    The saved event already recorded `sms_number` as the sender, so sending
+    from `number` also made the log disagree with the carrier.
+    """
+    sent: list[dict] = []
+
+    class FakeResponse:
+        status_code = 202
+
+        @staticmethod
+        def json() -> dict:
+            return {"data": {"id": "msg-1"}}
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def post(self, _url, *, json, headers):
+            sent.append(json)
+            return FakeResponse()
+
+    class DurableishStore:
+        """Stands in for the Postgres store: only the send path is under test."""
+
+        async def is_paused(self, _tenant_id: str) -> bool:
+            return False
+
+        async def contact(self, _tenant_id: str, _number: str):
+            return None
+
+        async def claim_outbound(self, _tenant_id, _key, _number, _body, _parts):
+            return "claimed"
+
+        async def finish_outbound(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(customer_texts, "AsyncClient", FakeClient)
+    store = DurableishStore()
+    settings = config(
+        unified_sms_dry_run=False,
+        unified_sms_allow_ephemeral=False,
+        unified_sms_api_key="test-key",
+    )
+    tenant = shop(
+        owner_sms={
+            "enabled": True,
+            "number": BUSINESS_NUMBER,
+            "text_number": "+18885550100",
+            "owner_number": OWNER_NUMBER,
+            "messaging_profile_id": "profile-a",
+        }
+    )
+
+    status, _provider = await customer_texts.send_sms(
+        settings,
+        tenant,
+        store,
+        CUSTOMER_NUMBER,
+        "Northside Heating: test body",
+        message_key="customer:test:1",
+    )
+
+    assert status == "accepted"
+    assert sent[0]["from"] == "+18885550100"
