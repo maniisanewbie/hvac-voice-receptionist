@@ -72,6 +72,24 @@ async def send_owner_sms(settings, tenant, key, text):
         return await _send_owner_sms(settings, tenant, key, text)
 
 
+def alert_sender(settings, route) -> tuple[str | None, str | None]:
+    """The number and messaging profile one owner alert leaves from.
+
+    Every shop's alert goes out on the deployment's shared texting line when one
+    is configured, because that is the line the carriers have approved and a
+    shop's own record cannot carry it: two shops may not share a messaging
+    profile, and a profile only accepts senders it owns. A shop that has its own
+    number and profile still works when no shared pair is set. The pair is
+    all-or-nothing, so a half-configured deployment never sends from a number
+    with another profile's identity.
+    """
+    number = getattr(settings, "sms_shared_number", None)
+    profile = getattr(settings, "sms_shared_profile_id", None)
+    if number and profile:
+        return number, profile
+    return route.number, route.messaging_profile_id
+
+
 async def _send_owner_sms(settings, tenant, key, text):
     if not sms_sending_allowed(settings):
         return "disabled"
@@ -81,7 +99,8 @@ async def _send_owner_sms(settings, tenant, key, text):
     body = sms_text(text, SUMMARY_SMS_LIMIT)
     if settings.owner_sms_dry_run:
         return "dry_run"
-    if not settings.owner_sms_api_key or not (route.number and route.owner_number):
+    from_number, profile = alert_sender(settings, route)
+    if not settings.owner_sms_api_key or not (from_number and route.owner_number):
         return "held_configuration"
     if not settings.call_state_database_url:
         return "held_storage"
@@ -104,9 +123,9 @@ async def _send_owner_sms(settings, tenant, key, text):
     except Exception as exc:
         logger.warning("Owner SMS budget unavailable (%s)", type(exc).__name__)
         return "held_storage"
-    payload = {"from": route.number, "to": route.owner_number, "text": body, "type": "SMS"}
-    if route.messaging_profile_id:
-        payload["messaging_profile_id"] = route.messaging_profile_id
+    payload = {"from": from_number, "to": route.owner_number, "text": body, "type": "SMS"}
+    if profile:
+        payload["messaging_profile_id"] = profile
     status, provider_id = "unknown", None
     try:
         async with asyncio.timeout(settings.call_state_timeout_seconds):
