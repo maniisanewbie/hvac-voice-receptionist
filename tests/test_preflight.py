@@ -528,3 +528,20 @@ def test_preflight_is_quiet_about_a_gated_browser_channel() -> None:
     joined = " ".join(check_environment(settings).notes)
     assert "BROWSER_CHANNEL_TOKEN" not in joined
     assert "BROWSER_MAX_SESSION_SECONDS" not in joined
+
+
+def test_preflight_names_an_uncapped_phone_concurrency() -> None:
+    settings = Settings(
+        _env_file=None,
+        realtime_voice_api_key="test",
+        openai_webhook_secret="test-secret",
+        phone_max_concurrent_calls=0,
+    )
+    assert "PHONE_MAX_CONCURRENT_CALLS" in " ".join(check_environment(settings).notes)
+    capped = Settings(
+        _env_file=None,
+        realtime_voice_api_key="test",
+        openai_webhook_secret="test-secret",
+        phone_max_concurrent_calls=3,
+    )
+    assert "PHONE_MAX_CONCURRENT_CALLS" not in " ".join(check_environment(capped).notes)

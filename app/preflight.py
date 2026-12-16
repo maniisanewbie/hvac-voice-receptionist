@@ -262,6 +262,11 @@ def check_environment(settings: Settings) -> EnvContractReport:
             )
     else:
         notes.append("call recording is off")
+    if not settings.phone_max_concurrent_calls:
+        notes.append(
+            "PHONE_MAX_CONCURRENT_CALLS is 0: any number of calls can be answered at once, "
+            "each one paid provider time"
+        )
     # The browser voice channel is mounted only in single-tenant mode, and it is
     # open to anyone who knows the URL unless BROWSER_CHANNEL_TOKEN is set. It
     # also has no session or concurrency cap unless one is configured, and every
