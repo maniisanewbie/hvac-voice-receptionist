@@ -497,3 +497,34 @@ def test_a_shop_with_its_own_project_id_alone_is_enough() -> None:
         id="acme", business=BusinessProfile(name="Acme"), openai_project_id="proj_abc12345"
     )
     assert check_phone_configuration(_configured_settings(), [tenant]).configured
+
+
+def test_preflight_names_an_ungated_browser_channel() -> None:
+    """The browser channel is paid provider time and, without a token, open."""
+    settings = Settings(
+        _env_file=None,
+        realtime_voice_api_key="test",
+        openai_webhook_secret="test-secret",
+        browser_channel_token=None,
+        browser_max_session_seconds=0,
+        browser_max_concurrent_sessions=0,
+    )
+    report = check_environment(settings)
+    joined = " ".join(report.notes)
+    assert "BROWSER_CHANNEL_TOKEN" in joined
+    assert "BROWSER_MAX_SESSION_SECONDS" in joined
+    assert "BROWSER_MAX_CONCURRENT_SESSIONS" in joined
+
+
+def test_preflight_is_quiet_about_a_gated_browser_channel() -> None:
+    settings = Settings(
+        _env_file=None,
+        realtime_voice_api_key="test",
+        openai_webhook_secret="test-secret",
+        browser_channel_token="a-token",
+        browser_max_session_seconds=600,
+        browser_max_concurrent_sessions=2,
+    )
+    joined = " ".join(check_environment(settings).notes)
+    assert "BROWSER_CHANNEL_TOKEN" not in joined
+    assert "BROWSER_MAX_SESSION_SECONDS" not in joined

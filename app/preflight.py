@@ -262,6 +262,22 @@ def check_environment(settings: Settings) -> EnvContractReport:
             )
     else:
         notes.append("call recording is off")
+    # The browser voice channel is mounted only in single-tenant mode, and it is
+    # open to anyone who knows the URL unless BROWSER_CHANNEL_TOKEN is set. It
+    # also has no session or concurrency cap unless one is configured, and every
+    # open session is paid provider time.
+    if settings.tenants_file is None and not settings.webhook_only:
+        if settings.browser_channel_token is None:
+            notes.append(
+                "browser voice channel is exposed with no BROWSER_CHANNEL_TOKEN: anyone "
+                "who reaches /ws/voice can open a paid voice session"
+            )
+        if not settings.browser_max_session_seconds:
+            notes.append("BROWSER_MAX_SESSION_SECONDS is 0: a browser session has no time cap")
+        if not settings.browser_max_concurrent_sessions:
+            notes.append(
+                "BROWSER_MAX_CONCURRENT_SESSIONS is 0: browser sessions have no concurrency cap"
+            )
     notes.append(
         "outbound texting is ON: a message can reach a real phone"
         if sms_sending_allowed(settings)
