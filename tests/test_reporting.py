@@ -140,3 +140,41 @@ def test_tenant_reporting_config_validation(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         make_tenant(reporting={"type": "jsonl", "path": "x.jsonl", "surprise": 1})
 
+
+
+async def test_a_broken_report_outbox_never_sends_an_unsaved_report(monkeypatch, tmp_path):
+    """The outbox is the record; a sink must not receive what it could not save.
+
+    With a database configured, the report is saved before any delivery. If the
+    save fails, delivery is held (and logged), because a sent alert with no
+    saved record is exactly what the trial meter and the owner's page cannot see.
+    """
+    from app.reporting import outbox as outbox_module
+
+    delivered: list[str] = []
+
+    class FailingOutbox(outbox_module.ReportOutbox):
+        def __init__(self, _dsn: str) -> None:
+            pass
+
+        async def enqueue(self, _report, _reporters) -> None:
+            raise RuntimeError("the database is not answering")
+
+    class CountingReporter:
+        _path = "counting"
+
+        async def report(self, _report) -> str:
+            delivered.append("sent")
+            return "accepted"
+
+    monkeypatch.setattr(outbox_module, "ReportOutbox", FailingOutbox)
+    settings = Settings(
+        realtime_voice_api_key="test",
+        call_state_database_url="postgresql://user:pass@127.0.0.1:1/db",
+    )
+    deps = make_deps(settings)
+    deps.reporter = CountingReporter()
+
+    await report_call(deps, end_reason="remote", billed_seconds=9.0)
+
+    assert delivered == []
