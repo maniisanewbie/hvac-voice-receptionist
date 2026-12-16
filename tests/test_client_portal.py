@@ -345,3 +345,39 @@ def test_the_jobs_page_does_not_lead_with_the_calls_description(tmp_path):
 
     assert "Every job and customer text this shop has, newest first" in page.text
     assert "Every call this shop took" not in page.text
+
+
+def test_sign_in_works_behind_a_tls_terminating_proxy(tmp_path):
+    """A real sign-in post is not refused as cross-origin behind the ingress.
+
+    The app sees plain HTTP and a rewritten Host there, so comparing the
+    Origin against request.url refused the shop's own sign-in. The check now
+    matches hostnames, including X-Forwarded-Host.
+    """
+    _app, client, _a, _b = setup(tmp_path)
+    response = client.post(
+        "/client/shop-a/login",
+        data={"password": "wrong-password-value"},
+        headers={
+            "Origin": "https://portal.example.com",
+            "X-Forwarded-Host": "portal.example.com",
+            "X-Forwarded-Proto": "https",
+        },
+        follow_redirects=False,
+    )
+    # Reached the password check (the login page with its message), not the
+    # cross-origin refusal, which is a bare JSON 403.
+    assert response.status_code == 403
+    assert "did not match" in response.text
+
+
+def test_a_foreign_origin_is_still_refused(tmp_path):
+    _app, client, _a, _b = setup(tmp_path)
+    response = client.post(
+        "/client/shop-a/login",
+        data={"password": FAKE_PASSWORD},
+        headers={"Origin": "https://evil.example.com", "X-Forwarded-Host": "portal.example.com"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Forbidden"}

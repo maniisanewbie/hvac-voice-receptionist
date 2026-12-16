@@ -1,9 +1,10 @@
 """Separate client passwords, sessions and server-side report isolation."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from html import escape
-from urllib.parse import parse_qsl, quote, urlsplit
+from urllib.parse import parse_qsl, quote
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -11,6 +12,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from app.admin.ui import banner as banner_with_next
 from app.admin.ui import shell
+from app.api.origin import request_hosts
+from app.api.origin import same_origin as hostname_same_origin
 from app.api.routes.admin_context import _client, _csrf, _csrf_ok, _form
 from app.api.routes.dashboard import _read_models, _render
 from app.owner_auth import OwnerSessions, verify_password
@@ -31,6 +34,8 @@ def _words(value: str | None) -> str:
 def _client_key(request: Request) -> str:
     """Who is trying to log in. Behind the ingress the socket peer is the ingress."""
     return _client(request)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 HEADERS = {
@@ -87,11 +92,27 @@ def require_session(request, tenant):
 
 
 def same_origin(request):
-    origin = request.headers.get("origin")
-    if origin:
-        parsed = urlsplit(origin)
-        if parsed.scheme != request.url.scheme or parsed.netloc != request.url.netloc:
-            raise HTTPException(403)
+    """Refuse a cross-site post without refusing the shop's own sign-in.
+
+    This compared the Origin against `request.url` (scheme and host). Behind a
+    TLS-terminating proxy the app sees plain HTTP and a rewritten Host, so that
+    comparison refused every real form post: the shop's own sign-in came back
+    403 and the portal could not be used at all. The admin panel hit the same
+    thing and stopped refusing on it (`app/api/routes/admin_context.py:120-140`).
+
+    The check now matches the Origin's hostname against the hostnames the
+    request arrived for, including `X-Forwarded-Host` (`app/api/origin.py`), and
+    still refuses a foreign origin. The real protections are unchanged: the
+    session cookie is SameSite=strict and every write carries a form token that
+    is an HMAC of that session.
+    """
+    if not hostname_same_origin(request):
+        logger.warning(
+            "client portal refused a cross-site post: origin %s did not match hosts %s",
+            request.headers.get("origin", ""),
+            sorted(request_hosts(request)),
+        )
+        raise HTTPException(403)
 
 
 def unified_agent(request):
