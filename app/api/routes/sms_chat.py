@@ -10,6 +10,7 @@ to the outbound row so the admin can show the real status.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime
@@ -214,7 +215,13 @@ async def sms_chat_webhook(request: Request) -> JSONResponse:
                 request, tenants, route, phone, text.strip(), event_id, occurred_at
             )
         tenant = route.tenant
-        logger.info("Shared number: text from %s routed to shop %s", phone, tenant.id)
+        # A caller's number is customer data; the log keeps only a stable
+        # short digest, which is enough to follow one sender through a log.
+        logger.info(
+            "Shared number: text from %s routed to shop %s",
+            hashlib.sha256(phone.encode()).hexdigest()[:8],
+            tenant.id,
+        )
     else:
         tenant = _tenant_for(request.app, tenants, destination)
         if tenant is None or store is None:
