@@ -377,3 +377,41 @@ async def test_shop_shows_configured_trial_terms_and_usage_status(tmp_path, monk
     assert ends.strftime("%d %b %Y, %H:%M UTC") in result.text
     assert "Usage unavailable. No durable report store" in result.text
     assert "Do not start a capped pilot" in result.text
+
+
+async def test_a_shop_table_outage_still_routes_calls_to_the_last_good_shops():
+    """A database that is not answering must not turn calls into errors.
+
+    The registry already kept the last good snapshot for a bad row; an outage
+    raised out of the read instead, which failed the incoming-call webhook.
+    """
+    from app.tenants.db_registry import DbTenantRegistry
+    from app.tenants.models import Tenant
+    from app.tenants.registry import InMemoryTenantRegistry
+
+    class FlakyStore:
+        def __init__(self) -> None:
+            self.fail = False
+
+        async def list(self):
+            if self.fail:
+                raise RuntimeError("the shop table is not answering")
+            return []
+
+    tenant = Tenant.model_validate(
+        {
+            "id": "shop-a",
+            "business": {"name": "Shop A", "timezone": "America/Chicago"},
+            "phone_numbers": ["+13175587752"],
+        }
+    )
+    store = FlakyStore()
+    registry = DbTenantRegistry(InMemoryTenantRegistry([tenant]), store, ttl_seconds=0)
+
+    first = await registry.get_by_phone_number("+13175587752")
+    assert first is not None and first.id == "shop-a"
+
+    store.fail = True
+    during_outage = await registry.get_by_phone_number("+13175587752")
+    assert during_outage is not None and during_outage.id == "shop-a"
+    assert [item.id for item in await registry.list_tenants()] == ["shop-a"]

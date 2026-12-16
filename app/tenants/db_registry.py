@@ -115,10 +115,16 @@ class DbTenantRegistry:
             return self._snapshot
         try:
             snapshot = await self._build()
-        except TenantConfigError as exc:
-            # One bad row must not take calls down: keep serving the last good
-            # set of shops, and say loudly what is wrong.
-            logger.error("Shop records conflict (%s)", exc)
+        except Exception as exc:
+            # One bad row, or a database that is not answering, must not take
+            # calls down: keep serving the last good set of shops and say loudly
+            # what is wrong. This used to catch only a bad row, so an outage in
+            # the shop table turned every incoming call into a 500 instead of
+            # routing it to the shop the last good snapshot describes.
+            logger.error(
+                "Shop records unavailable (%s); serving the last good set of shops",
+                type(exc).__name__,
+            )
             if self._snapshot is not None:
                 return self._snapshot
             fallback = self._base if self._base is not None else InMemoryTenantRegistry([])
