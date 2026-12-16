@@ -95,7 +95,9 @@ def _render(
     if message:
         banner += ui_banner(message)
     if error:
-        banner += ui_banner(error, kind="err", next_step="Nothing was changed.")
+        # Each message above already says what did and did not change; a fixed
+        # "nothing was changed" contradicted the half-finished assign.
+        banner += ui_banner(error, kind="err", next_step="Read the message above before retrying.")
     body = "".join(_row(item, names, csrf) for item in items)
     if not body:
         body = '<p class="muted">Nothing waiting.</p>'
