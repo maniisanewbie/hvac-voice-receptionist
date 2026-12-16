@@ -860,6 +860,11 @@ def _require_subscribe_confirm(form: dict[str, str]) -> None:
 async def _handle(request: Request, action) -> RedirectResponse:
     form, service = await _guard(request)
     tenant_id = form.get("tenant_id", "")
+    if not tenant_id:
+        # A write with no shop named used to fall back to the first shop, so a
+        # form that lost its shop field edited, or purged, the wrong shop's
+        # memory. The shop is required for every write; reads may default.
+        raise HTTPException(status_code=400, detail="Choose a shop first")
     tenant = _pick(await _tenants(request), tenant_id)
     if tenant is None:
         raise HTTPException(status_code=404, detail="Unknown shop")

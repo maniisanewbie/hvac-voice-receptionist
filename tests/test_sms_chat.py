@@ -2473,3 +2473,26 @@ def test_a_paused_shop_says_plainly_that_texts_get_no_reply():
     asyncio.run(store.set_paused(tenant.id, True))
     body = client.get("/admin/context").text
     assert "incoming" in body and "get no reply at all" in body
+
+
+def test_a_write_with_no_shop_named_is_refused_instead_of_editing_the_first_shop():
+    """A form that lost its shop field must not edit, or purge, another shop.
+
+    The write path used to fall back to the first shop when no tenant was named,
+    which is a wrong-shop edit on a multi-shop deployment.
+    """
+    client, service, _store, tenant = make_client()
+    asyncio.run(service.edit_shop(tenant.id, "notes", "untouched"))
+    response = post(
+        client,
+        "/admin/context/shop",
+        {
+            "field": "notes",
+            "value": "overwritten",
+            "action": "set",
+            "csrf": admin_context_module._csrf(TOKEN),
+        },
+    )
+    assert response.status_code == 400
+    memory = asyncio.run(service.shop_memory(tenant.id))
+    assert "overwritten" not in str(memory)
