@@ -48,6 +48,7 @@ async def resolve_shared_text(
         return TextRoute(UNASSIGNED)
     matched: list[Tenant] = []
     owners: list[str] = []
+    lookup_failed = False
     for tenant in tenants:
         owner_number = tenant.owner_sms.owner_number
         is_owner = bool(owner_number) and owner_number == phone
@@ -58,8 +59,10 @@ async def resolve_shared_text(
         try:
             contact = await store.contact(tenant.id, phone)
         except Exception as exc:
-            # A failed lookup can send the text to the wrong place or to no shop
-            # at all, so it is logged rather than read as "not a customer".
+            # A failed lookup must not read as "not a customer": the sender may
+            # belong to that shop too, and answering from another shop's number
+            # would show one shop's customer to a different owner.
+            lookup_failed = True
             logger.warning(
                 "Contact lookup failed for tenant %s (%s)", tenant.id, type(exc).__name__
             )
@@ -67,6 +70,15 @@ async def resolve_shared_text(
         if contact is not None:
             matched.append(tenant)
     if len(matched) == 1:
+        if lookup_failed and not owners:
+            # The one match is a saved contact, and another shop's contact row
+            # could not be read. Hold the text for a person instead of guessing.
+            logger.warning(
+                "Holding a shared-number text: a contact lookup failed, so %s "
+                "cannot be shown to be the only shop that knows this number",
+                matched[0].id,
+            )
+            return TextRoute(UNASSIGNED)
         return TextRoute(SHOP, tenant=matched[0], candidates=(matched[0].id,), owners=tuple(owners))
     if not matched:
         return TextRoute(UNASSIGNED)

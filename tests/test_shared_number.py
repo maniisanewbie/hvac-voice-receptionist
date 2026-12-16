@@ -289,3 +289,36 @@ def test_the_shops_page_shows_how_many_texts_are_waiting():
     page = client.get("/admin/shops")
     assert page.status_code == 200
     assert "Texts with no shop (1)" in page.text
+
+
+async def test_a_failed_contact_lookup_holds_the_text_instead_of_guessing():
+    """A lookup that failed must not read as "not a customer of that shop".
+
+    Otherwise a transient database error on one shop's row can route the text
+    to the other shop that happens to know the number, which shows one shop's
+    customer to a different owner.
+    """
+    from app.sms_routing import SHOP, UNASSIGNED, resolve_shared_text
+
+    class FlakyStore:
+        def __init__(self, failing: str) -> None:
+            self.failing = failing
+
+        async def contact(self, tenant_id: str, _phone: str):
+            if tenant_id == self.failing:
+                raise RuntimeError("database is not answering")
+            return object() if tenant_id == "shop-a" else None
+
+    a = shop("shop-a", "+13175550101", OWNER_A)
+    b = shop("shop-b", "+13175550102", "+13175550113")
+
+    held = await resolve_shared_text([a, b], FlakyStore(failing="shop-b"), CLIENT_ONE)
+    assert held.kind == UNASSIGNED and held.tenant is None
+
+    confident = await resolve_shared_text([a, b], FlakyStore(failing="shop-b"), OWNER_A)
+    assert confident.kind == SHOP and confident.tenant is not None
+    assert confident.tenant.id == "shop-a"
+
+    healthy = await resolve_shared_text([a, b], FlakyStore(failing="nobody"), CLIENT_ONE)
+    assert healthy.kind == SHOP and healthy.tenant is not None
+    assert healthy.tenant.id == "shop-a"
