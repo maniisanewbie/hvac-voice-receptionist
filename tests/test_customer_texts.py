@@ -583,3 +583,65 @@ async def test_customer_text_goes_out_from_the_shop_texting_line(monkeypatch) ->
 
     assert status == "accepted"
     assert sent[0]["from"] == "+18885550100"
+
+
+async def test_customer_text_uses_the_deployments_shared_line_when_configured(monkeypatch) -> None:
+    """The shared pair wins, the same way the owner alert resolves its sender.
+
+    A shop record cannot carry the shared messaging profile, so a shop with its
+    own profile would be rejected by the carrier for a sender that profile does
+    not own.
+    """
+    sent: list[dict] = []
+
+    class FakeResponse:
+        status_code = 202
+
+        @staticmethod
+        def json() -> dict:
+            return {"data": {"id": "msg-2"}}
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def post(self, _url, *, json, headers):
+            sent.append(json)
+            return FakeResponse()
+
+    class DurableishStore:
+        async def is_paused(self, _tenant_id: str) -> bool:
+            return False
+
+        async def contact(self, _tenant_id: str, _number: str):
+            return None
+
+        async def claim_outbound(self, _tenant_id, _key, _number, _body, _parts):
+            return "claimed"
+
+        async def finish_outbound(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(customer_texts, "AsyncClient", FakeClient)
+    settings = config(
+        unified_sms_dry_run=False,
+        unified_sms_allow_ephemeral=False,
+        unified_sms_api_key="test-key",
+        sms_shared_number="+18775550123",
+        sms_shared_profile_id="shared-profile",
+    )
+
+    status, _provider = await customer_texts.send_sms(
+        settings, shop(), DurableishStore(), CUSTOMER_NUMBER, "Northside Heating: hi",
+        message_key="customer:test:2",
+    )
+
+    assert status == "accepted"
+    assert sent[0]["from"] == "+18775550123"
+    assert sent[0]["messaging_profile_id"] == "shared-profile"

@@ -53,6 +53,23 @@ _REPLACEMENTS = {
 }
 
 
+def sender_for(settings: Any, tenant: Tenant) -> tuple[str | None, str | None]:
+    """The number and messaging profile this shop's texts go out on.
+
+    The deployment's shared pair wins when it is complete, for the reason the
+    owner alert uses it (`app/reporting/sms.py`): the carriers approved that
+    line, and a shop's own record cannot carry a shared profile, because two
+    shops may not share one and a profile only accepts senders it owns. Without
+    a complete pair the shop's own texting number is used, which falls back to
+    the number its phone rings on. A half-configured pair never sends.
+    """
+    number = getattr(settings, "sms_shared_number", None)
+    profile = getattr(settings, "sms_shared_profile_id", None)
+    if number and profile:
+        return number, profile
+    return tenant.owner_sms.sms_number, tenant.owner_sms.messaging_profile_id
+
+
 def gsm_safe(value: str, limit: int | None = None) -> str:
     """Straight ASCII that a single GSM-7 segment can carry."""
     text = value or ""
@@ -263,7 +280,8 @@ async def send_sms(
         return "disabled", None
     if settings.unified_sms_dry_run:
         return "dry_run", None
-    if not settings.unified_sms_api_key or not route.sms_number:
+    number, profile = sender_for(settings, tenant)
+    if not settings.unified_sms_api_key or not number:
         return "held_configuration", None
     if isinstance(store, InMemoryContactMemoryStore) and not (
         settings.unified_sms_allow_ephemeral and settings.unified_sms_dry_run
@@ -279,19 +297,17 @@ async def send_sms(
     claimed = await store.claim_outbound(tenant.id, message_key, to_number, body, parts)
     if claimed != "claimed":
         return claimed, None
-    # The shop's texting line, not the number its phone rings on: a shop with a
-    # toll-free text number and a local voice number must not text its
-    # customers from the voice line. `sms_number` falls back to `number`, so a
-    # shop with one number behaves exactly as before, and it is the sender the
-    # saved event already records below.
+    # The texting line, never the number the shop's phone rings on: a shop with
+    # a toll-free text number and a local voice number must not text its
+    # customers from the voice line.
     payload: dict[str, Any] = {
-        "from": route.sms_number,
+        "from": number,
         "to": to_number,
         "text": body,
         "type": "SMS",
     }
-    if route.messaging_profile_id:
-        payload["messaging_profile_id"] = route.messaging_profile_id
+    if profile:
+        payload["messaging_profile_id"] = profile
     status, provider_id = "unknown", None
     try:
         async with asyncio.timeout(3):
@@ -369,7 +385,7 @@ async def notify(
         "sms",
         {
             "direction": "outbound",
-            "from": tenant.owner_sms.sms_number,
+            "from": sender_for(settings, tenant)[0],
             "to": request.phone,
             "text": body,
             "status": status,
