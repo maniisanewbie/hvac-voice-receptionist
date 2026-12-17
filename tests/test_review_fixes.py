@@ -418,3 +418,34 @@ def test_the_done_command_takes_the_code_the_owner_is_shown() -> None:
     assert shown is not None and shown.group(1) == "52a0"
     full = DONE_RE.fullmatch("done 52a0c3d9")
     assert full is not None and full.group(1) == "52a0c3d9"
+
+
+# -- the owner's daily text count is not capped by a recent-events window -----
+
+
+async def test_todays_text_count_survives_a_busy_day() -> None:
+    from app.unified_sms.owner_chat import build_owner_context
+    from tests.test_owner_chat import shop
+
+    store = InMemoryContactMemoryStore()
+    tenant = shop()
+    now = datetime.now(UTC)
+    for index in range(250):
+        await store.add_event(
+            tenant.id,
+            f"+1317934{index:04d}",
+            f"in-{index}",
+            "message",
+            "sms",
+            {"text": "no heat", "direction": "inbound"},
+            now,
+        )
+    for index in range(5):
+        await store.add_event(
+            tenant.id, "+13179340000", f"out-{index}", "message", "sms",
+            {"text": "on our way", "direction": "outbound"}, now,
+        )
+
+    context = await build_owner_context(tenant, store, now=now)
+
+    assert context.today_counts["sms"] == 250, "a busy day was under-counted"

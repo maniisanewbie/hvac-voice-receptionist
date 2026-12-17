@@ -206,15 +206,11 @@ async def build_owner_context(
     start_today, start_tomorrow, end_tomorrow = local_windows(tenant, now)
     counts = await store.summary(tenant.id, start_today, start_tomorrow)
     # "What came in today" means what customers sent, not the assistant's own
-    # replies and not the owner's messages.
-    events = await store.recent_events(tenant.id, 200)
-    counts["sms"] = sum(
-        1
-        for event in events
-        if event.kind == "message"
-        and event.occurred_at >= start_today
-        and event.payload.get("direction") != "outbound"
-        and event.payload.get("role") != "owner"
+    # replies and not the owner's messages. Counted in the store: summing a
+    # recent-events window under-reported a busy shop's texts, because the
+    # window filled with calls and requests before the day was over.
+    counts["sms"] = await store.count_inbound_messages(
+        tenant.id, start_today, start_tomorrow
     )
     pending = await store.requests(tenant.id, status="pending_staff_review", limit=50)
     booked_today = await store.booked_between(tenant.id, start_today, start_tomorrow)

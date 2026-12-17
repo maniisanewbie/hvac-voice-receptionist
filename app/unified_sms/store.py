@@ -223,6 +223,10 @@ class ContactMemoryStore(Protocol):
 
     async def recent_events(self, tenant_id: str, limit: int = 100) -> list[MemoryEvent]: ...
 
+    async def count_inbound_messages(
+        self, tenant_id: str, start: datetime, end: datetime
+    ) -> int: ...
+
     async def ensure_request(
         self,
         tenant_id: str,
@@ -402,6 +406,20 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
         async with self._lock:
             events = [event for (tenant, _), event in self._events.items() if tenant == tenant_id]
         return sorted(events, key=lambda item: item.occurred_at, reverse=True)[:limit]
+
+    async def count_inbound_messages(
+        self, tenant_id: str, start: datetime, end: datetime
+    ) -> int:
+        async with self._lock:
+            return sum(
+                1
+                for (tenant, _), event in self._events.items()
+                if tenant == tenant_id
+                and event.kind == "message"
+                and start <= event.occurred_at < end
+                and event.payload.get("direction") != "outbound"
+                and event.payload.get("role") != "owner"
+            )
 
     async def ensure_request(
         self,
@@ -829,6 +847,20 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
             )
             rows = await cursor.fetchall()
         return [_event_from_row(row) for row in rows]
+
+    async def count_inbound_messages(
+        self, tenant_id: str, start: datetime, end: datetime
+    ) -> int:
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT count(*) FROM unified_events WHERE tenant=%s AND kind='message' "
+                "AND occurred_at >= %s AND occurred_at < %s "
+                "AND COALESCE(payload->>'direction','') <> 'outbound' "
+                "AND COALESCE(payload->>'role','') <> 'owner'",
+                (tenant_id, start, end),
+            )
+            row = await cursor.fetchone()
+        return int(row[0]) if row else 0
 
     async def ensure_request(
         self,
