@@ -353,12 +353,26 @@ def test_deleting_an_override_shop_removes_it():
     assert "Delete this shop" in page.text
     response = client.post(
         "/admin/shops/spare/delete",
-        data={"csrf": csrf_of(client, "spare")},
+        data={"csrf": csrf_of(client, "spare"), "confirm": "DELETE"},
         headers={"origin": ORIGIN},
     )
     assert response.status_code == 303
     assert asyncio.run(store.get("spare")) is None
     assert not any(t.id == "spare" for t in asyncio.run(app.state.tenants.list_tenants()))
+
+
+def test_deleting_a_shop_without_the_typed_word_is_refused():
+    client, store, app = make_client()
+    asyncio.run(store.upsert({"id": "spare", "business": {"name": "Spare Heating"}}))
+    response = client.post(
+        "/admin/shops/spare/delete",
+        data={"csrf": csrf_of(client, "spare")},
+        headers={"origin": ORIGIN},
+    )
+    assert response.status_code == 400
+    assert "Type DELETE to confirm" in response.text
+    assert asyncio.run(store.get("spare")) is not None
+    assert any(t.id == "spare" for t in asyncio.run(app.state.tenants.list_tenants()))
 
 
 def test_deleting_a_deployment_file_shop_is_refused():

@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from app.admin.ui import admin_shell
 from app.api.routes.admin_context import (
+    CONFIRM_WORD,
     SECURITY_HEADERS,
     _client,
     _csrf,
@@ -514,6 +515,7 @@ def _edit_card(
         f'<div class="card"><h2>Delete this shop</h2>'
         f'<form method="post" action="/admin/shops/{_e(tenant.id)}/delete">'
         f'<input type="hidden" name="csrf" value="{csrf}">'
+        f'<input type="text" name="confirm" placeholder="type {CONFIRM_WORD}" size="12"> '
         "<button type=\"submit\">Delete this shop</button></form>"
         '<p class="muted">This shop was added here, so deleting it removes it for good. '
         "Calls to its number stop reaching it as soon as the save lands.</p></div>"
@@ -771,6 +773,20 @@ async def admin_shops_delete(request: Request, tenant_id: str) -> Response:
                     "This shop comes from the deployment file, so it cannot be deleted "
                     "here. Deleting it means removing it from the deployment config."
                 ),
+            ),
+            status_code=400,
+            headers=dict(SECURITY_HEADERS),
+        )
+    if form.get("confirm", "").strip().upper() != CONFIRM_WORD:
+        # Deleting a shop removes its numbers, trial and keys for good, and there
+        # is no undo, so it takes the same typed word as every other delete here.
+        return HTMLResponse(
+            _edit_page(
+                tenant,
+                _values_of(tenant),
+                _csrf(token),
+                error=f"Type {CONFIRM_WORD} to confirm deleting this shop.",
+                can_delete=True,
             ),
             status_code=400,
             headers=dict(SECURITY_HEADERS),
