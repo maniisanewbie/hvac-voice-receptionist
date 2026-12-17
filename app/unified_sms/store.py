@@ -104,6 +104,18 @@ def _draft_code() -> str:
     return token_hex(2).upper()
 
 
+def _wanted_ref(ref: str) -> str:
+    """What the owner typed, without the "REQ" label they were shown.
+
+    The list they read says "REQ 52a0", the done command takes the code, and a
+    full ref has to work the same way, so both spellings reduce to the code.
+    """
+    wanted = ref.strip().casefold()
+    if wanted.startswith("req"):
+        wanted = wanted[3:].lstrip("- ")
+    return wanted.strip()
+
+
 def _still_upcoming(value: datetime | None, now: datetime) -> bool:
     """True for a booking that has not happened yet, so retention must keep it."""
     if value is None:
@@ -483,19 +495,30 @@ class InMemoryContactMemoryStore(AdminMemoryOpsMixin):
         return None
 
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None:
-        wanted = ref.strip().removeprefix("REQ-").casefold()
+        wanted = _wanted_ref(ref)
+        if not wanted:
+            return None
         async with self._lock:
-            for key, request in self._requests.items():
-                if request.tenant_id != tenant_id:
-                    continue
-                if request.ref.casefold() != wanted and not request.request_id.startswith(wanted):
-                    continue
-                if request.status == "done":
-                    return request
-                updated = request.model_copy(update={"status": "done", "updated_at": utc_now()})
-                self._requests[key] = updated
-                return updated
-        return None
+            matches = [
+                request
+                for request in self._requests.values()
+                if request.tenant_id == tenant_id
+                and (
+                    request.ref.casefold().startswith(wanted)
+                    or request.request_id.startswith(wanted)
+                )
+            ]
+            # The owner is shown four characters of the ref, so a prefix is the
+            # normal input. When it fits no job, or more than one, close nothing
+            # rather than guess which job they meant.
+            if len(matches) != 1:
+                return None
+            request = matches[0]
+            if request.status == "done":
+                return request
+            updated = request.model_copy(update={"status": "done", "updated_at": utc_now()})
+            self._requests[(tenant_id, request.request_id)] = updated
+            return updated
 
     async def request_by_ref(self, tenant_id: str, ref: str) -> StaffRequest | None:
         wanted = ref.strip().removeprefix("REQ-").casefold()
@@ -960,16 +983,33 @@ class PostgresContactMemoryStore(PostgresAdminMemoryOpsMixin):
         return _request_from_row(row) if row else None
 
     async def mark_request_done(self, tenant_id: str, ref: str) -> StaffRequest | None:
-        wanted = ref.strip().removeprefix("REQ-").casefold()
+        wanted = _wanted_ref(ref)
+        if not wanted:
+            return None
         async with await self._connection() as conn:
-            cursor = await conn.execute(
-                "UPDATE unified_requests SET status='done',updated_at=CURRENT_TIMESTAMP "
-                "WHERE tenant=%s AND (lower(ref)=%s OR request_id LIKE %s) "
-                "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
-                "external_id,booked_for,booked_until,created_at,updated_at",
-                (tenant_id, wanted, wanted + "%"),
-            )
-            row = await cursor.fetchone()
+            async with conn.transaction():
+                # The owner is shown four characters of the ref, so a prefix is
+                # the normal input. left() rather than LIKE so a % or _ they
+                # typed cannot widen the match.
+                cursor = await conn.execute(
+                    "SELECT request_id FROM unified_requests WHERE tenant=%s "
+                    "AND (left(lower(ref), %s)=%s OR left(request_id, %s)=%s) "
+                    "ORDER BY created_at DESC LIMIT 2",
+                    (tenant_id, len(wanted), wanted, len(wanted), wanted),
+                )
+                rows = await cursor.fetchall()
+                # No job fits that code, or more than one does: close nothing
+                # rather than guess which job the owner meant.
+                if len(rows) != 1:
+                    return None
+                cursor = await conn.execute(
+                    "UPDATE unified_requests SET status='done',updated_at=CURRENT_TIMESTAMP "
+                    "WHERE tenant=%s AND request_id=%s "
+                    "RETURNING request_id,ref,tenant,phone,description,urgency,status,source,"
+                    "external_id,booked_for,booked_until,created_at,updated_at",
+                    (tenant_id, rows[0][0]),
+                )
+                row = await cursor.fetchone()
         return _request_from_row(row) if row else None
 
     async def request_by_ref(self, tenant_id: str, ref: str) -> StaffRequest | None:

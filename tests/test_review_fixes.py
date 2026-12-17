@@ -377,3 +377,44 @@ async def test_retention_keeps_a_future_booking() -> None:
     rows = await store.requests("t1", limit=10)
     assert [row.ref for row in rows] == [kept.ref], "a booked job vanished from the schedule"
     assert await store.request_by_ref("t1", dropped.ref) is None
+
+
+# -- the ref the owner is shown closes the job it names, or nothing ----------
+
+
+async def test_a_short_ref_from_the_owners_list_closes_that_job(monkeypatch) -> None:
+    from app.unified_sms import store as store_module
+
+    monkeypatch.setattr(store_module, "_request_ref", lambda: "52a0c3d9")
+    store = InMemoryContactMemoryStore()
+    request, _ = await store.ensure_request(
+        "t1", "+15555550100", "Furnace service.", source="voice"
+    )
+
+    done = await store.mark_request_done("t1", "REQ 52a0")
+
+    assert done is not None and done.request_id == request.request_id
+    assert done.status == "done"
+
+
+async def test_a_short_ref_that_fits_two_jobs_closes_neither(monkeypatch) -> None:
+    from app.unified_sms import store as store_module
+
+    refs = iter(["52a0aaaa", "52a0bbbb"])
+    monkeypatch.setattr(store_module, "_request_ref", lambda: next(refs))
+    store = InMemoryContactMemoryStore()
+    first, _ = await store.ensure_request("t1", "+15555550100", "Furnace service.", source="voice")
+    second, _ = await store.ensure_request("t1", "+15555550101", "No heat.", source="voice")
+
+    assert await store.mark_request_done("t1", "52a0") is None, "closed a job it could not identify"
+    assert (await store.request_by_ref("t1", first.ref)).status != "done"
+    assert (await store.request_by_ref("t1", second.ref)).status != "done"
+
+
+def test_the_done_command_takes_the_code_the_owner_is_shown() -> None:
+    from app.unified_sms.agent import DONE_RE
+
+    shown = DONE_RE.fullmatch("done REQ 52a0")
+    assert shown is not None and shown.group(1) == "52a0"
+    full = DONE_RE.fullmatch("done 52a0c3d9")
+    assert full is not None and full.group(1) == "52a0c3d9"

@@ -71,7 +71,7 @@ DRAFT_RE = re.compile(
     r"^draft\s+text\s+(\+?[0-9][0-9 ()-]{6,24})\s*:\s*(.+)$", re.IGNORECASE | re.DOTALL
 )
 CONFIRM_RE = re.compile(r"^confirm\s+([A-Za-z0-9]{4,12})$", re.IGNORECASE)
-DONE_RE = re.compile(r"^done\s+(?:REQ-)?([A-Za-z0-9-]{4,64})$", re.IGNORECASE)
+DONE_RE = re.compile(r"^done\s+(?:REQ[-\s]*)?([A-Za-z0-9-]{4,64})$", re.IGNORECASE)
 NOTE_RE = re.compile(
     r"^note\s+(?:for\s+|on\s+)?([^:]{2,60}):\s*(.{1,500})$", re.IGNORECASE | re.DOTALL
 )
