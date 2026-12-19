@@ -167,7 +167,7 @@ class TestTrialConfig:
 
 
 class TestUsageLookup:
-    async def test_durable_tenant_window_includes_both_channels(self, monkeypatch):
+    async def test_durable_tenant_window_counts_phone_minutes_only(self, monkeypatch):
         async def period(self, start, end, *, tenant_id, limit):
             assert (start, end, tenant_id, limit) == (START, NOW, "t1", 1001)
             phone = make_report("t1", 100, START + timedelta(minutes=1))
@@ -176,9 +176,23 @@ class TestUsageLookup:
 
         monkeypatch.setattr(ReportOutbox, "reports_in_period", period)
         settings = Settings(_env_file=None, call_state_database_url=SecretStr("local-stub"))
-        assert await tenant_trial_usage_seconds(settings, "t1", START, until=NOW) == 125
+        assert await tenant_trial_usage_seconds(settings, "t1", START, until=NOW) == 100
 
-    @pytest.mark.parametrize("case", ["unknown browser", "nonfinite", "limit", "failure"])
+    async def test_a_browser_report_without_a_duration_does_not_break_the_shop(
+        self, monkeypatch
+    ):
+        """One console session used to raise for every later trial read of the shop."""
+
+        async def period(self, *args, **kwargs):
+            phone = make_report("t1", 42.0, START + timedelta(minutes=1))
+            browser = phone.model_copy(update={"channel": "browser", "billed_seconds": None})
+            return [r.model_dump(mode="json") for r in (phone, browser)]
+
+        monkeypatch.setattr(ReportOutbox, "reports_in_period", period)
+        settings = Settings(_env_file=None, call_state_database_url=SecretStr("local-stub"))
+        assert await tenant_trial_usage_seconds(settings, "t1", START, until=NOW) == 42
+
+    @pytest.mark.parametrize("case", ["nonfinite phone", "limit", "failure"])
     async def test_incomplete_data_is_not_zero_or_a_partial_total(self, monkeypatch, case):
         async def period(self, *args, **kwargs):
             if case == "failure":
@@ -186,8 +200,7 @@ class TestUsageLookup:
             report = make_report("t1", 42.0, START + timedelta(minutes=1)).model_dump()
             if case == "limit":
                 return [report] * 1001
-            report.update(channel="browser", billed_seconds=None if case == "unknown browser"
-                          else float("nan"))
+            report.update(billed_seconds=float("nan"))
             return [report]
 
         monkeypatch.setattr(ReportOutbox, "reports_in_period", period)

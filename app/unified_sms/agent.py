@@ -62,9 +62,13 @@ ADDRESS_RE = re.compile(
     r"tomorrow|today|tonight|morning|afternoon|evening)\b|[.]|$)",
     re.IGNORECASE,
 )
+# A number the sender offers as where to call them back. This is the customer
+# path: it must survive being said in a sentence ("call me back at ...", "my
+# number is ..."), not only as a command.
 CALLBACK_RE = re.compile(
-    r"\b(?:callback(?: number)?(?: is)?|call me back at|reach me at)\s*"
-    r"(\+?[0-9][0-9 ()-]{6,24}[0-9])",
+    r"\b(?:callback(?:\s+number)?(?:\s+is)?|call\s+me(?:\s+back)?(?:\s+at|\s+on)?|"
+    r"reach\s+me(?:\s+at|\s+on)?|my\s+(?:number|callback)\s+is)\s*"
+    r"(\+?\(?[0-9][0-9 ()-]{6,24}[0-9])",
     re.IGNORECASE,
 )
 DRAFT_RE = re.compile(
@@ -75,7 +79,9 @@ DONE_RE = re.compile(r"^done\s+(?:REQ-)?([A-Za-z0-9-]{4,64})$", re.IGNORECASE)
 NOTE_RE = re.compile(
     r"^note\s+(?:for\s+|on\s+)?([^:]{2,60}):\s*(.{1,500})$", re.IGNORECASE | re.DOTALL
 )
-CALLBACK_RE = re.compile(r"^(?:call\s*back|callback)\s+(.{2,60})$", re.IGNORECASE)
+# The owner command "callback <who or number>" is a different shape; it must not
+# shadow the customer extractor above.
+OWNER_CALLBACK_RE = re.compile(r"^(?:call\s*back|callback)\s+(.{2,60})$", re.IGNORECASE)
 STATUS_RE = re.compile(
     r"^(accept|approve|ok|yes|decline|reject|no|cancel)\s+(?:REQ-?)?([A-Za-z0-9-]{2,64})$",
     re.IGNORECASE,
@@ -170,11 +176,24 @@ def _extract_address(text: str, *, expect_address: bool) -> str | None:
     return None
 
 
-def _extract_callback(text: str) -> str | None:
+def _extract_callback(text: str, *, country_prefix: str | None = None) -> str | None:
+    """The number the sender asks to be called on, if they gave one.
+
+    A US sender writes a ten-digit number ("(555) 010-7788") and normalize_e164
+    only accepts a bare number at eleven digits or more, so a ten-digit number
+    from a +1 line takes that line's country code.
+    """
     match = CALLBACK_RE.search(text)
     if not match:
         return None
-    return normalize_e164(match.group(1), allow_missing_plus=True)
+    raw = match.group(1)
+    number = normalize_e164(raw, allow_missing_plus=True)
+    if number:
+        return number
+    digits = re.sub(r"\D", "", raw)
+    if country_prefix and len(digits) == 10:
+        return normalize_e164(f"{country_prefix}{digits}")
+    return None
 
 
 def _request_description(contact: Contact, fallback: str) -> str:
@@ -315,14 +334,20 @@ class UnifiedSmsAgent:
         emergency = bool(EMERGENCY_RE.search(text))
         expect_name = not contact.facts.get("name")
         expect_address = not contact.facts.get("service_address")
-        facts: dict[str, str] = {"callback_phone": contact.phone}
+        # The sender's own line is the callback only until they name another
+        # one; a number given in an earlier message must survive the next.
+        facts: dict[str, str] = {}
+        if not contact.facts.get("callback_phone"):
+            facts["callback_phone"] = contact.phone
         name = _extract_name(text, expect_name=expect_name)
         if name:
             facts["name"] = name
         address = _extract_address(text, expect_address=expect_address)
         if address:
             facts["service_address"] = address
-        callback = _extract_callback(text)
+        callback = _extract_callback(
+            text, country_prefix="+1" if contact.phone.startswith("+1") else None
+        )
         if callback:
             facts["callback_phone"] = callback
         if emergency:
@@ -521,7 +546,7 @@ class UnifiedSmsAgent:
             return await self._owner_action(
                 tenant, "note", note.group(1), note.group(2).strip(), occurred_at
             )
-        callback = CALLBACK_RE.fullmatch(command)
+        callback = OWNER_CALLBACK_RE.fullmatch(command)
         if callback:
             return await self._owner_action(
                 tenant, "callback", callback.group(1), "", occurred_at

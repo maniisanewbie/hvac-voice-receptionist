@@ -77,7 +77,14 @@ class TrialUsageUnavailable(RuntimeError):
 async def tenant_trial_usage_seconds(
     settings: Settings, tenant_id: str, since: datetime, *, until: datetime | None = None
 ) -> float:
-    """Saved phone and browser usage for one tenant. No reset-prone fallback."""
+    """Saved phone usage for one tenant. No reset-prone fallback.
+
+    Browser sessions are counted out of the trial: they are the operator's own
+    console, capped separately by `browser_max_session_seconds`, and never a
+    client's minutes. Counting them in meant one early browser report with no
+    duration disabled the whole shop's trial read until it aged out of
+    retention (180 days by default).
+    """
     from app.reporting.outbox import ReportOutbox
     from app.reporting.report import CallReport
 
@@ -104,6 +111,8 @@ async def tenant_trial_usage_seconds(
     for call in reports:
         if call.tenant_id != tenant_id:
             raise TrialUsageUnavailable("A saved report has inconsistent shop attribution.")
+        if call.channel != "phone":
+            continue
         duration = call.billed_seconds
         if duration is None or not math.isfinite(duration) or duration < 0:
             raise TrialUsageUnavailable(f"At least one saved {call.channel} duration is unknown.")
