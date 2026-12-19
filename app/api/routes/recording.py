@@ -111,6 +111,7 @@ async def recording_link(request: Request, code: str) -> Response:
             to_number=link.to_number,
             started_at=link.started_at,
             ended_at=link.ended_at or link.started_at,
+            sip_call_id=link.sip_call_id,
         )
         if recording_id is not None:
             await index.set_recording_id(link.tenant_id, link.call_id, recording_id)

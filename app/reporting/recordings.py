@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS call_recordings (
     deleted_at TIMESTAMPTZ,
     PRIMARY KEY (tenant, call_id)
 );
+ALTER TABLE call_recordings ADD COLUMN IF NOT EXISTS sip_call_id TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS call_recordings_code ON call_recordings (code);
 CREATE INDEX IF NOT EXISTS call_recordings_created ON call_recordings (created_at);
 """
@@ -53,6 +54,9 @@ class RecordingLink:
     ended_at: datetime | None
     expires_at: datetime
     deleted_at: datetime | None
+    # The carrier's SIP Call-ID for this call, when it was captured. It is what
+    # makes the recording lookup exact instead of a search by numbers and time.
+    sip_call_id: str | None = None
 
     @property
     def usable(self) -> bool:
@@ -82,6 +86,7 @@ class InMemoryRecordingIndex:
         to_number: str | None = None,
         started_at: datetime | None = None,
         ended_at: datetime | None = None,
+        sip_call_id: str | None = None,
         ttl_seconds: int = 86400,
     ) -> RecordingLink:
         existing = self._rows.get((tenant_id, call_id))
@@ -94,6 +99,7 @@ class InMemoryRecordingIndex:
                     "to_number": to_number or existing.to_number,
                     "started_at": started_at or existing.started_at,
                     "ended_at": ended_at or existing.ended_at,
+                    "sip_call_id": sip_call_id or existing.sip_call_id,
                 }
             )
             self._rows[(tenant_id, call_id)] = updated
@@ -107,6 +113,7 @@ class InMemoryRecordingIndex:
             to_number=to_number,
             started_at=started_at,
             ended_at=ended_at,
+            sip_call_id=sip_call_id,
             expires_at=datetime.now(UTC) + timedelta(seconds=ttl_seconds),
             deleted_at=None,
         )
@@ -182,6 +189,7 @@ class PostgresRecordingIndex:
             ended_at,
             expires_at,
             deleted_at,
+            sip_call_id,
         ) = row
         return RecordingLink(
             tenant_id=tenant,
@@ -194,11 +202,12 @@ class PostgresRecordingIndex:
             ended_at=ended_at,
             expires_at=expires_at,
             deleted_at=deleted_at,
+            sip_call_id=sip_call_id,
         )
 
     _COLUMNS = (
         "tenant,call_id,code,recording_id,from_number,to_number,"
-        "started_at,ended_at,expires_at,deleted_at"
+        "started_at,ended_at,expires_at,deleted_at,sip_call_id"
     )
 
     async def ensure_link(
@@ -211,6 +220,7 @@ class PostgresRecordingIndex:
         to_number: str | None = None,
         started_at: datetime | None = None,
         ended_at: datetime | None = None,
+        sip_call_id: str | None = None,
         ttl_seconds: int = 86400,
     ) -> RecordingLink:
         expires = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
@@ -228,7 +238,8 @@ class PostgresRecordingIndex:
                     "from_number=COALESCE(%s,from_number),"
                     "to_number=COALESCE(%s,to_number),"
                     "started_at=COALESCE(%s,started_at),"
-                    "ended_at=COALESCE(%s,ended_at) "
+                    "ended_at=COALESCE(%s,ended_at),"
+                    "sip_call_id=COALESCE(%s,sip_call_id) "
                     f"WHERE tenant=%s AND call_id=%s RETURNING {self._COLUMNS}",
                     (
                         recording_id,
@@ -236,6 +247,7 @@ class PostgresRecordingIndex:
                         to_number,
                         started_at,
                         ended_at,
+                        sip_call_id,
                         tenant_id,
                         call_id,
                     ),
@@ -244,12 +256,13 @@ class PostgresRecordingIndex:
                 cursor = await conn.execute(
                     "INSERT INTO call_recordings "
                     "(tenant,call_id,code,recording_id,from_number,to_number,"
-                    "started_at,ended_at,expires_at) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                    "started_at,ended_at,expires_at,sip_call_id) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                     "ON CONFLICT (tenant,call_id) DO UPDATE SET "
                     "code=EXCLUDED.code,recording_id=EXCLUDED.recording_id,"
                     "from_number=EXCLUDED.from_number,to_number=EXCLUDED.to_number,"
                     "started_at=EXCLUDED.started_at,ended_at=EXCLUDED.ended_at,"
+                    "sip_call_id=COALESCE(EXCLUDED.sip_call_id,call_recordings.sip_call_id),"
                     "expires_at=EXCLUDED.expires_at,deleted_at=NULL "
                     f"RETURNING {self._COLUMNS}",
                     (
@@ -262,6 +275,7 @@ class PostgresRecordingIndex:
                         started_at,
                         ended_at,
                         expires,
+                        sip_call_id,
                     ),
                 )
             saved = await cursor.fetchone()

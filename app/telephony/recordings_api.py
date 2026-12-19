@@ -79,6 +79,7 @@ async def find_recording(
     to_number: str,
     started_at: datetime,
     ended_at: datetime,
+    sip_call_id: str | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> str | None:
     """Return the recording id for one call, or None.
@@ -95,6 +96,11 @@ async def find_recording(
         "filter[created_at][lte]": ended_at.isoformat(),
         "page[size]": "10",
     }
+    if sip_call_id:
+        # The carrier's own identifier for this call: an exact filter, not a
+        # search window. When it is present the numbers and the window are
+        # still sent, but identity comes from this value.
+        params["filter[sip_call_id]"] = sip_call_id
     http, owns = _client(client)
     try:
         response = await http.get(
@@ -119,6 +125,19 @@ async def find_recording(
             # cannot be placed inside it is not a candidate.
             and _inside_window(item, started_at, ended_at)
         ]
+        if sip_call_id and candidates:
+            matched = [
+                item
+                for item in candidates
+                if item.get("sip_call_id") in (None, sip_call_id)
+            ]
+            if len(matched) == 1:
+                return matched[0]["id"]
+            logger.warning(
+                "Recording lookup by SIP Call-ID returned %s candidates; nothing attached",
+                len(matched),
+            )
+            return None
         if len(candidates) == 1:
             return candidates[0]["id"]
         if candidates:

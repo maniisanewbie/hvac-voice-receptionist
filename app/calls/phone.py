@@ -48,7 +48,7 @@ from app.telephony.openai_sip import (
     api_error_code,
     parse_incoming_call,
 )
-from app.telephony.sip import called_number, caller_number, sip_project_id
+from app.telephony.sip import called_number, caller_number, sip_call_id, sip_project_id
 from app.tenants.models import Tenant, openai_webhook_secret_for
 from app.tenants.registry import TenantRegistry
 from app.unified_sms.shop_history import apply_shop_history
@@ -846,6 +846,7 @@ class PhoneCallService:
                 tenant_id=tenant.id,
                 caller_number=caller_number(call.sip_headers),
                 called_number=called_number(call.sip_headers),
+                sip_call_id=sip_call_id(call.sip_headers),
                 provider_session_id=call.session_id,
             ),
             call_control=control,

@@ -40,6 +40,7 @@ class CallReport(BaseModel):
     business_name: str
     caller_number: str | None
     called_number: str | None
+    sip_call_id: str | None = None
     end_reason: str | None
     billed_seconds: float | None
     ended_at: datetime
@@ -273,6 +274,7 @@ async def _report_call_locked(
     report = CallReport(
         call_id=call.call_id,
         channel=call.channel,
+        sip_call_id=getattr(call, "sip_call_id", None),
         tenant_id=call.tenant_id,
         business_name=deps.business.name,
         caller_number=call.caller_number,

@@ -104,6 +104,14 @@ def sip_project_id(headers: tuple[SipHeader, ...] | list[SipHeader]) -> str | No
 
 
 def sip_call_id(headers: tuple[SipHeader, ...] | list[SipHeader]) -> str | None:
-    values = header_values(headers, "Call-ID")
-    return values[0] if values else None
+    """The SIP Call-ID the carrier sent; Telnyx records the same value.
+
+    It is the only identifier this call has that Telnyx also holds, so it is
+    what the recording lookup matches on when it is present.
+    """
+    for value in header_values(headers, "Call-ID"):
+        candidate = value.split(";")[0].strip()
+        if candidate:
+            return candidate
+    return None
 
