@@ -23,6 +23,9 @@ class CallContext:
     called_number: str | None = None
     provider_session_id: str | None = None
     tenant_id: str | None = None
+    # The carrier's SIP Call-ID, when the inbound headers carried one. It is a
+    # hint for matching the recording, never proof of who is calling.
+    sip_call_id: str | None = None
 
 
 class CallControl(Protocol):
