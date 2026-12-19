@@ -35,6 +35,7 @@ from app.api.websocket.voice import router as voice_router
 from app.calls.phone import PhoneCallService
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.core.sms_switch import sms_sending_allowed
 from app.sms_inbox import InMemorySmsInbox, PostgresSmsInbox
 from app.telephony.openai_sip import OpenAISipProvider
 from app.tenants.db_registry import DbTenantRegistry
@@ -317,6 +318,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 settings, app.state.tenants, unified_store=app.state.unified_sms_store
             )
             resources.push_async_callback(_stop_task, asyncio.create_task(worker.run()))
+        if (
+            settings.emergency_sms_enabled
+            and not settings.emergency_sms_dry_run
+            and settings.emergency_sms_api_key is not None
+            and settings.call_state_database_url is not None
+            and sms_sending_allowed(settings)
+        ):
+            from app.reporting.emergency import EmergencyAlertStore, EmergencyRetrySweep
+
+            alerts = EmergencyAlertStore(
+                settings.call_state_database_url.get_secret_value()
+            )
+            resources.push_async_callback(
+                _stop_task, asyncio.create_task(EmergencyRetrySweep(settings, alerts).run())
+            )
         if settings.sms_sweep_enabled and getattr(app.state, "sms_chat_agent", None) is not None:
             from app.sms_chat.sweep import UnansweredSweep
 
