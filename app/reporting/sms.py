@@ -191,6 +191,7 @@ class SmsCallReporter:
                     report.call_id,
                     from_number=report.caller_number,
                     to_number=report.called_number,
+                    sip_call_id=getattr(report, "sip_call_id", None),
                     started_at=started,
                     ended_at=ended + timedelta(seconds=30),
                     ttl_seconds=self.settings.recording_link_ttl_seconds,
