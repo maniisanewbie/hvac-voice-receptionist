@@ -12,6 +12,8 @@ JSON text frames of type `transcript`, `status`, `usage`, `intake`, or `error`.
 import asyncio
 import contextlib
 import logging
+import math
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, WebSocketException, status
@@ -104,6 +106,30 @@ async def _send_error(websocket: WebSocket, message: str) -> None:
         await websocket.send_json({"type": "error", "message": message})
 
 
+def billed_seconds_for_session(
+    *, last_usage_seconds: float | None, elapsed_seconds: float, cap_seconds: float
+) -> float:
+    """Seconds to bill for one browser session; never None.
+
+    The provider's last usage event is the billed figure whenever one arrived.
+    A session that dies before its first usage event has no such figure, so the
+    wall clock stands in, capped at the session's own cap. A saved report must
+    never carry an unknown duration: one None used to disable the whole shop's
+    trial read until that report aged out (see app/calls/trial.py).
+    """
+    if (
+        last_usage_seconds is not None
+        and math.isfinite(last_usage_seconds)
+        and last_usage_seconds > 0
+    ):
+        return last_usage_seconds
+    elapsed = elapsed_seconds if math.isfinite(elapsed_seconds) else 0.0
+    elapsed = max(0.0, elapsed)
+    if cap_seconds and math.isfinite(cap_seconds) and cap_seconds > 0:
+        return min(elapsed, cap_seconds)
+    return elapsed
+
+
 @router.websocket("/ws/voice")
 async def voice_ws(
     websocket: WebSocket,
@@ -145,6 +171,8 @@ async def voice_ws(
     websocket.app.state.browser_active_sessions = (
         getattr(websocket.app.state, "browser_active_sessions", 0) + 1
     )
+    started_at = time.monotonic()
+    last_usage_seconds: float | None = None
     voice = session_factory(settings, tenant)
 
     async def send_intake() -> None:
@@ -159,6 +187,7 @@ async def voice_ws(
     )
 
     async def emit(event: VoiceEvent) -> None:
+        nonlocal last_usage_seconds
         if isinstance(event, AudioOutputEvent):
             await websocket.send_bytes(event.data)
         elif isinstance(event, TranscriptEvent):
@@ -172,6 +201,7 @@ async def voice_ws(
                 {"type": "status", "kind": event.kind, "detail": event.detail}
             )
         elif isinstance(event, UsageEvent):
+            last_usage_seconds = event.seconds
             await websocket.send_json({"type": "usage", "seconds": event.seconds})
 
     async def client_to_voice() -> None:
@@ -210,9 +240,16 @@ async def voice_ws(
         await _send_error(websocket, GENERIC_FAILURE)
     finally:
         websocket.app.state.browser_active_sessions -= 1
+        billed_seconds = billed_seconds_for_session(
+            last_usage_seconds=last_usage_seconds,
+            elapsed_seconds=time.monotonic() - started_at,
+            cap_seconds=settings.browser_max_session_seconds,
+        )
         # Shielded so teardown completes even if this handler is cancelled:
         # an unclosed GPT-Live session keeps billing until it times out.
-        await asyncio.shield(asyncio.create_task(_teardown(tasks, voice, websocket, deps)))
+        await asyncio.shield(
+            asyncio.create_task(_teardown(tasks, voice, websocket, deps, billed_seconds))
+        )
 
 
 async def _teardown(
@@ -220,6 +257,7 @@ async def _teardown(
     voice: VoiceSession,
     websocket: WebSocket,
     deps: AgentDependencies,
+    billed_seconds: float,
 ) -> None:
     for task in tasks:
         task.cancel()
@@ -229,7 +267,7 @@ async def _teardown(
     except Exception:
         logger.exception("Failed to close voice session")
     log_call_summary(deps)
-    await report_call(deps)
+    await report_call(deps, billed_seconds=billed_seconds)
     if websocket.client_state is WebSocketState.CONNECTED:
         with contextlib.suppress(Exception):
             await websocket.close()
