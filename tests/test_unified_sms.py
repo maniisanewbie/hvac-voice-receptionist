@@ -586,3 +586,39 @@ def test_the_sms_test_page_carries_a_policy_that_still_allows_its_own_script():
     policy = response.headers["content-security-policy"]
     assert "script-src 'self' 'unsafe-inline'" in policy
     assert "frame-ancestors 'none'" in policy
+
+
+async def test_a_customer_text_records_the_callback_number_they_give():
+    """A number offered in a sentence used to be dropped: the command pattern
+    shadowed the extractor, so the shop called back on the sender's own line."""
+    store, agent, _ = make_agent()
+    tenant = shop()
+    await sms(agent, tenant, CUSTOMER_NUMBER, "My furnace is out and the heat is gone.")
+    await sms(agent, tenant, CUSTOMER_NUMBER, "Name is Dana Cole")
+    await sms(agent, tenant, CUSTOMER_NUMBER, "18 Oak Street")
+    result = await sms(agent, tenant, CUSTOMER_NUMBER, "Please call me back at +1 555 010 3434.")
+    assert result.role == "customer"
+    contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
+    assert contact.facts["callback_phone"] == "+15550103434"
+
+
+async def test_a_callback_number_given_before_the_request_is_on_the_owner_alert():
+    store, agent, _ = make_agent()
+    tenant = shop()
+    await sms(agent, tenant, CUSTOMER_NUMBER, "AC not cooling. Call me on (555) 010-7788.")
+    await sms(agent, tenant, CUSTOMER_NUMBER, "Name is Dana Cole")
+    await sms(agent, tenant, CUSTOMER_NUMBER, "18 Oak Street")
+    contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
+    assert contact.facts["callback_phone"] == "+15550107788"
+    requests = await store.requests(tenant.id, status="pending_staff_review")
+    assert requests and "5550107788" in requests[0].description
+
+
+async def test_an_address_is_not_mistaken_for_a_callback_number():
+    store, agent, _ = make_agent()
+    tenant = shop()
+    await sms(agent, tenant, CUSTOMER_NUMBER, "My furnace is out.")
+    await sms(agent, tenant, CUSTOMER_NUMBER, "Name is Dana Cole")
+    await sms(agent, tenant, CUSTOMER_NUMBER, "Call me at 18 Oak Street tomorrow")
+    contact = await store.contact(tenant.id, CUSTOMER_NUMBER)
+    assert contact.facts["callback_phone"] == CUSTOMER_NUMBER
