@@ -1,8 +1,14 @@
-"""Immediate, opt-in owner SMS with a durable at-most-one attempt per call.
+"""Immediate, opt-in owner SMS with one durable alert per call.
 
 No sends in defaults. Production requires both the global live gates and an
 explicit shop route, plus durable storage and a separate messaging credential.
-Provider acceptance is not delivery/read confirmation. Never auto-retry.
+Provider acceptance is not delivery/read confirmation.
+
+A send that failed for a reason that can pass (a timeout, a 5xx, a process that
+died mid-send) is retried a bounded number of times with backoff, using the same
+Idempotency-Key so the carrier cannot deliver it twice. The number and the text
+are kept sealed in the row for exactly as long as a retry could still need them,
+and cleared the moment the alert reaches a final state or expires.
 """
 
 from __future__ import annotations
@@ -10,12 +16,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from httpx import AsyncClient
 
 from app.agent.state import PostgresCallStateStore, state_key
 from app.core.phone import normalize_e164
+from app.core.secrets_at_rest import open_sealed, seal
 from app.core.sms_switch import sms_sending_allowed
 from app.reporting.sms_text import call_reference, sms_text
 
@@ -25,7 +33,36 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS emergency_alerts (
  tenant TEXT NOT NULL, call_id TEXT NOT NULL, destination_hash TEXT NOT NULL,
  status TEXT NOT NULL DEFAULT 'sending', provider_id TEXT,
  created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
- PRIMARY KEY (tenant, call_id))"""
+ PRIMARY KEY (tenant, call_id));
+ALTER TABLE emergency_alerts ADD COLUMN IF NOT EXISTS destination_enc BYTEA;
+ALTER TABLE emergency_alerts ADD COLUMN IF NOT EXISTS body_enc BYTEA;
+ALTER TABLE emergency_alerts ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE emergency_alerts ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;
+ALTER TABLE emergency_alerts ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ"""
+
+# Statuses that are still worth another attempt. Everything else is final.
+RETRYABLE_STATUSES = ("sending", "unknown", "failed")
+# Five attempts: about 30s, 1m, 2m and 4m after the first, then stop.
+MAX_ATTEMPTS = 5
+BASE_BACKOFF_SECONDS = 30
+MAX_BACKOFF_SECONDS = 600
+# A row older than this is never retried again and its secrets are dropped.
+RETRY_HORIZON_SECONDS = 6 * 3600
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def should_retry(status: str, attempts: int) -> bool:
+    """Whether this outcome is worth another attempt."""
+    return status in RETRYABLE_STATUSES and attempts < MAX_ATTEMPTS
+
+
+def backoff_seconds(attempts: int) -> int:
+    """Seconds to wait before the attempt that follows `attempts`."""
+    delay = BASE_BACKOFF_SECONDS * (2 ** max(0, attempts - 1))
+    return int(min(delay, MAX_BACKOFF_SECONDS))
 
 
 class EmergencyAlertStore(PostgresCallStateStore):
@@ -33,13 +70,27 @@ class EmergencyAlertStore(PostgresCallStateStore):
         async with await self._connection() as conn:
             await conn.execute(SCHEMA)
 
-    async def claim(self, tenant: str, call_id: str, destination: str) -> bool:
+    async def claim(
+        self, tenant: str, call_id: str, destination: str, *, body: str, secret: str
+    ) -> bool:
+        """One alert per call. The number and text are kept sealed for a retry."""
         digest = hashlib.sha256(destination.encode()).hexdigest()
+        sealed_to = seal(secret, destination, purpose="emergency-destination")
+        sealed_body = seal(secret, body, purpose="emergency-body")
         async with await self._connection() as conn:
             cursor = await conn.execute(
-                "INSERT INTO emergency_alerts (tenant,call_id,destination_hash) VALUES (%s,%s,%s) "
+                "INSERT INTO emergency_alerts (tenant,call_id,destination_hash,"
+                "destination_enc,body_enc,attempts,next_attempt_at) "
+                "VALUES (%s,%s,%s,%s,%s,1,%s) "
                 "ON CONFLICT DO NOTHING RETURNING call_id",
-                (tenant, call_id, digest),
+                (
+                    tenant,
+                    call_id,
+                    digest,
+                    sealed_to,
+                    sealed_body,
+                    _now() + timedelta(seconds=backoff_seconds(1)),
+                ),
             )
             return await cursor.fetchone() is not None
 
@@ -52,12 +103,75 @@ class EmergencyAlertStore(PostgresCallStateStore):
             row = await cursor.fetchone()
             return row[0] if row else "unknown"
 
-    async def finish(self, tenant: str, call_id: str, status: str, provider_id: str | None):
+    async def finish(
+        self,
+        tenant: str,
+        call_id: str,
+        status: str,
+        provider_id: str | None,
+        *,
+        attempts: int = 1,
+    ) -> str:
+        """Record the outcome, and keep or drop the sealed values accordingly.
+
+        A final outcome drops the number and the text at once: they exist for a
+        retry and nothing else. A retryable one schedules the next attempt, and
+        stops scheduling once the cap or the horizon is reached.
+        """
+        retry = should_retry(status, attempts)
+        next_at = _now() + timedelta(seconds=backoff_seconds(attempts)) if retry else None
+        async with await self._connection() as conn:
+            if retry:
+                await conn.execute(
+                    "UPDATE emergency_alerts SET status=%s,provider_id=%s,attempts=%s,"
+                    "next_attempt_at=%s WHERE tenant=%s AND call_id=%s",
+                    (status, provider_id, attempts, next_at, tenant, call_id),
+                )
+            else:
+                await conn.execute(
+                    "UPDATE emergency_alerts SET status=%s,provider_id=%s,attempts=%s,"
+                    "destination_enc=NULL,body_enc=NULL,next_attempt_at=NULL,resolved_at=%s "
+                    "WHERE tenant=%s AND call_id=%s",
+                    (status, provider_id, attempts, _now(), tenant, call_id),
+                )
+        return status
+
+    async def due(self, *, now: datetime, limit: int = 20) -> list[dict[str, Any]]:
+        """Alerts whose next attempt is due and which are not resolved."""
+        async with await self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT tenant,call_id,destination_enc,body_enc,attempts FROM emergency_alerts "
+                "WHERE resolved_at IS NULL AND status = ANY(%s) AND attempts < %s "
+                "AND next_attempt_at IS NOT NULL AND next_attempt_at <= %s "
+                "AND created_at > %s ORDER BY next_attempt_at LIMIT %s",
+                (
+                    list(RETRYABLE_STATUSES),
+                    MAX_ATTEMPTS,
+                    now,
+                    now - timedelta(seconds=RETRY_HORIZON_SECONDS),
+                    limit,
+                ),
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "tenant": row[0],
+                "call_id": row[1],
+                "destination_enc": row[2],
+                "body_enc": row[3],
+                "attempts": row[4],
+            }
+            for row in rows
+        ]
+
+    async def resolve(self, tenant: str, call_id: str) -> None:
+        """Drop the sealed values without changing what the report says."""
         async with await self._connection() as conn:
             await conn.execute(
-                "UPDATE emergency_alerts SET status=%s,provider_id=%s "
+                "UPDATE emergency_alerts SET destination_enc=NULL,body_enc=NULL,"
+                "next_attempt_at=NULL,resolved_at=COALESCE(resolved_at,CURRENT_TIMESTAMP) "
                 "WHERE tenant=%s AND call_id=%s",
-                (status, provider_id, tenant, call_id),
+                (tenant, call_id),
             )
 
 
@@ -177,6 +291,113 @@ def message_body(deps) -> str:
     return head + reason + tail
 
 
+
+async def post_alert(
+    settings: Any, *, payload: dict[str, Any], idempotency: str
+) -> tuple[str, str | None]:
+    """Send one alert. Returns (status, provider id); never raises.
+
+    2xx is accepted, a 4xx other than 408 is a rejection that will not change by
+    repeating it, and anything else (timeout, 5xx, a dropped connection) is
+    unknown, which is the only case worth another attempt.
+    """
+    status: str = "unknown"
+    provider_id: str | None = None
+    try:
+        async with asyncio.timeout(3):
+            async with AsyncClient(timeout=3, follow_redirects=False) as client:
+                response = await client.post(
+                    SMS_URL,
+                    json=payload,
+                    headers={
+                        "Authorization": "Bearer "
+                        + settings.emergency_sms_api_key.get_secret_value(),
+                        "Idempotency-Key": idempotency,
+                    },
+                )
+                if 200 <= response.status_code < 300:
+                    candidate = response.json().get("data", {}).get("id")
+                    if isinstance(candidate, str) and 0 < len(candidate) <= 128:
+                        provider_id, status = candidate, "accepted"
+                elif 400 <= response.status_code < 500 and response.status_code != 408:
+                    status = "failed"
+    except Exception as exc:
+        logger.warning("Emergency SMS outcome uncertain (%s)", type(exc).__name__)
+    return status, provider_id
+
+
+async def retry_due_alerts(
+    settings: Any, store: EmergencyAlertStore, *, now: datetime | None = None
+) -> dict[str, int]:
+    """One pass over alerts whose next attempt is due.
+
+    Each attempt uses the same Idempotency-Key as the first, so a carrier that
+    already has the message cannot deliver it twice. A row whose sealed values
+    cannot be opened is resolved instead of retried: a retry that cannot prove
+    it is the same alert must not send anything.
+    """
+    counts = {"due": 0, "accepted": 0, "still_failing": 0, "dropped": 0}
+    if settings.emergency_sms_api_key is None or not settings.emergency_sms_from:
+        return counts
+    secret = settings.emergency_sms_api_key.get_secret_value()
+    payload_base = {
+        "from": settings.emergency_sms_from,
+        "type": "SMS",
+    }
+    if settings.emergency_sms_messaging_profile_id:
+        payload_base["messaging_profile_id"] = settings.emergency_sms_messaging_profile_id
+    for row in await store.due(now=now or _now()):
+        counts["due"] += 1
+        try:
+            destination = open_sealed(
+                secret, row["destination_enc"], purpose="emergency-destination"
+            )
+            body = open_sealed(secret, row["body_enc"], purpose="emergency-body")
+        except Exception as exc:
+            logger.warning("Emergency alert sealed values unreadable (%s)", type(exc).__name__)
+            destination, body = None, None
+        if not destination or not body:
+            await store.resolve(row["tenant"], row["call_id"])
+            counts["dropped"] += 1
+            continue
+        attempts = int(row["attempts"]) + 1
+        idempotency = hashlib.sha256(
+            f"{row['tenant']}:{row['call_id']}".encode()
+        ).hexdigest()
+        status, provider_id = await post_alert(
+            settings,
+            payload={**payload_base, "to": destination, "text": body},
+            idempotency=idempotency,
+        )
+        await store.finish(
+            row["tenant"], row["call_id"], status, provider_id, attempts=attempts
+        )
+        logger.warning(
+            "Emergency alert retry %s for %s ended %s", attempts, row["call_id"], status
+        )
+        counts["accepted" if status == "accepted" else "still_failing"] += 1
+    return counts
+
+
+class EmergencyRetrySweep:
+    """Background pass that retries due alerts; one alert is one text."""
+
+    def __init__(self, settings: Any, store: EmergencyAlertStore, *, interval: float = 60.0):
+        self._settings = settings
+        self._store = store
+        self._interval = interval
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await retry_due_alerts(self._settings, self._store)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Emergency retry sweep failed")
+            await asyncio.sleep(self._interval)
+
+
 async def notify_emergency(deps) -> str:
     settings = deps.settings
     routing = deps.emergency_routing
@@ -209,7 +430,11 @@ async def notify_emergency(deps) -> str:
     identity = state_key(deps.call)
     try:
         async with asyncio.timeout(settings.call_state_timeout_seconds):
-            if not await store.claim(tenant, identity, recipient):
+            body = message_body(deps)
+            secret = settings.emergency_sms_api_key.get_secret_value()
+            if not await store.claim(
+                tenant, identity, recipient, body=body, secret=secret
+            ):
                 return record(await store.status(tenant, identity))
     except Exception as exc:
         logger.warning("Emergency alert budget unavailable (%s)", type(exc).__name__)
@@ -219,35 +444,18 @@ async def notify_emergency(deps) -> str:
     payload = {
         "from": settings.emergency_sms_from,
         "to": recipient,
-        "text": message_body(deps),
+        "text": body,
         "type": "SMS",
     }
     if settings.emergency_sms_messaging_profile_id:
         payload["messaging_profile_id"] = settings.emergency_sms_messaging_profile_id
     idempotency = hashlib.sha256(f"{tenant}:{identity}".encode()).hexdigest()
-    try:
-        async with asyncio.timeout(3):
-            async with AsyncClient(timeout=3, follow_redirects=False) as client:
-                response = await client.post(
-                    SMS_URL,
-                    json=payload,
-                    headers={
-                        "Authorization": "Bearer "
-                        + settings.emergency_sms_api_key.get_secret_value(),
-                        "Idempotency-Key": idempotency,
-                    },
-                )
-                if 200 <= response.status_code < 300:
-                    candidate = response.json().get("data", {}).get("id")
-                    if isinstance(candidate, str) and 0 < len(candidate) <= 128:
-                        provider_id, status = candidate, "accepted"
-                elif 400 <= response.status_code < 500 and response.status_code != 408:
-                    status = "failed"
-    except Exception as exc:
-        logger.warning("Emergency SMS outcome uncertain (%s)", type(exc).__name__)
+    status, provider_id = await post_alert(
+        settings, payload=payload, idempotency=idempotency
+    )
     try:
         async with asyncio.timeout(settings.call_state_timeout_seconds):
-            await store.finish(tenant, identity, status, provider_id)
+            await store.finish(tenant, identity, status, provider_id, attempts=1)
     except Exception as exc:
         logger.warning("Emergency SMS outcome save failed (%s)", type(exc).__name__)
     return record(status)
